@@ -1,0 +1,11 @@
+/* Toolchain locations discovered by CMake at configure time. The driver falls
+   back to the PATH and to the LIB environment variable when these are empty. */
+#ifndef DDC_CONFIG_H
+#define DDC_CONFIG_H
+
+#define DDC_VERSION "@PROJECT_VERSION@"
+#define DDC_ML64_PATH "@DDC_ML64_PATH@"
+#define DDC_LINK_PATH "@DDC_LINK_PATH@"
+#define DDC_LIB_PATHS "@DDC_LIB_PATHS@"
+
+#endif

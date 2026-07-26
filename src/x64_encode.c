@@ -1,0 +1,361 @@
+#include "x64_encode.h"
+
+static void byte(X64Encoder *encoder, int value) {
+    if (!encoder->failed) sb_addch(encoder->bytes, (char)(unsigned char)value);
+}
+
+static void integer(X64Encoder *encoder, unsigned long long value, int size) {
+    int index;
+    for (index = 0; index < size; index += 1) {
+        byte(encoder, (int)(value & 255));
+        value >>= 8;
+    }
+}
+
+static int valid(X64Encoder *encoder, int size, int reg) {
+    if ((size != 1 && size != 2 && size != 4 && size != 8) || reg < 0 || reg > 15) {
+        encoder->failed = 1;
+    }
+    return !encoder->failed;
+}
+
+static void prefixed_rex(X64Encoder *encoder, int mandatory, int wide,
+                         int reg, int index, int base, int byte_reg) {
+    int rex = 0x40 | (wide ? 8 : 0);
+    if (mandatory) byte(encoder, mandatory);
+    if (reg >= 8) rex |= 4;
+    if (index >= 8) rex |= 2;
+    if (base >= 8) rex |= 1;
+    if (rex != 0x40 || byte_reg) byte(encoder, rex);
+}
+
+static void prefix(X64Encoder *encoder, int size, int reg, int index, int base, int byte_reg) {
+    prefixed_rex(encoder, size == 2 ? 0x66 : 0, size == 8, reg, index, base, byte_reg);
+}
+
+static void rr(X64Encoder *encoder, int opcode, int size, int reg, int rm) {
+    if (!valid(encoder, size, reg) || !valid(encoder, size, rm)) return;
+    prefix(encoder, size, reg, -1, rm, size == 1 && (reg >= 4 || rm >= 4));
+    if (opcode > 255) byte(encoder, opcode >> 8);
+    byte(encoder, opcode & 255);
+    byte(encoder, 0xc0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+static int memory_valid(X64Encoder *encoder, X64Memory operand) {
+    if (operand.base < -2 || operand.base > 15 || operand.index < -1 ||
+        operand.index > 15 || operand.index == 4 ||
+        (operand.base == -2 && operand.index != -1) ||
+        (operand.scale != 1 && operand.scale != 2 && operand.scale != 4 && operand.scale != 8)) {
+        encoder->failed = 1;
+    }
+    return !encoder->failed;
+}
+
+static void memory_address(X64Encoder *encoder, int reg, X64Memory operand) {
+    int scale;
+    int mode;
+    int sib;
+    scale = operand.scale == 8 ? 3 : operand.scale == 4 ? 2 : operand.scale == 2 ? 1 : 0;
+    if (operand.base == -2) {
+        byte(encoder, ((reg & 7) << 3) | 5);
+        integer(encoder, (unsigned int)operand.displacement, 4);
+        return;
+    }
+    mode = operand.displacement == 0 && operand.base >= 0 && (operand.base & 7) != 5 ? 0
+           : operand.displacement >= -128 && operand.displacement <= 127 ? 1 : 2;
+    if (operand.base == -1) mode = 0;
+    sib = operand.index >= 0 || operand.base == -1 || (operand.base & 7) == 4;
+    byte(encoder, (mode << 6) | ((reg & 7) << 3) | (sib ? 4 : operand.base & 7));
+    if (sib) {
+        byte(encoder, (scale << 6) | ((operand.index < 0 ? 4 : operand.index & 7) << 3) |
+                      (operand.base < 0 ? 5 : operand.base & 7));
+    }
+    if (mode == 1) integer(encoder, (unsigned int)operand.displacement, 1);
+    if (mode == 2 || operand.base == -1) integer(encoder, (unsigned int)operand.displacement, 4);
+}
+
+static void memory(X64Encoder *encoder, int opcode, int size, int reg, X64Memory operand) {
+    if (!valid(encoder, size, reg) || !memory_valid(encoder, operand)) return;
+    prefix(encoder, size, reg, operand.index, operand.base, size == 1 && reg >= 4);
+    byte(encoder, opcode);
+    memory_address(encoder, reg, operand);
+}
+
+void xe_init(X64Encoder *encoder, StrBuf *bytes) {
+    encoder->bytes = bytes;
+    encoder->failed = 0;
+}
+
+void xe_mov(X64Encoder *encoder, int size, int destination, int source) {
+    rr(encoder, size == 1 ? 0x88 : 0x89, size, source, destination);
+}
+
+void xe_immediate(X64Encoder *encoder, int size, int destination, unsigned long long value) {
+    if (!valid(encoder, size, destination)) return;
+    prefix(encoder, size, 0, -1, destination, size == 1 && destination >= 4);
+    byte(encoder, (size == 1 ? 0xb0 : 0xb8) + (destination & 7));
+    integer(encoder, value, size);
+}
+
+void xe_load(X64Encoder *encoder, int size, int destination, X64Memory operand) {
+    memory(encoder, size == 1 ? 0x8a : 0x8b, size, destination, operand);
+}
+
+void xe_store(X64Encoder *encoder, int size, X64Memory operand, int source) {
+    memory(encoder, size == 1 ? 0x88 : 0x89, size, source, operand);
+}
+
+void xe_lea(X64Encoder *encoder, int destination, X64Memory operand) {
+    memory(encoder, 0x8d, 8, destination, operand);
+}
+
+static int scalar_valid(X64Encoder *encoder, int size, int reg) {
+    if (size != 4 && size != 8) encoder->failed = 1;
+    return valid(encoder, 4, reg);
+}
+
+static void sse_rr(X64Encoder *encoder, int mandatory, int wide, int opcode, int reg, int rm) {
+    if (!valid(encoder, 4, reg) || !valid(encoder, 4, rm)) return;
+    prefixed_rex(encoder, mandatory, wide, reg, -1, rm, 0);
+    byte(encoder, 0x0f);
+    byte(encoder, opcode);
+    byte(encoder, 0xc0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+static void sse_memory(X64Encoder *encoder, int opcode, int size, int reg, X64Memory operand) {
+    if (size != 4 && size != 8 && size != 16) encoder->failed = 1;
+    if (!valid(encoder, 4, reg) || !memory_valid(encoder, operand)) return;
+    prefixed_rex(encoder, size == 4 ? 0xf3 : size == 8 ? 0xf2 : 0,
+                 0, reg, operand.index, operand.base, 0);
+    byte(encoder, 0x0f);
+    byte(encoder, opcode);
+    memory_address(encoder, reg, operand);
+}
+
+void xe_sse_move(X64Encoder *encoder, int destination, int source) {
+    sse_rr(encoder, 0, 0, 0x28, destination, source);
+}
+
+void xe_sse_load(X64Encoder *encoder, int size, int destination, X64Memory operand) {
+    sse_memory(encoder, 0x10, size, destination, operand);
+}
+
+void xe_sse_store(X64Encoder *encoder, int size, X64Memory operand, int source) {
+    sse_memory(encoder, 0x11, size, source, operand);
+}
+
+void xe_sse_binary(X64Encoder *encoder, int operation, int size, int destination, int source) {
+    int mandatory;
+    if (operation != XE_FADD && operation != XE_FSUB && operation != XE_FMUL &&
+        operation != XE_FDIV && operation != XE_FXOR) encoder->failed = 1;
+    if (!scalar_valid(encoder, size, destination)) return;
+    mandatory = operation == XE_FXOR ? (size == 8 ? 0x66 : 0) : (size == 8 ? 0xf2 : 0xf3);
+    sse_rr(encoder, mandatory, 0, operation, destination, source);
+}
+
+void xe_sse_compare(X64Encoder *encoder, int size, int left, int right) {
+    if (!scalar_valid(encoder, size, left)) return;
+    sse_rr(encoder, size == 8 ? 0x66 : 0, 0, 0x2e, left, right);
+}
+
+void xe_sse_convert(X64Encoder *encoder, int result_size, int source_size,
+                    int destination, int source) {
+    if (result_size == source_size) encoder->failed = 1;
+    if (!scalar_valid(encoder, result_size, destination) ||
+        !scalar_valid(encoder, source_size, source)) return;
+    sse_rr(encoder, source_size == 8 ? 0xf2 : 0xf3, 0, 0x5a, destination, source);
+}
+
+void xe_int_to_float(X64Encoder *encoder, int float_size, int int_size,
+                     int destination, int source) {
+    if (!scalar_valid(encoder, float_size, destination) ||
+        !scalar_valid(encoder, int_size, source)) return;
+    sse_rr(encoder, float_size == 8 ? 0xf2 : 0xf3, int_size == 8, 0x2a, destination, source);
+}
+
+void xe_float_to_int(X64Encoder *encoder, int int_size, int float_size,
+                     int destination, int source) {
+    if (!scalar_valid(encoder, int_size, destination) ||
+        !scalar_valid(encoder, float_size, source)) return;
+    sse_rr(encoder, float_size == 8 ? 0xf2 : 0xf3, int_size == 8, 0x2c, destination, source);
+}
+
+void xe_gpr_to_xmm(X64Encoder *encoder, int size, int destination, int source) {
+    if (!scalar_valid(encoder, size, destination)) return;
+    sse_rr(encoder, 0x66, size == 8, 0x6e, destination, source);
+}
+
+void xe_xmm_to_gpr(X64Encoder *encoder, int size, int destination, int source) {
+    if (!scalar_valid(encoder, size, destination)) return;
+    sse_rr(encoder, 0x66, size == 8, 0x7e, source, destination);
+}
+
+static int alu_valid(X64Encoder *encoder, int operation) {
+    if (operation != XE_ADD && operation != XE_OR && operation != XE_AND &&
+        operation != XE_SUB && operation != XE_XOR && operation != XE_CMP) encoder->failed = 1;
+    return !encoder->failed;
+}
+
+void xe_alu(X64Encoder *encoder, int operation, int size, int destination, int source) {
+    if (!alu_valid(encoder, operation)) return;
+    rr(encoder, operation * 8 + (size == 1 ? 0 : 1), size, source, destination);
+}
+
+void xe_alu_immediate(X64Encoder *encoder, int operation, int size, int destination, int value) {
+    int small = value >= -128 && value <= 127;
+    if (!alu_valid(encoder, operation) || !valid(encoder, size, destination)) return;
+    prefix(encoder, size, 0, -1, destination, size == 1 && destination >= 4);
+    byte(encoder, size == 1 ? 0x80 : small ? 0x83 : 0x81);
+    byte(encoder, 0xc0 | (operation << 3) | (destination & 7));
+    integer(encoder, (unsigned int)value, size == 1 || small ? 1 : size == 2 ? 2 : 4);
+}
+
+void xe_multiply(X64Encoder *encoder, int size, int destination, int source) {
+    if (size == 1) encoder->failed = 1;
+    rr(encoder, 0x0faf, size, destination, source);
+}
+
+void xe_unary(X64Encoder *encoder, int negate, int size, int reg) {
+    if (!valid(encoder, size, reg)) return;
+    prefix(encoder, size, 0, -1, reg, size == 1 && reg >= 4);
+    byte(encoder, size == 1 ? 0xf6 : 0xf7);
+    byte(encoder, 0xc0 | ((negate ? 3 : 2) << 3) | (reg & 7));
+}
+
+static int shift_valid(X64Encoder *encoder, int operation, int size, int reg) {
+    if (operation != XE_SHL && operation != XE_SHR && operation != XE_SAR) encoder->failed = 1;
+    return valid(encoder, size, reg);
+}
+
+void xe_shift(X64Encoder *encoder, int operation, int size, int reg, int count) {
+    if (count < 0 || count > 255) encoder->failed = 1;
+    if (!shift_valid(encoder, operation, size, reg)) return;
+    prefix(encoder, size, 0, -1, reg, size == 1 && reg >= 4);
+    byte(encoder, size == 1 ? 0xc0 : 0xc1);
+    byte(encoder, 0xc0 | (operation << 3) | (reg & 7));
+    byte(encoder, count);
+}
+
+void xe_shift_cl(X64Encoder *encoder, int operation, int size, int reg) {
+    if (!shift_valid(encoder, operation, size, reg)) return;
+    prefix(encoder, size, 0, -1, reg, size == 1 && reg >= 4);
+    byte(encoder, size == 1 ? 0xd2 : 0xd3);
+    byte(encoder, 0xc0 | (operation << 3) | (reg & 7));
+}
+
+void xe_sign_extend_dividend(X64Encoder *encoder, int size) {
+    if (size != 4 && size != 8) encoder->failed = 1;
+    if (size == 8) byte(encoder, 0x48);
+    byte(encoder, 0x99);
+}
+
+void xe_divide(X64Encoder *encoder, int sign, int size, int divisor) {
+    if (size != 4 && size != 8) encoder->failed = 1;
+    if (!valid(encoder, size, divisor)) return;
+    prefix(encoder, size, 0, -1, divisor, 0);
+    byte(encoder, 0xf7);
+    byte(encoder, (sign ? 0xf8 : 0xf0) | (divisor & 7));
+}
+
+void xe_extend(X64Encoder *encoder, int sign, int source_size, int result_size,
+               int destination, int source) {
+    if (!valid(encoder, source_size, source) || !valid(encoder, result_size, destination)) return;
+    if (source_size >= result_size) {
+        encoder->failed = 1;
+        return;
+    }
+    if (source_size == 4) {
+        if (sign) rr(encoder, 0x63, 8, destination, source);
+        else xe_mov(encoder, 4, destination, source);
+        return;
+    }
+    /* REX is mandatory for spl/bpl/sil/dil even when the result is wider. */
+    prefix(encoder, result_size, destination, -1, source, source_size == 1 && source >= 4);
+    byte(encoder, 0x0f);
+    byte(encoder, (sign ? 0xbe : 0xb6) + (source_size == 2 ? 1 : 0));
+    byte(encoder, 0xc0 | ((destination & 7) << 3) | (source & 7));
+}
+
+void xe_push(X64Encoder *encoder, int reg) {
+    if (!valid(encoder, 8, reg)) return;
+    if (reg >= 8) byte(encoder, 0x41);
+    byte(encoder, 0x50 + (reg & 7));
+}
+
+void xe_pop(X64Encoder *encoder, int reg) {
+    if (!valid(encoder, 8, reg)) return;
+    if (reg >= 8) byte(encoder, 0x41);
+    byte(encoder, 0x58 + (reg & 7));
+}
+
+void xe_return(X64Encoder *encoder) { byte(encoder, 0xc3); }
+
+static int condition_valid(X64Encoder *encoder, int condition) {
+    if (condition < 0 || condition > 15) encoder->failed = 1;
+    return !encoder->failed;
+}
+
+void xe_set_condition(X64Encoder *encoder, int condition, int destination) {
+    if (!condition_valid(encoder, condition)) return;
+    rr(encoder, 0x0f90 + condition, 1, 0, destination);
+}
+
+void xe_jump(X64Encoder *encoder, int displacement) {
+    byte(encoder, 0xe9);
+    integer(encoder, (unsigned int)displacement, 4);
+}
+
+void xe_jump_condition(X64Encoder *encoder, int condition, int displacement) {
+    if (!condition_valid(encoder, condition)) return;
+    byte(encoder, 0x0f);
+    byte(encoder, 0x80 + condition);
+    integer(encoder, (unsigned int)displacement, 4);
+}
+
+void xe_patch_rel32(X64Encoder *encoder, size_t offset, size_t target) {
+    size_t next;
+    size_t distance;
+    unsigned int displacement;
+    int index;
+    if (encoder->failed) return;
+    if (offset > encoder->bytes->count || encoder->bytes->count - offset < 4 ||
+        target > encoder->bytes->count) {
+        encoder->failed = 1;
+        return;
+    }
+    next = offset + 4;
+    distance = target >= next ? target - next : next - target;
+    if (distance > (target >= next ? 0x7fffffffULL : 0x80000000ULL)) {
+        encoder->failed = 1;
+        return;
+    }
+    displacement = target >= next ? (unsigned int)distance : 0u - (unsigned int)distance;
+    for (index = 0; index < 4; index += 1) {
+        encoder->bytes->data[offset + (size_t)index] = (char)(unsigned char)(displacement & 255);
+        displacement >>= 8;
+    }
+}
+
+void xe_call_relative(X64Encoder *encoder, int displacement) {
+    byte(encoder, 0xe8);
+    integer(encoder, (unsigned int)displacement, 4);
+}
+
+void xe_call_register(X64Encoder *encoder, int reg) {
+    if (!valid(encoder, 8, reg)) return;
+    if (reg >= 8) byte(encoder, 0x41);
+    byte(encoder, 0xff);
+    byte(encoder, 0xd0 | (reg & 7));
+}
+
+void xe_trap(X64Encoder *encoder) { byte(encoder, 0xcc); }
+
+void xe_copy_bytes(X64Encoder *encoder) {
+    byte(encoder, 0xf3);
+    byte(encoder, 0xa4);
+}
+
+void xe_fill_bytes(X64Encoder *encoder) {
+    byte(encoder, 0xf3);
+    byte(encoder, 0xaa);
+}
