@@ -22,58 +22,62 @@
 
 #define EG_NO_CLASS (-1)
 
-typedef struct {
-    unsigned short op;
-    unsigned char type;
-    unsigned char child_count;
-    int children[3];
-    long long imm;
-    const char *symbol;
+typedef struct
+{
+	unsigned short op;
+	unsigned char type;
+	unsigned char child_count;
+	int children[3];
+	long long imm;
+	const char* symbol;
 } ENode;
 
-typedef struct {
-    IntVec nodes;
-    unsigned char type;
-    unsigned char has_const;
-    unsigned char is_alive;
-    long long const_value;
+typedef struct
+{
+	IntVec nodes;
+	unsigned char type;
+	unsigned char has_const;
+	unsigned char is_alive;
+	long long const_value;
 } EClass;
 
-typedef struct {
-    ENode *nodes;
-    int node_count;
-    int node_capacity;
-    int *node_class; /* e-node id -> owning class id, canonicalised on rebuild */
+typedef struct
+{
+	ENode* nodes;
+	int node_count;
+	int node_capacity;
+	int* node_class; /* e-node id -> owning class id, canonicalised on rebuild */
 
-    EClass *classes;
-    int class_count;
-    int class_capacity;
-    int *parent; /* union-find */
+	EClass* classes;
+	int class_count;
+	int class_capacity;
+	int* parent; /* union-find */
 
-    int *table; /* hash table of e-node ids, offset by one */
-    int table_size;
+	int* table; /* hash table of e-node ids, offset by one */
+	int table_size;
 
-    int node_limit;
-    int merges;
+	int node_limit;
+	int merges;
 } EGraph;
 
-void egraph_init(EGraph *graph, int node_limit);
-void egraph_free(EGraph *graph);
+void egraph_init(EGraph* graph, int node_limit);
+void egraph_free(EGraph* graph);
 
-int egraph_find(EGraph *graph, int class_id);
-/* Adds a node, returning the class it belongs to. Identical nodes share one class. */
-int egraph_add(EGraph *graph, unsigned short op, IrType type, const int *children, int child_count,
-               long long imm, const char *symbol);
-int egraph_add_constant(EGraph *graph, IrType type, long long value);
+int egraph_find(EGraph* graph, int class_id);
+/* Adds a node, returning its class, or EG_NO_CLASS if the budget is full or a
+   child is missing. Identical nodes share one class even at the budget. */
+int egraph_add(EGraph* graph, unsigned short op, IrType type, const int* children, int child_count, long long imm,
+               const char* symbol);
+int egraph_add_constant(EGraph* graph, IrType type, long long value);
 /* Merges two classes. Returns 1 when they were distinct. */
-int egraph_union(EGraph *graph, int left, int right);
+int egraph_union(EGraph* graph, int left, int right);
 /* Restores congruence and recomputes the constant analysis. */
-void egraph_rebuild(EGraph *graph);
+void egraph_rebuild(EGraph* graph);
 
-int egraph_class_is_constant(EGraph *graph, int class_id, long long *value);
+int egraph_class_is_constant(EGraph* graph, int class_id, long long* value);
 /* Finds a node with the given operator inside a class, or -1. */
-int egraph_find_node(EGraph *graph, int class_id, unsigned short op);
-int egraph_node_count(const EGraph *graph);
-int egraph_class_count(EGraph *graph);
+int egraph_find_node(EGraph* graph, int class_id, unsigned short op);
+int egraph_node_count(const EGraph* graph);
+int egraph_class_count(EGraph* graph);
 
 #endif

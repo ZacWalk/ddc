@@ -21,11 +21,11 @@ codes remain in the registry when a restriction is lifted.
 | `ddc.parse.*` | Syntax: unexpected or missing tokens |
 | `ddc.type.*` | Type rules: operands, conversions, member access |
 | `ddc.sema.*` | Declarations, scope, control-flow context |
-| `ddc.limit.*` | Valid C that ddc does not implement yet |
+| `ddc.limit.*` | Valid C that ddc does not implement |
 | `ddc.backend.*` | Code generation limits |
 | `ddc.coff.*` | Direct COFF backend limits |
 | `ddc.internal.*` | Compiler defects — report these as bugs |
-| `ddc.ub.*` | Provable undefined behaviour (reserved; see [todo.md](./todo.md#phase-8--the-moat)) |
+| `ddc.ub.*` | Provable undefined behaviour (reserved; no code in it is emitted) |
 
 `ddc.limit.*` and `ddc.internal.*` are worth distinguishing in a consumer.
 A `ddc.limit.*` code means the program is fine and the compiler is not; a
@@ -102,7 +102,7 @@ one group without fixing its severity, so `-Werror` still promotes it;
 | `ddc.parse.unknown-type-name` | A declaration starts with a name that is neither a type nor declared, as in `itn x`; correct the spelling or declare the type (the declaration is read with type `int` to go on) |
 | `ddc.parse.invalid-type-specifiers` | Type specifiers that name no type together, such as `int char`, `unsigned float` or `long long long`, or a basic type after a struct, union, enum or typedef name |
 | `ddc.parse.unexpected-token-in-expression` | Token cannot start or continue an expression |
-| `ddc.parse.unexpected-top-level-token` | Token cannot begin a external declaration |
+| `ddc.parse.unexpected-top-level-token` | Token cannot begin an external declaration |
 | `ddc.parse.missing-declarator-name` | Declarator declares nothing |
 
 ### Types
@@ -178,12 +178,13 @@ one group without fixing its severity, so `-Werror` still promotes it;
 | `ddc.sema.unused-parameter` | Parameter never read (group `unused-parameter`) |
 | `ddc.sema.shadowed-declaration` | Declaration hides one from an enclosing scope (group `shadow`) |
 
-`[[maybe_unused]]` on a declaration silences `ddc.sema.unused-variable`; writing
-`(void)name;` counts as a read and so silences either unused report.
+`[[maybe_unused]]` on a declaration silences either unused report; so does
+writing `(void)name;`, which counts as a read.
 
 ### Language and target limits
 
-Valid C that ddc does not accept. See [todo.md](./todo.md) for what is planned.
+Valid C that ddc does not accept;
+[c23-conformance.md](./c23-conformance.md#not-supported) lists it by feature.
 
 | Code | Meaning |
 | --- | --- |
@@ -191,9 +192,9 @@ Valid C that ddc does not accept. See [todo.md](./todo.md) for what is planned.
 | `ddc.limit.aggregate-argument` | Passing a struct or union by value |
 | `ddc.limit.aggregate-return` | Returning a struct or union by value |
 | `ddc.limit.over-alignment` | An `alignas` stricter than 16 bytes |
-| `ddc.limit.thread-local` | `thread_local` / `_Thread_local` storage — see [c23-conformance.md](./c23-conformance.md#thread_local-requires-tls-backend-support) |
-| `ddc.limit.defer-label` | Reserved historical code for labels inside a `defer` body |
-| `ddc.limit.defer-goto` | Reserved historical code for `goto` with a pending `defer` |
+| `ddc.limit.thread-local` | `thread_local` / `_Thread_local` storage |
+| `ddc.limit.defer-label` | Reserved, not emitted: labels inside a `defer` body are supported |
+| `ddc.limit.defer-goto` | Reserved, not emitted: `goto` with a pending `defer` is supported |
 
 ### Backend
 

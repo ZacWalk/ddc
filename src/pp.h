@@ -15,9 +15,10 @@
 #include "lex.h"
 #include "util.h"
 
-typedef struct {
-    const char **paths; /* -I directories, searched in order */
-    int count;
+typedef struct
+{
+	const char** paths; /* -I directories, searched in order */
+	int count;
 } IncludePaths;
 
 /* Expands input from lex_preprocessing_file into out, validating surviving
@@ -25,7 +26,7 @@ typedef struct {
    source file is needed to resolve quoted includes relative to it. #pragma once
    identities and macros are scoped to this call. #line mappings are retained on
    each physical SourceFile for diagnostic rendering, never by moving offsets. */
-int pp_run(TokenStream *input, SourceFile *primary, Diagnostics *diagnostics, Arena *arena,
-           const LangOptions *options, const IncludePaths *includes, TokenStream *out);
+int pp_run(TokenStream* input, SourceFile* primary, Diagnostics* diagnostics, Arena* arena, const LangOptions* options,
+           const IncludePaths* includes, TokenStream* out);
 
 #endif

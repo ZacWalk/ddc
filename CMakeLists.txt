@@ -12,11 +12,12 @@ if(DDC_PEDANTIC)
     if(NOT CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" OR MSVC)
         message(FATAL_ERROR "DDC_PEDANTIC requires GCC or Clang with a GNU-style command line")
     endif()
-    add_compile_options(-pedantic-errors -Wall -Wextra -Werror -Wno-unused-parameter)
+    add_compile_options(-pedantic-errors -Wall -Wextra -Werror)
 endif()
 
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options(/W4)
 endif()
 
 include(FetchContent)
@@ -88,9 +89,8 @@ target_include_directories(ddc_core PUBLIC
 
 if(MSVC)
     target_compile_definitions(ddc_core PUBLIC _CRT_SECURE_NO_WARNINGS)
-    target_compile_options(ddc_core PRIVATE /W4 /wd4100 /wd4244)
 else()
-    target_compile_options(ddc_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(ddc_core PRIVATE -Wall -Wextra)
 endif()
 
 add_executable(ddc src/main.c)

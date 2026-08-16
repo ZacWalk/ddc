@@ -4,7 +4,7 @@
 # NAME.expected sits next to NAME.c its contents must match the program's
 # standard output exactly.
 #
-# Every program is additionally compiled at -O0 and at -O2 and the two runs are
+# Every program is compiled at -O0, -O2 and -O3 and the runs are
 # compared. Differential testing like this is the most effective way to catch an
 # optimiser that changes observable behaviour.
 # -DirectCoff also runs MASM at each level and compares both output streams.
@@ -75,7 +75,7 @@ foreach ($source in $sources) {
         $extraArgs = @(Get-Content $flagsFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
     }
 
-    foreach ($level in @('-O0', '-O2')) {
+    foreach ($level in @('-O0', '-O2', '-O3')) {
         foreach ($backend in $backends) {
             $key = "$backend$level"
             $executable = Join-Path $WorkDir "$name-$key.exe"
@@ -123,12 +123,15 @@ foreach ($source in $sources) {
 
     foreach ($backend in $backends) {
         $unoptimized = $results["$backend-O0"]
-        $optimized = $results["$backend-O2"]
-        if ($unoptimized.Output -ne $optimized.Output -or $unoptimized.Error -ne $optimized.Error) {
-            $failures.Add("${name} ${backend}: -O0 and -O2 disagree`n--- -O0 stdout ---`n$($unoptimized.Output)`n--- -O2 stdout ---`n$($optimized.Output)`n--- -O0 stderr ---`n$($unoptimized.Error)`n--- -O2 stderr ---`n$($optimized.Error)")
-            $broken = $true
-            break
+        foreach ($level in @('-O2', '-O3')) {
+            $optimized = $results["$backend$level"]
+            if ($unoptimized.Output -ne $optimized.Output -or $unoptimized.Error -ne $optimized.Error) {
+                $failures.Add("${name} ${backend}: -O0 and $level disagree`n--- -O0 stdout ---`n$($unoptimized.Output)`n--- $level stdout ---`n$($optimized.Output)`n--- -O0 stderr ---`n$($unoptimized.Error)`n--- $level stderr ---`n$($optimized.Error)")
+                $broken = $true
+                break
+            }
         }
+        if ($broken) { break }
     }
     if ($broken) { $failed++; continue }
 
