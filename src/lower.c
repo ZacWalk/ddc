@@ -373,7 +373,6 @@ static void remove_trivial_phis(IrFunc* function)
 					{
 						intvec_push(&entry_block->instructions, same);
 					}
-					inst = &function->insts[id];
 					info = &function->blocks[block];
 				}
 				replace_all_uses(function, id, same);
