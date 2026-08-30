@@ -7,11 +7,15 @@ permissions:
   contents: read
 jobs:
   pedantic:
-    runs-on: ubuntu-latest
+    # The legs on Arm's runner, where char is unsigned, add arm64 to their names; the x64 legs keep theirs.
+    # ubuntu-26.04-arm runs the Ubuntu that ubuntu-latest does, so both build with the same GCC and Clang.
+    name: pedantic (${{ matrix.compiler }}${{ matrix.os == 'ubuntu-26.04-arm' && ', arm64' || '' }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         compiler: [gcc, clang]
+        os: [ubuntu-latest, ubuntu-26.04-arm]
     steps:
       - uses: actions/checkout@v4
         with:

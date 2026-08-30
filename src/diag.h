@@ -205,6 +205,9 @@ void diag_set_group(Diagnostics* diagnostics, const char* group, DiagGroupSettin
 /* Renders every accumulated diagnostic and empties the list. Must run before
    the SourceFile is freed, because rendering quotes the source text. */
 void diag_flush(Diagnostics* diagnostics, FILE* stream);
+/* Renders every accumulated diagnostic, in order, in the given format and
+   leaves the list as it is. */
+void diag_render(Diagnostics* diagnostics, DiagFormat format, StrBuf* out);
 
 DiagSpan diag_span(int start, int end);
 DiagSpan diag_point(int offset);

@@ -31,6 +31,12 @@ typedef struct
 	LangOptions language;
 	const char** include_paths;
 	int include_path_count;
+	const char** defines; /* -D NAME or NAME=VALUE */
+	int define_count;
+	int target_dos; /* --target=dos: a .COM through the library in ddc.h */
+	int cpu_386;    /* --cpu=386 */
+	int stack_size; /* --stack=BYTES, or 0 for the default */
+	int show_map;   /* --map: each function kept, its address and size */
 } DriverOptions;
 
 void driver_defaults(DriverOptions* options);

@@ -13,8 +13,8 @@ int printf(const char *format, ...);
 
 ## Microsoft's headers
 
-Pointing `-I` at Microsoft's headers does not help. They are written in
-Microsoft's C dialect, which ddc does not implement: `__declspec`, SAL
+Pointing `-I` at Microsoft's headers does not help: they are written in
+Microsoft's C dialect, which ddc does not implement - `__declspec`, SAL
 annotations such as `_In_`, `__int64`, `__forceinline`, `__pragma`,
 calling-convention keywords such as `__cdecl`, and `#pragma pack`, which ddc
 ignores. Accepting them would mean implementing that dialect rather than C23,
@@ -23,8 +23,8 @@ which is why ddc's goal is headers of its own, declared against the UCRT ABI
 
 ## Linking the CRT
 
-The driver links every executable with Microsoft's `link.exe` against the static
-CRT:
+The driver links every Windows executable with Microsoft's `link.exe` against
+the static CRT; there is no option to link the DLL CRT:
 
 ```
 /defaultlib:libcmt /defaultlib:libucrt /defaultlib:libvcruntime
@@ -34,7 +34,17 @@ CRT:
 `legacy_stdio_definitions` is what lets a hand-written `printf` declaration
 link: the UCRT headers define the `printf` family as inline wrappers over
 `__stdio_common_vfprintf`, so out-of-line `printf` symbols exist only in that
-library. There is no option to link the DLL CRT.
+library.
 
-Library behaviour is the UCRT's. Its `printf` does not implement C23's `%b` and
+Library behaviour is the UCRT's; its `printf` does not implement C23's `%b` and
 `%B` conversions.
+
+## DOS
+
+A program built with `--target=dos` links no C library, only ddc's own
+runtime - the startup, the INT builtins and the arithmetic helpers
+([dos.md](./dos.md#builtins-and-the-runtime)) - and everything else the program
+defines itself or takes from source. libdos's C library is such a source:
+`dos/lib/libc.c`, which a program includes once, with declarations in
+`dos/include`. With those two directories given to `-I`, a program that
+includes it builds and runs in libdos's emulator ([dos.md](./dos.md#tests)).

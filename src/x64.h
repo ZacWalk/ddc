@@ -2,10 +2,11 @@
 
    The backend works directly on the SSA IR: phis are resolved into parallel
    copies on split edges, address expressions are selected into memory operands
-   and LEAs, and live intervals track the selected operands over a linear block
-   layout. Registers are assigned with a clobber-aware linear scan that coalesces
-   dying two-address operands, and MASM compatible Intel assembly is emitted
-   for ml64. */
+   and LEAs, comparisons into the branches that test them, and live ranges with
+   holes track the selected operands over a block layout that keeps loops
+   together. Registers are assigned by a clobber-aware linear scan that follows
+   copy-saving hints and spills by loop-weighted use, and MASM compatible Intel
+   assembly is emitted for ml64, or a COFF object directly. */
 #ifndef DDC_X64_H
 #define DDC_X64_H
 

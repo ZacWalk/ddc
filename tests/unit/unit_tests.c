@@ -22,6 +22,7 @@ int run_coff_tests(void);
 int run_x64_encode_tests(void);
 int run_pp_directive_tests(void);
 int run_conformance_tests(void);
+int run_dos_tests(void);
 
 static void check(int condition, const char* what, const char* file, int line)
 {
@@ -644,28 +645,34 @@ static void test_address_spills(void)
 	const char* source = "long long f(int *p, long long i, int v,"
 						 " long long a, long long b, long long c, long long d,"
 						 " long long e, long long f, long long g, long long h,"
-						 " long long j, long long k, long long l, long long m) {"
-						 " long long total = a + b + c + d + e + f + g + h + j + k + l + m;"
+						 " long long j, long long k, long long l, long long m, int n) {"
+						 " long long total = 0; int r;"
+						 " for (r = 0; r < n; r = r + 1) total = total + a + b + c + d + e + f + g + h + j + k + l + m;"
 						 " p[i] = v; p[i + 1] = v + 1; return p[i] + p[i + 1] + total; }";
-	/* At O0 the sum stays before the stores, forcing all three operands to
-	   spill. O2 can sink the sum and avoid this particular pressure pattern. */
+	/* The loop makes the sum's operands outweigh p, i and v, which are read
+	   only after it, so all three operands of the stores spill. */
 	check_assembly(source, 0, "lea r10, [r10+r11*4", NULL);
 	check_assembly(source, 0, "mov DWORD PTR [r10], r11d", NULL);
 }
 
 static void test_register_coalescing(void)
 {
-	check_assembly("int f(int x, int y) { return x + y; }", 0, "add eax, ecx", "mov edx, eax");
-	check_assembly("int f(int x, int y) { int t = x + y; return t - x; }", 0, "add ecx, eax", "mov edx, eax");
-	check_assembly("int f(int x, int y) { int t = x - y; return t + x; }", 0, "mov edx, eax\n    sub edx, ecx",
-	               "sub ecx, eax");
-	check_assembly("int f(int x, int y) { return (x + y) * 7; }", 0, "imul eax, eax, 7", "mov edx, eax");
-	check_assembly("int f(int x, int y) { return x * y; }", 0, "imul eax, ecx", "mov edx, eax");
-	check_assembly("int f(int x, int y) { int t = x * y; return t - x; }", 0, "imul ecx, eax", "mov edx, eax");
-	check_assembly("int f(int x) { return -x; }", 0, "neg eax", "mov ecx, eax");
-	check_assembly("int f(int x) { return ~x; }", 0, "not eax", "mov ecx, eax");
-	check_assembly("int f(int x) { return x << 3; }", 0, "shl eax, 3", "mov ecx, eax");
-	check_assembly("int f(int x, int n) { return x >> n; }", 0, "sar eax, cl", "mov edx, eax");
+	/* Arguments stay in the registers they arrive in; a result takes the
+	   register of an operand that dies where it is made, never that of an
+	   operand still live (the forbidden form). */
+	check_assembly("int f(int x, int y) { return x + y; }", 0, "add ecx, edx", "mov eax, ecx\n    add");
+	check_assembly("int f(int x, int y) { int t = x + y; return t - x; }", 0, "add edx, ecx\n    sub edx, ecx",
+	               "add ecx, edx");
+	check_assembly("int f(int x, int y) { int t = x - y; return t + x; }", 0, "mov eax, ecx\n    sub eax, edx",
+	               "sub ecx, edx");
+	check_assembly("int f(int x, int y) { return (x + y) * 7; }", 0, "imul ecx, ecx, 7", "mov edx, ecx");
+	check_assembly("int f(int x, int y) { return x * y; }", 0, "imul ecx, edx", "mov eax, ecx\n    imul");
+	check_assembly("int f(int x, int y) { int t = x * y; return t - x; }", 0, "imul edx, ecx", "imul ecx, edx");
+	check_assembly("int f(int x) { return -x; }", 0, "neg ecx", "mov eax, ecx\n    neg");
+	check_assembly("int f(int x) { return ~x; }", 0, "not ecx", "mov eax, ecx\n    not");
+	check_assembly("int f(int x) { return x << 3; }", 0, "shl ecx, 3", "mov eax, ecx\n    shl");
+	/* A variable shift's count arrives in cl, and the shifted value stays out of it. */
+	check_assembly("int f(int x, int n) { return x >> n; }", 0, "mov cl, dl\n    sar eax, cl", "r10d");
 	check_assembly("double f(double x, double y) { return (x - y) / y; }", 0, "subsd xmm0, xmm1\n    divsd xmm0, xmm1",
 	               "movaps");
 	check_assembly("float f(float x, float y) { return (x + y) * y; }", 0, "addss xmm0, xmm1\n    mulss xmm0, xmm1",
@@ -673,14 +680,16 @@ static void test_register_coalescing(void)
 	check_assembly("double f(double x, double y) { double t = x - y; return t + x; }", 0,
 	               "movaps xmm2, xmm0\n    subsd xmm2, xmm1", NULL);
 	check_assembly("double f(double x) { return -x; }", 0, "xorpd xmm0, xmm5", "movaps");
-	check_assembly("int f(int x) { return x * x; }", 0, "imul eax, eax", "mov ecx, eax");
-	check_assembly("int f(int x, int y) { return y << x; }", 0, "shl r10d, cl\n    mov ecx, r10d", NULL);
-	check_assembly("int f(int x, int y, int z) { int t = x + y; return t + z / y + z % y; }", 0, "add r9d, ecx",
-	               "add eax, ecx");
-	check_assembly("int f(int x, int y, int z) { int t = y + z; return t + (x << (z & 7)); }", 0, "add r8d, edx",
-	               "add ecx, edx");
+	check_assembly("int f(int x) { return x * x; }", 0, "imul ecx, ecx", "mov eax, ecx\n    imul");
+	check_assembly("int f(int x, int y) { return y << x; }", 0, "shl edx, cl", "r10d");
+	/* y is a divisor, so it cannot stay in rdx, and it is still live when t is made. */
+	check_assembly("int f(int x, int y, int z) { int t = x + y; return t + z / y + z % y; }", 0, "add ecx, r9d",
+	               "add r9d, ecx");
+	check_assembly("int f(int x, int y, int z) { int t = y + z; return t + (x << (z & 7)); }", 0, "add edx, r8d",
+	               "add r8d, edx");
+	/* t lives across the call, so it is made in a callee-saved register. */
 	check_assembly("int identity(int x); int f(int x, int y) { int t = x + y; return t + identity(y); }", 0,
-	               "add ebx, ecx", "add eax, ecx");
+	               "mov ebx, ecx\n    add ebx, edx", "add ecx, edx");
 	check_assembly("int identity(int x); double f(double x, double y) {"
 	               " double t = x + y; int v = identity(5); return t * v; }",
 	               0, "addsd xmm6, xmm1", "addsd xmm0, xmm1");
@@ -976,6 +985,7 @@ static char* render_diagnostics(Diagnostics* diagnostics, DiagFormat format)
 	fseek(stream, 0, SEEK_SET);
 	if (size < 0) size = 0;
 	buffer = (char*)xmalloc((size_t)size + 1);
+	/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound): fread reads at most size, and buffer holds size + 1 */
 	buffer[fread(buffer, 1, (size_t)size, stream)] = '\0';
 	fclose(stream);
 	remove(path);
@@ -2755,6 +2765,28 @@ static void test_preprocessor_object_macros(void)
 	fixture_free(&fixture);
 }
 
+static void test_preprocessor_keyword_named_macro(void)
+{
+	Fixture fixture;
+	/* Keywords exist only after preprocessing: bool here is int. */
+	pp_fixture(&fixture, "#define bool int\n#define true 1\nbool a = true;\n");
+	CHECK(fixture.diagnostics.error_count == 0);
+	CHECK(fixture.tokens.count == 6);
+	CHECK(fixture.tokens.tokens[0].kind == T_KW_INT);
+	CHECK(fixture.tokens.tokens[3].kind == T_INT_LIT && fixture.tokens.tokens[3].value == 1);
+	fixture_free(&fixture);
+}
+
+static void test_preprocessor_target_macros(void)
+{
+	Fixture fixture;
+	pp_fixture(&fixture, "#if defined(_WIN32) && defined(_WIN64) && defined(__x86_64__) && !defined(__DOS__)\n"
+	                     "int windows;\n#endif\n");
+	CHECK(fixture.diagnostics.error_count == 0);
+	CHECK(fixture.tokens.count == 4);
+	fixture_free(&fixture);
+}
+
 static void test_preprocessor_function_macros(void)
 {
 	Fixture fixture;
@@ -3254,6 +3286,8 @@ int main(void)
 	test_enum_underlying_must_be_integer();
 	test_unreachable_terminates_a_block();
 	test_preprocessor_object_macros();
+	test_preprocessor_keyword_named_macro();
+	test_preprocessor_target_macros();
 	test_preprocessor_function_macros();
 	test_preprocessor_name_without_parens_is_not_expanded();
 	test_preprocessor_stringify_and_paste();
@@ -3268,6 +3302,7 @@ int main(void)
 	checks_failed += run_x64_encode_tests();
 	checks_failed += run_pp_directive_tests();
 	checks_failed += run_conformance_tests();
+	checks_failed += run_dos_tests();
 
 	printf("%d core checks, %d total failures\n", checks_run, checks_failed);
 	return checks_failed == 0 ? 0 : 1;

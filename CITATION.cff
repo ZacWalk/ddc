@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+title: "ddc"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Zac"
+    family-names: "Walker"
+    alias: "ZacWalk"
+    website: "https://github.com/ZacWalk"
+repository-code: "https://github.com/ZacWalk/ddc"
+abstract: >-
+  ddc is an optimising C compiler, written in C, that produces native Windows
+  x86-64 executables. It treats code generation as a search problem rather than
+  a pipeline of greedy, destructive passes: rewrites only ever add to an e-graph,
+  and nothing commits to a representation until extraction picks the cheapest
+  one. Its other priority is diagnostics an automated author can act on: stable
+  codes, JSON with byte offsets, and fixes offered only when they are known to be
+  right.
+keywords:
+  - "C"
+  - "compiler"
+  - "e-graph"
+  - "equality saturation"
+  - "code generation"
+  - "diagnostics"
+  - "x86-64"
+license: MIT

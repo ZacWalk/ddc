@@ -25,6 +25,7 @@ enum
 	XE_SUB = 5,
 	XE_XOR = 6,
 	XE_CMP = 7,
+	XE_ROL = 0,
 	XE_SHL = 4,
 	XE_SHR = 5,
 	XE_SAR = 7

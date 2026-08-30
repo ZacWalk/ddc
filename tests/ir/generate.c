@@ -100,13 +100,15 @@ static void make_pressure(IrModule* module, const IrScalarCase* test, IrType typ
 	int when_false;
 	int result;
 	int index;
+	int repeat;
 	IrFunc* function = begin_fixture(module, "ir_pressure_", test->tag, &block, &input, &output);
 	condition = pressure_load(function, block, IRT_I64, input, 0);
 	when_true = pressure_load(function, block, type, input, 1);
 	when_false = pressure_load(function, block, type, input, 2);
 	/* Pinned loads saturate both register classes even after -O2 scheduling.
-	   The select's four intervals outlive every pressure value: longest-lived
-	   interval spilling must put condition, alternatives and result on stack. */
+	   Each pressure value is stored three times, so it outweighs the select's
+	   four values, which are read fewer times: the allocator spills the
+	   cheapest, putting condition, alternatives and result on the stack. */
 	for (index = 0; index < IR_PRESSURE_VALUES; index += 1)
 	{
 		values[index] = pressure_load(function, block, type, input, 3 + index);
@@ -117,18 +119,23 @@ static void make_pressure(IrModule* module, const IrScalarCase* test, IrType typ
 	}
 	result = ir_emit(function, block, IR_SELECT, type, condition, when_true, when_false);
 	ir_emit_store(function, block, type, output, result, 0);
-	for (index = 0; index < IR_PRESSURE_VALUES; index += 1)
+	for (repeat = 0; repeat < 3; repeat += 1)
 	{
-		ir_emit_store(function, block, type, output, values[index], (1 + index) * 8);
-	}
-	for (index = 0; index < IR_PRESSURE_GUARDS; index += 1)
-	{
-		ir_emit_store(function, block, IRT_I64, output, guards[index], (1 + IR_PRESSURE_VALUES + index) * 8);
+		for (index = 0; index < IR_PRESSURE_VALUES; index += 1)
+		{
+			ir_emit_store(function, block, type, output, values[index], (1 + index) * 8);
+		}
+		for (index = 0; index < IR_PRESSURE_GUARDS; index += 1)
+		{
+			ir_emit_store(function, block, IRT_I64, output, guards[index], (1 + IR_PRESSURE_VALUES + index) * 8);
+		}
 	}
 	ir_emit_store(function, block, type, output, when_true, IR_PRESSURE_TRUE * 8);
 	ir_emit_store(function, block, type, output, when_false, IR_PRESSURE_FALSE * 8);
 	ir_emit_store(function, block, IRT_I64, output, condition, IR_PRESSURE_CONDITION * 8);
 	ir_emit_store(function, block, type, output, result, IR_PRESSURE_RESULT * 8);
+	/* Keep the input pointer, and so its register, live past the select. */
+	pressure_load(function, block, IRT_I64, input, 0);
 	ir_emit_return(function, block, IR_NONE);
 }
 

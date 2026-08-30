@@ -38,6 +38,7 @@ typedef enum
 	IR_ARG,         /* imm = parameter index */
 	IR_GLOBAL_ADDR, /* symbol, imm = addend */
 	IR_FRAME_ADDR,  /* imm = stack slot index */
+	IR_ARGS_ADDR,   /* imm = parameter index; the address just past that incoming argument */
 
 	/* Integer arithmetic. */
 	IR_ADD,
@@ -56,7 +57,8 @@ typedef enum
 	IR_NEG,
 	IR_NOT,
 
-	/* Integer comparisons, producing 0 or 1 in an I32. */
+	/* Integer comparisons, producing 0 or 1 in their own type, which is C's
+	   int on the target. */
 	IR_EQ,
 	IR_NE,
 	IR_SLT,
@@ -201,6 +203,8 @@ typedef struct
 /* ------------------------------------------------------------ construction */
 
 void ir_module_init(IrModule* module, Arena* arena);
+/* Frees what the module's functions allocated outside its arena. */
+void ir_module_free(IrModule* module);
 IrFunc* ir_func_new(IrModule* module, const char* name, IrType return_type, int param_count);
 int ir_block_new(IrFunc* function, const char* label);
 int ir_slot_new(IrFunc* function, int size, int align, const char* name);
@@ -241,6 +245,10 @@ int ir_is_terminator(IrOp op);
 int ir_is_commutative(IrOp op);
 int ir_type_size(IrType type);
 int ir_type_is_float(IrType type);
+/* The integer type a pointer occupies on the selected target. */
+IrType ir_pointer_type(void);
+/* The integer type of the integer of a given byte size. */
+IrType ir_integer_type(int size);
 const char* ir_op_name(IrOp op);
 const char* ir_type_name(IrType type);
 
@@ -251,6 +259,11 @@ void ir_analyze(IrFunc* function);
 int ir_dominates(IrFunc* function, int block_a, int block_b);
 /* Lowest common ancestor in the dominator tree. */
 int ir_dom_lca(IrFunc* function, int block_a, int block_b);
+/* Blocks in the reverse postorder of a walk that follows a branch's second
+   target before its first, so the first - where the condition holds: a loop's
+   body, an if's then - comes straight after the branch, and each loop's blocks
+   stay together ahead of its exit. Both backends lay code out in this order. */
+void ir_layout(IrFunc* function, IntVec* layout);
 
 /* Removes instructions whose results are unused and blocks that are
    unreachable. Returns the number of instructions removed. */
