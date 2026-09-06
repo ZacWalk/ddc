@@ -196,11 +196,12 @@ static int check_bitcasts(void)
 static int check_unreachable(void)
 {
 	const unsigned char* code = (const unsigned char*)(uintptr_t)&ir_unreachable;
-	/* The empty frame has push rbp; mov rbp,rsp before its body. Check the
-	   body itself so linker padding cannot masquerade as the missing trap. */
-	if (code[0] == 0x55 && code[1] == 0x48 &&
-	    ((code[2] == 0x89 && code[3] == 0xe5) || (code[2] == 0x8b && code[3] == 0xec)) &&
-	    (code[4] == 0xcc || (code[4] == 0xcd && code[5] == 3)))
+	/* Frameless leaf functions emit the trap directly; framed ones start with
+	   push rbp; mov rbp, rsp. Accept either encoding of int 3. */
+	if (code[0] == 0xcc || (code[0] == 0xcd && code[1] == 3) ||
+	    (code[0] == 0x55 && code[1] == 0x48 &&
+	     ((code[2] == 0x89 && code[3] == 0xe5) || (code[2] == 0x8b && code[3] == 0xec)) &&
+	     (code[4] == 0xcc || (code[4] == 0xcd && code[5] == 3))))
 	{
 		checks += 1;
 		return 1;

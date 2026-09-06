@@ -234,7 +234,7 @@ Raised with `--target=dos`, where ddc links the program itself
 | --- | --- |
 | `ddc.dos.undefined-symbol` | A function or object the program reaches is defined by no translation unit and not by the runtime |
 | `ddc.dos.duplicate-symbol` | Two translation units define the same external name |
-| `ddc.dos.image-too-large` | Code, data, zeroed storage and stack do not fit the one 64 KiB segment |
+| `ddc.dos.image-too-large` | Program exceeds its 64 KiB segment limit (code, data, zeroed storage and stack in `.COM`, or either the code or data+stack segment in small-model `.EXE`) |
 | `ddc.dos.invalid-relocation` | An address is stored in initialised data narrower than a 16-bit word |
 
 ### Internal

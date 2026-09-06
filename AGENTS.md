@@ -4,9 +4,8 @@ ddc is an optimising C compiler: [README.md](README.md) says what it is and how
 to build, run and test it, and [docs/](docs/) holds one document per subject.
 
 ```powershell
-pwsh -NoProfile -File ./dd.ps1 doctor --json
-pwsh -NoProfile -File ./dd.ps1 build --non-interactive
-pwsh -NoProfile -File ./dd.ps1 test --label ddc --non-interactive
+.\dd.ps1 build          # Debug and Release (./dd build on Linux/macOS)
+.\dd.ps1 test -L ddc    # run CTest suites in Debug and Release
 ```
 
 ## Where things are decided
@@ -18,7 +17,8 @@ in the commit that changes what it describes.
 | Document | Sole authority for |
 | --- | --- |
 | [docs/c23-conformance.md](docs/c23-conformance.md) | **What ddc supports and what it does not**, `defer`, the scope of the C23 work |
-| [docs/design.md](docs/design.md) | Pipeline, IR, optimiser and the backends |
+| [docs/design.md](docs/design.md) | Pipeline, IR and the backends |
+| [docs/optimisation.md](docs/optimisation.md) | Optimisation strategies, pass ordering, equality saturation and vectorisation |
 | [docs/dos.md](docs/dos.md) | The DOS target: what it adds, changes and refuses, its data model, calling convention, runtime and the library interface in `include/ddc.h` |
 | [docs/diagnostics.md](docs/diagnostics.md) | Diagnostic model, output formats, the rules a diagnostic satisfies |
 | [docs/diagnostic-codes.md](docs/diagnostic-codes.md) | The code and warning-group registry |
@@ -78,25 +78,11 @@ language feature: raising the floor is a deliberate decision, recorded in
 
 ## The build system
 
-- `dd.ps1` and `.dd/` are the [dd](https://github.com/ZacWalk/dd) build driver,
-  vendored unmodified, with file hashes in
-  [docs/dd-upstream.json](docs/dd-upstream.json); never customise them for
-  application behaviour. dd documents its
-  [two modes](https://github.com/ZacWalk/dd/blob/main/docs/mcp.md#two-modes)
-  and [commands](https://github.com/ZacWalk/dd/blob/main/docs/cli.md#commands).
-- Project settings live in `dd.psd1` and `CMakeLists.txt`. The manifest is a
-  data-only hashtable loaded with `Import-PowerShellDataFile`: never dot-source
-  or evaluate it, preserve its schema, and keep `targets` an array.
-- Automate with `--non-interactive` and `--json`. Result schema 1 carries `ok`,
-  `exitCode`, `data`, `errors` and `logs`; preserve nonzero exit codes and read
-  the full log before concluding anything.
-- Preview mutations with `--dry-run`. Dry runs execute project code; they are
-  not a sandbox.
-- Dependency URLs and pins live in `cmake/dd-dependencies.json`; ddc has none.
-  Do not update pins, install system packages, reset local cache edits, commit
-  or push without being asked.
-- `dd run ddc '--' ARGS` runs the built compiler; keep the `--` quoted, since
-  PowerShell drops a bare one. `dd targets --json` lists targets.
+- `dd` (POSIX `/bin/sh` on Linux/macOS) and `dd.ps1` (Windows PowerShell 5.1 /
+  PowerShell 7+) are small repo-owned wrappers over `CMakePresets.json`, `cmake`
+  and `ctest`. Pure-CMake dependency helpers live in `cmake/dependencies.cmake`
+  (ddc has no external dependencies in `cmake/dd-dependencies.json`).
+- `.\dd.ps1 run ARGS` (or `./dd run ARGS`) builds Release and runs `ddc`.
 
 ## Project specifics
 

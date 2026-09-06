@@ -4,6 +4,7 @@
 #ifndef DDC_UTIL_H
 #define DDC_UTIL_H
 
+#include <setjmp.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -83,6 +84,18 @@ int write_entire_file(const char* path, const char* data, size_t length);
    same physical file compare equal. Returns 0 if the identity cannot be read. */
 int read_file_identity(const char* path, unsigned long long* device, unsigned long long* number);
 void fatal(const char* format, ...);
+
+typedef struct
+{
+	jmp_buf env;
+} OomJump;
+
+/* Installs an out-of-memory recovery handler and returns the previous one.
+   While non-NULL, allocation failure longjmps instead of calling exit(70). */
+OomJump* util_set_oom_handler(OomJump* handler);
+/* Test fault injection: fails the Nth subsequent xmalloc, xcalloc or xrealloc
+   call (1 fails the very next allocation); 0 disables fault injection. */
+void util_fail_allocation_after(size_t allocations);
 
 /* Rounds up to the next power of two, used for hash table growth. */
 uint32_t next_power_of_two(uint32_t value);

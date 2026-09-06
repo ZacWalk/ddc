@@ -25,12 +25,12 @@ program declares the C runtime functions it calls
 
 ## Build and test
 
-Requires PowerShell 7.4+, CMake 3.24+, Ninja, and MSVC with a Windows SDK.
+Requires CMake 3.24+, Ninja, and MSVC with a Windows SDK (Windows PowerShell 5.1
+or PowerShell 7+ for `.\dd.ps1`, or POSIX `sh` for `./dd` on Linux/macOS).
 
 ```powershell
-pwsh -NoProfile -File ./dd.ps1 doctor   # check the toolchain
-pwsh -NoProfile -File ./dd.ps1 build    # Debug and Release
-pwsh -NoProfile -File ./dd.ps1 test     # every CTest suite, Debug and Release
+.\dd.ps1 build    # Debug and Release (./dd build on Linux/macOS)
+.\dd.ps1 test     # every CTest suite, Debug and Release
 ```
 
 The suites are the unit tests and the diagnostic-registry check and, with MSVC,
@@ -50,6 +50,7 @@ $ddc = "./build/x64-windows/release/bin/ddc.exe"
 & $ddc -c helpers.c -o helpers.obj
 & $ddc main.c helpers.obj -o program.exe
 & $ddc -O2 --emit-ir hello.c        # optimised SSA
+& $ddc -O2 -msse2 hello.c -o hello.exe
 & $ddc -O2 --opt-stats -S hello.c   # e-graph size, saturation, modelled cost
 & $ddc --diagnostics=json -c broken.c
 & $ddc --target=dos --cpu=386 -O2 main.c util.c -o program.com
@@ -60,6 +61,10 @@ earlier `-fdefer` ([docs/c23-conformance.md](docs/c23-conformance.md#defer-n3199
 
 - `-O0` disables the optimiser, `-O1` and `-O2` (the default) enable it, and
   `-O3` raises the saturation budget.
+- `-msse2` enables opt-in 128-bit baseline SSE2 loop auto-vectorisation on
+  `win64` at `-O2` and `-O3` (`-mno-sse2` disables it again; off by default).
+  It uses only baseline SSE2 instructions and works with both the MASM and
+  `--direct-coff` backends ([docs/optimisation.md](docs/optimisation.md#4-opt-in-sse2-auto-vectorisation-vectorize_loops)).
 - Each source file is a separate translation unit, compiled with the same
   language, include, warning and backend options; `.obj` and `.o` inputs are
   linked directly.
@@ -76,32 +81,45 @@ earlier `-fdefer` ([docs/c23-conformance.md](docs/c23-conformance.md#defer-n3199
   otherwise off ([docs/diagnostic-codes.md](docs/diagnostic-codes.md#warning-groups)).
 - `--direct-coff` selects the experimental backend that writes COFF objects
   without `ml64` ([docs/design.md](docs/design.md#direct-coff-output)).
-- `--target=dos` builds a DOS `.COM` instead, on any host and with no other
-  tools, and `include/ddc.h` does the same in memory for a program that embeds
-  ddc through the CMake target `ddc::core` ([docs/dos.md](docs/dos.md)).
+- `--target=dos` builds a DOS `.COM` or small-model MZ `.EXE` instead, on any
+  host and with no other tools, and `include/ddc.h` does the same in memory for
+  a program that embeds ddc through the CMake target `ddc::core`
+  ([docs/dos.md](docs/dos.md)).
 
 ## Where it stands
 
 AMD Ryzen 9 5900XT, medians of 15 runs, alternating the ddc and MSVC
-executables to limit run-order bias. `ddc -O2` against `cl /O2`; lower is better
-and 1.00 is parity. Every executed checksum matches MSVC's.
+executables to limit run-order bias. Lower is better and 1.00 is parity; every
+executed checksum matches MSVC's.
 
-| Benchmark | ddc | cl | ratio | stresses |
+Default `ddc -O2` (scalar) against `cl /O2`:
+
+| Benchmark | ddc `-O2` | `cl /O2` | ratio | stresses |
 | --- | --- | --- | --- | --- |
-| hashmix | 116.6 ms | 116.6 ms | **1.00** | scalar integer and bit manipulation |
-| matmul | 47.4 ms | 55.3 ms | **0.86** | loop nests, array addressing |
-| reduce | 30.1 ms | 17.6 ms | 1.71 | loop invariant work, array reduction |
+| hashmix | 112.6 ms | 111.6 ms | 1.01 | scalar integer and bit manipulation |
+| matmul | 35.4 ms | 47.1 ms | **0.75** | loop nests, array addressing |
+| reduce | 27.8 ms | 16.7 ms | 1.66 | loop invariant work, array reduction |
 
-[docs/performance.md](docs/performance.md) explains the gap and how these
-numbers are measured. To compare on your machine:
+Opt-in `ddc -O2 -msse2` (baseline SSE2) against `cl /O2`:
+
+| Benchmark | ddc `-O2 -msse2` | `cl /O2` | ratio | stresses |
+| --- | --- | --- | --- | --- |
+| hashmix | 111.5 ms | 111.0 ms | **1.00** | scalar integer and bit manipulation |
+| matmul | 35.3 ms | 47.7 ms | **0.74** | loop nests, array addressing |
+| reduce | 13.9 ms | 16.9 ms | **0.82** | loop invariant work, array reduction |
+
+[docs/performance.md](docs/performance.md) explains the differences and how
+these numbers are measured; [docs/optimisation.md](docs/optimisation.md)
+describes the optimisation passes behind them. To compare on your machine:
 
 ```powershell
 pwsh -NoProfile -File bench/run_bench.ps1 -Ddc ./build/x64-windows/release/bin/ddc.exe
+pwsh -NoProfile -File bench/run_bench.ps1 -Ddc ./build/x64-windows/release/bin/ddc.exe -DdcFlags "-O2 -msse2"
 ```
 
-For DOS, libdos's benchmark `dos/bench/bench.c`, counted in emulated cycles by
-libdos's `demu --run PROGRAM --state` (the same on every run), takes 26,887,118
-cycles with 2,039 bytes of code at `ddc -O2`.
+For DOS, libdos's benchmark `examples/bench/bench.c`, counted in emulated cycles by
+libdos's `demu --run PROGRAM --state` (the same on every run), takes 26,833,440
+cycles with 2,038 bytes of code at `ddc -O2`.
 
 ## Layout
 

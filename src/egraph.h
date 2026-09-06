@@ -46,7 +46,8 @@ typedef struct
 	ENode* nodes;
 	int node_count;
 	int node_capacity;
-	int* node_class; /* e-node id -> owning class id, canonicalised on rebuild */
+	int* node_class;               /* e-node id -> owning class id, canonicalised on rebuild */
+	unsigned char* node_canonical; /* 1 when the node is the unique canonical entry for its tuple */
 
 	EClass* classes;
 	int class_count;

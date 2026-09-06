@@ -33,10 +33,12 @@ typedef struct
 	int include_path_count;
 	const char** defines; /* -D NAME or NAME=VALUE */
 	int define_count;
-	int target_dos; /* --target=dos: a .COM through the library in ddc.h */
-	int cpu_386;    /* --cpu=386 */
-	int stack_size; /* --stack=BYTES, or 0 for the default */
-	int show_map;   /* --map: each function kept, its address and size */
+	int target_dos;  /* --target=dos: a .COM or .EXE through the library in ddc.h */
+	int cpu_386;     /* --cpu=386 */
+	int dos_format;  /* 0: default (infer from -o), 1: com, 2: exe */
+	int stack_size;  /* --stack=BYTES, or 0 for the default */
+	int show_map;    /* --map: each function kept, its address and size */
+	int enable_sse2; /* -msse2: opt-in SSE2 loop auto-vectorisation on win64 */
 } DriverOptions;
 
 void driver_defaults(DriverOptions* options);

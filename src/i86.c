@@ -371,7 +371,7 @@ static void classify_values(Gen* gen)
 	{
 		int id = gen->order.data[position];
 		IrOp op = (IrOp)function->insts[id].op;
-		if (ir_is_pure(op) && op != IR_PHI) continue;
+		if (ir_inst_is_pure(function, id) && op != IR_PHI) continue;
 		gen->needed[id] = 1;
 		intvec_push(&work, id);
 	}

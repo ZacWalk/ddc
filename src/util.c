@@ -46,13 +46,25 @@ static void arena_add_block(Arena* arena, size_t minimum)
 {
 	size_t capacity = ARENA_MIN_BLOCK;
 	ArenaBlock* block;
-	while (capacity < minimum) capacity *= 2;
+	char* memory;
+	while (capacity < minimum)
+	{
+		if (capacity > (size_t)-1 / 2)
+		{
+			capacity = minimum;
+			break;
+		}
+		capacity *= 2;
+	}
 	block = (ArenaBlock*)xmalloc(sizeof(ArenaBlock));
-	block->memory = (char*)xmalloc(capacity);
-	block->capacity = capacity;
+	block->memory = NULL;
+	block->capacity = 0;
 	block->used = 0;
 	block->next = arena->head;
 	arena->head = block;
+	memory = (char*)xmalloc(capacity);
+	block->memory = memory;
+	block->capacity = capacity;
 }
 
 void* arena_alloc(Arena* arena, size_t size)
@@ -107,14 +119,16 @@ void intvec_init(IntVec* vec)
 
 void intvec_reserve(IntVec* vec, int capacity)
 {
+	int next_capacity;
 	if (capacity <= vec->capacity) return;
-	if (vec->capacity == 0) vec->capacity = 8;
-	while (vec->capacity < capacity)
+	next_capacity = vec->capacity == 0 ? 8 : vec->capacity;
+	while (next_capacity < capacity)
 	{
-		vec->capacity = vec->capacity > INT_MAX / 2 ? capacity : vec->capacity * 2;
+		next_capacity = next_capacity > INT_MAX / 2 ? capacity : next_capacity * 2;
 	}
-	if ((size_t)vec->capacity > (size_t)-1 / sizeof(int)) fatal("integer vector is too large");
-	vec->data = (int*)xrealloc(vec->data, (size_t)vec->capacity * sizeof(int));
+	if ((size_t)next_capacity > (size_t)-1 / sizeof(int)) fatal("integer vector is too large");
+	vec->data = (int*)xrealloc(vec->data, (size_t)next_capacity * sizeof(int));
+	vec->capacity = next_capacity;
 }
 
 void intvec_push(IntVec* vec, int value)
@@ -173,12 +187,19 @@ void ptrvec_init(PtrVec* vec)
 
 void ptrvec_push(PtrVec* vec, void* value)
 {
+	if (vec->count == INT_MAX) fatal("pointer vector is too large");
 	if (vec->count + 1 > vec->capacity)
 	{
-		if (vec->capacity == 0) vec->capacity = 8;
-		while (vec->capacity < vec->count + 1) vec->capacity *= 2;
-		vec->data = (void**)xrealloc(vec->data, (size_t)vec->capacity * sizeof(void*));
+		int next_capacity = vec->capacity == 0 ? 8 : vec->capacity;
+		while (next_capacity < vec->count + 1)
+		{
+			next_capacity = next_capacity > INT_MAX / 2 ? vec->count + 1 : next_capacity * 2;
+		}
+		if ((size_t)next_capacity > (size_t)-1 / sizeof(void*)) fatal("pointer vector is too large");
+		vec->data = (void**)xrealloc(vec->data, (size_t)next_capacity * sizeof(void*));
+		vec->capacity = next_capacity;
 	}
+	/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound): growth above made room for count + 1 */
 	vec->data[vec->count] = value;
 	vec->count += 1;
 }
@@ -205,10 +226,18 @@ void sb_init(StrBuf* buffer)
 
 static void sb_reserve(StrBuf* buffer, size_t needed)
 {
-	if (buffer->count + needed + 1 <= buffer->capacity) return;
-	if (buffer->capacity == 0) buffer->capacity = 256;
-	while (buffer->capacity < buffer->count + needed + 1) buffer->capacity *= 2;
-	buffer->data = (char*)xrealloc(buffer->data, buffer->capacity);
+	size_t required;
+	size_t next_capacity;
+	if (needed > (size_t)-1 - buffer->count - 1) fatal("string buffer is too large");
+	required = buffer->count + needed + 1;
+	if (required <= buffer->capacity) return;
+	next_capacity = buffer->capacity == 0 ? 256 : buffer->capacity;
+	while (next_capacity < required)
+	{
+		next_capacity = next_capacity > (size_t)-1 / 2 ? required : next_capacity * 2;
+	}
+	buffer->data = (char*)xrealloc(buffer->data, next_capacity);
+	buffer->capacity = next_capacity;
 }
 
 void sb_addch(StrBuf* buffer, char value)
@@ -264,23 +293,45 @@ void sb_free(StrBuf* buffer)
 	buffer->capacity = 0;
 }
 
+static OomJump* oom_handler = NULL;
+static size_t oom_fail_countdown = 0;
+
+OomJump* util_set_oom_handler(OomJump* handler)
+{
+	OomJump* previous = oom_handler;
+	oom_handler = handler;
+	return previous;
+}
+
+void util_fail_allocation_after(size_t allocations)
+{
+	oom_fail_countdown = allocations;
+}
+
+static int should_fail_allocation(void)
+{
+	if (oom_fail_countdown == 0) return 0;
+	oom_fail_countdown -= 1;
+	return oom_fail_countdown == 0;
+}
+
 void* xmalloc(size_t size)
 {
-	void* result = malloc(size != 0 ? size : 1);
+	void* result = should_fail_allocation() ? NULL : malloc(size != 0 ? size : 1);
 	if (result == NULL) fatal("out of memory allocating %zu bytes", size);
 	return result;
 }
 
 void* xcalloc(size_t count, size_t size)
 {
-	void* result = calloc(count != 0 ? count : 1, size != 0 ? size : 1);
+	void* result = should_fail_allocation() ? NULL : calloc(count != 0 ? count : 1, size != 0 ? size : 1);
 	if (result == NULL) fatal("out of memory allocating %zu elements", count);
 	return result;
 }
 
 void* xrealloc(void* pointer, size_t size)
 {
-	void* result = realloc(pointer, size != 0 ? size : 1);
+	void* result = should_fail_allocation() ? NULL : realloc(pointer, size != 0 ? size : 1);
 	if (result == NULL) fatal("out of memory reallocating %zu bytes", size);
 	return result;
 }
@@ -322,6 +373,7 @@ int write_entire_file(const char* path, const char* data, size_t length)
 void fatal(const char* format, ...)
 {
 	va_list arguments;
+	if (oom_handler != NULL) longjmp(oom_handler->env, 1);
 	va_start(arguments, format);
 	fprintf(stderr, "ddc: fatal: ");
 	vfprintf(stderr, format, arguments);

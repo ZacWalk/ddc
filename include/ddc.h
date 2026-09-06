@@ -35,6 +35,12 @@ typedef enum
 	DDC_CPU_386 = 1   /* a 386's: still 16-bit code, with more to say it with */
 } DdcCpu;
 
+typedef enum
+{
+	DDC_DOS_COM = 0, /* tiny model: code, data and stack in one 64 KiB segment, loaded at 100h */
+	DDC_DOS_EXE = 1  /* small model: separate 64 KiB code and data segments, MZ executable */
+} DdcDosFormat;
+
 typedef struct
 {
 	const char* const* include_dirs;
@@ -46,6 +52,7 @@ typedef struct
 	int suppress_warnings; /* -w */
 	int optimisation;      /* 0 to 3; 2 unless set */
 	DdcCpu cpu;
+	DdcDosFormat format;
 	int standard;   /* 11, 17 or 23; 23 unless set */
 	int defer;      /* the defer statement, as -fdefer enables it */
 	int stack_size; /* bytes of stack above the program; 2048 unless set */
@@ -55,14 +62,14 @@ typedef struct
 typedef struct
 {
 	const char* name;
-	int address; /* its offset in the program's segment; the image starts at 100h */
+	int address; /* its offset in the code segment: from 100h in a .COM, from 0 in an .EXE */
 	int size;
 } DdcFunction;
 
 typedef struct
 {
 	int ok;
-	unsigned char* image; /* the .COM, loaded at offset 100h */
+	unsigned char* image; /* the .COM (loaded at 100h) or MZ .EXE image */
 	size_t image_size;
 	int code_size;
 	int data_size;

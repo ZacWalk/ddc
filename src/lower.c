@@ -255,7 +255,9 @@ static int read_variable_recursive(Lower* lower, int variable, int block)
 	if (function->blocks[block].preds.count == 0)
 	{
 		/* Unreachable or entry read of an uninitialised variable. */
-		value = ir_make(function, IR_CONST, lower->type_of_local[variable], IR_NONE, IR_NONE, IR_NONE);
+		IrType local_type = lower->type_of_local[variable];
+		value = ir_make(function, ir_type_is_float(local_type) ? IR_FCONST : IR_CONST, local_type, IR_NONE, IR_NONE,
+		                IR_NONE);
 		function->insts[value].imm = 0;
 		ir_attach_front(function, block, value);
 		write_variable(lower, variable, block, value);
@@ -365,7 +367,8 @@ static void remove_trivial_phis(IrFunc* function)
 					int terminator = entry_block->instructions.count > 0
 					                     ? entry_block->instructions.data[entry_block->instructions.count - 1]
 					                     : IR_NONE;
-					same = ir_make(function, IR_CONST, (IrType)inst->type, IR_NONE, IR_NONE, IR_NONE);
+					same = ir_make(function, ir_type_is_float((IrType)inst->type) ? IR_FCONST : IR_CONST,
+					               (IrType)inst->type, IR_NONE, IR_NONE, IR_NONE);
 					function->insts[same].imm = 0;
 					function->insts[same].block = function->entry;
 					if (terminator != IR_NONE && ir_is_terminator((IrOp)function->insts[terminator].op))
@@ -582,6 +585,20 @@ static int lower_address(Lower* lower, Node* node)
 	}
 }
 
+static int emit_typed_load(Lower* lower, Type* type, int address)
+{
+	int id = ir_emit_load(lower->func, open_block(lower), ir_type_of(type), address, 0);
+	if (type != NULL && type->is_volatile) lower->func->insts[id].flags |= IR_FLAG_VOLATILE;
+	return id;
+}
+
+static int emit_typed_store(Lower* lower, Type* type, int address, int value)
+{
+	int id = ir_emit_store(lower->func, open_block(lower), ir_type_of(type), address, value, 0);
+	if (type != NULL && type->is_volatile) lower->func->insts[id].flags |= IR_FLAG_VOLATILE;
+	return id;
+}
+
 /* Loads the value of an lvalue expression. */
 static int lower_load(Lower* lower, Node* node)
 {
@@ -593,7 +610,7 @@ static int lower_load(Lower* lower, Node* node)
 	if (type_needs_memory(node->type)) return lower_address(lower, node);
 	address = lower_address(lower, node);
 	if (lower->current_block == IR_NONE) return IR_NONE;
-	return ir_emit_load(lower->func, open_block(lower), ir_type_of(node->type), address, 0);
+	return emit_typed_load(lower, node->type, address);
 }
 
 static void lower_store(Lower* lower, Node* target, int value)
@@ -608,7 +625,7 @@ static void lower_store(Lower* lower, Node* target, int value)
 	{
 		int address = lower_address(lower, target);
 		if (lower->current_block == IR_NONE) return;
-		ir_emit_store(lower->func, open_block(lower), ir_type_of(target->type), address, value, 0);
+		emit_typed_store(lower, target->type, address, value);
 	}
 }
 
@@ -888,7 +905,7 @@ static int lower_compound_assign(Lower* lower, Node* node)
 	if (!in_register) address = lower_address(lower, node->lhs);
 	if (lower->current_block == IR_NONE) return IR_NONE;
 	old_value = in_register ? read_variable(lower, node->lhs->var->slot, open_block(lower))
-	                        : ir_emit_load(lower->func, open_block(lower), ir_type_of(node->lhs->type), address, 0);
+	                        : emit_typed_load(lower, node->lhs->type, address);
 	old_value = convert_value(lower, old_value, node->lhs->type, value_type);
 	right = lower_expression(lower, node->rhs);
 	if (lower->current_block == IR_NONE) return IR_NONE;
@@ -927,7 +944,7 @@ static int lower_compound_assign(Lower* lower, Node* node)
 	}
 	else
 	{
-		ir_emit_store(lower->func, open_block(lower), ir_type_of(node->lhs->type), address, result, 0);
+		emit_typed_store(lower, node->lhs->type, address, result);
 	}
 	return result;
 }
@@ -945,7 +962,7 @@ static int lower_post_increment(Lower* lower, Node* node)
 	if (!in_register) address = lower_address(lower, node->lhs);
 	if (lower->current_block == IR_NONE) return IR_NONE;
 	old_value = in_register ? read_variable(lower, node->lhs->var->slot, open_block(lower))
-	                        : ir_emit_load(lower->func, open_block(lower), type, address, 0);
+	                        : emit_typed_load(lower, node->lhs->type, address);
 
 	if (ir_type_is_float(type))
 	{
@@ -972,7 +989,7 @@ static int lower_post_increment(Lower* lower, Node* node)
 	}
 	else
 	{
-		ir_emit_store(lower->func, open_block(lower), type, address, updated, 0);
+		emit_typed_store(lower, node->lhs->type, address, updated);
 	}
 	return old_value;
 }
@@ -1029,7 +1046,7 @@ static int lower_expression(Lower* lower, Node* node)
 		int address = lower_address(lower, node);
 		if (lower->current_block == IR_NONE) return IR_NONE;
 		if (type_needs_memory(node->type)) return address;
-		return ir_emit_load(lower->func, open_block(lower), ir_type_of(node->type), address, 0);
+		return emit_typed_load(lower, node->type, address);
 	}
 	case ND_MEMBER: return lower_load(lower, node);
 	case ND_DEREF:
@@ -1095,7 +1112,7 @@ static int lower_expression(Lower* lower, Node* node)
 		if (node->type != NULL && type_needs_memory(node->type))
 		{
 			int destination = lower_address(lower, node->lhs);
-			int source = lower_address(lower, node->rhs);
+			int source = lower_expression(lower, node->rhs);
 			lower_aggregate_copy(lower, destination, source, node->type->size);
 			return destination;
 		}
@@ -1178,7 +1195,11 @@ static void lower_initializer(Lower* lower, Obj* object, InitElem* elements)
 			}
 			else
 			{
-				ir_emit_store(lower->func, open_block(lower), ir_type_of(element->type), address, value, 0);
+				int store_id = emit_typed_store(lower, element->type, address, value);
+				if (object->type != NULL && object->type->is_volatile)
+				{
+					lower->func->insts[store_id].flags |= IR_FLAG_VOLATILE;
+				}
 			}
 		}
 	}
@@ -1402,16 +1423,36 @@ static void lower_switch(Lower* lower, Node* node)
 	for (index = 0; index < cases.count; index += 1)
 	{
 		Node* entry = (Node*)cases.data[index];
+		IrType cond_ir = ir_type_of(node->cond->type);
+		int bits = ir_type_size(cond_ir) * 8;
+		unsigned long long mask = bits >= 64 ? ~0ull : ((1ull << bits) - 1ull);
+		int is_unsigned = node->cond->type != NULL && node->cond->type->is_unsigned;
+		unsigned long long low_raw = (unsigned long long)entry->int_value & mask;
+		unsigned long long high_raw = (unsigned long long)entry->case_end & mask;
+		long long low = (long long)((!is_unsigned && bits < 64 && (low_raw >> (bits - 1)) != 0) ? (low_raw | ~mask)
+		                                                                                        : low_raw);
+		long long high = (long long)((!is_unsigned && bits < 64 && (high_raw >> (bits - 1)) != 0) ? (high_raw | ~mask)
+		                                                                                          : high_raw);
 		int target;
 		int next_test;
 		int condition;
-		int constant;
 		if (lower->current_block == IR_NONE) break;
 		if (entry->is_default) continue;
+		if (low != high && (is_unsigned ? high_raw < low_raw : high < low)) continue;
 		target = case_dispatch_block(lower, entry);
 		next_test = new_block(lower, "switch.test");
-		constant = emit_const(lower, ir_type_of(node->cond->type), entry->int_value);
-		condition = emit(lower, IR_EQ, int_ir(), value, constant, IR_NONE);
+		if (low == high)
+		{
+			int constant = emit_const(lower, cond_ir, low);
+			condition = emit(lower, IR_EQ, int_ir(), value, constant, IR_NONE);
+		}
+		else
+		{
+			int base = emit_const(lower, cond_ir, low);
+			int span = emit_const(lower, cond_ir, (long long)((high_raw - low_raw) & mask));
+			int diff = emit(lower, IR_SUB, cond_ir, value, base, IR_NONE);
+			condition = emit(lower, IR_ULE, int_ir(), diff, span, IR_NONE);
+		}
 		emit_branch(lower, condition, target, next_test);
 		seal_block(lower, next_test);
 		lower->current_block = next_test;
@@ -1734,6 +1775,7 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 		if (local->slot < 0) continue;
 		lower->type_of_local[local->slot] = ir_type_of(local->type);
 		if (type_needs_memory(local->type)) lower->in_memory[local->slot] = 1;
+		if (local->type != NULL && local->type->is_volatile) lower->in_memory[local->slot] = 1;
 		/* A compound literal is addressable by construction, so it always
 		   needs a stack slot even when its type would fit in a register. */
 		if (local->is_compound_literal) lower->in_memory[local->slot] = 1;

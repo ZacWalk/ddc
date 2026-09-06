@@ -25,6 +25,10 @@ typedef enum
 	IRT_I64,
 	IRT_F32,
 	IRT_F64,
+	IRT_V4I32,
+	IRT_V2I64,
+	IRT_V4F32,
+	IRT_V2F64,
 	IRT_TYPE_COUNT
 } IrType;
 
@@ -90,6 +94,21 @@ typedef enum
 	IR_BITCAST, /* preserves bits; source and result have the same byte width */
 
 	IR_SELECT, /* integer arg0 != 0 ? arg1 : arg2; both values match the result type */
+
+	/* 128-bit SSE2 vector operations (emitted only when -msse2 is enabled). */
+	IR_VZERO,    /* all-zero 128-bit vector of `type` */
+	IR_VSPLAT,   /* broadcast scalar arg0 to all lanes of vector `type` */
+	IR_VSHL_IMM, /* shift each lane of vector arg0 left by imm */
+	IR_VSHR_IMM, /* logical shift each lane of vector arg0 right by imm */
+	IR_VSAR_IMM, /* arithmetic shift each i32 lane of v4i32 arg0 right by imm */
+	IR_VSMAX,    /* signed 4xi32 lane-wise maximum */
+	IR_VSMIN,    /* signed 4xi32 lane-wise minimum */
+	IR_VHADD,    /* horizontal sum across lanes of vector arg0 -> scalar `type` */
+	IR_VHAND,    /* horizontal bitwise AND across lanes of vector arg0 -> scalar `type` */
+	IR_VHOR,     /* horizontal bitwise OR across lanes of vector arg0 -> scalar `type` */
+	IR_VHXOR,    /* horizontal bitwise XOR across lanes of vector arg0 -> scalar `type` */
+	IR_VHMAX,    /* horizontal signed i32 maximum across lanes of v4i32 arg0 -> i32 */
+	IR_VHMIN,    /* horizontal signed i32 minimum across lanes of v4i32 arg0 -> i32 */
 
 	/* Memory and calls. */
 	IR_LOAD,   /* arg0 = address, imm = byte offset */
@@ -241,10 +260,15 @@ void ir_set_arg(IrFunc* function, int id, int index, int value);
 int ir_phi_pred(IrFunc* function, int id, int index);
 void ir_phi_set_pred(IrFunc* function, int id, int index, int block);
 int ir_is_pure(IrOp op);
+/* Pure and guaranteed not to trap at run time (for example, integer division
+   only when its divisor is a provably non-trapping constant). */
+int ir_inst_is_pure(IrFunc* function, int id);
 int ir_is_terminator(IrOp op);
 int ir_is_commutative(IrOp op);
 int ir_type_size(IrType type);
 int ir_type_is_float(IrType type);
+int ir_type_is_vector(IrType type);
+int ir_type_uses_xmm(IrType type);
 /* The integer type a pointer occupies on the selected target. */
 IrType ir_pointer_type(void);
 /* The integer type of the integer of a given byte size. */

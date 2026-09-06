@@ -3,6 +3,7 @@
    programs held in memory. */
 #include "ddc.h"
 #include "i86_encode.h"
+#include "opt.h"
 #include "target.h"
 #include "type.h"
 #include "util.h"
@@ -100,6 +101,11 @@ static void move_tests(I86Asm* as)
 	expect(as, "\x93", 1, "xchg ax,bx");
 	i86_mov_from_segment(as, I86_AX, I86_CS);
 	expect(as, "\x8c\xc8", 2, "mov ax,cs");
+	i86_mov_to_segment(as, I86_DS, I86_AX);
+	i86_mov_to_segment(as, I86_ES, I86_AX);
+	expect(as, "\x8e\xd8\x8e\xc0", 4, "mov ds,ax; mov es,ax");
+	i86_mov_to_segment(as, I86_CS, I86_AX);
+	expect_refused(as, "mov cs,ax is refused");
 	i86_push(as, i86_reg(&a, I86_AX));
 	i86_push(as, i86_mem(&a, I86_BP, I86_NOREG, 4));
 	i86_pop(as, i86_reg(&a, I86_CX));
@@ -497,6 +503,35 @@ static void library_tests(void)
 	      "a program that does not fit 64 KiB is refused");
 	ddc_dos_result_free(&result);
 
+	/* Small-model MZ .EXE: separate 64 KiB code and data segments. */
+	{
+		DdcDosOptions exe_options;
+		ddc_dos_options_init(&exe_options);
+		exe_options.format = DDC_DOS_EXE;
+		check(compile_one("int main(void) { return 42; }\n", &exe_options, &result) && result.ok &&
+		          result.image_size >= 34 && result.image[0] == 'M' && result.image[1] == 'Z' &&
+		          result.data_size == 0 && result.bss_size == 0 && result.function_count == 2 &&
+		          strcmp(result.functions[0].name, "__ddc_start") == 0 && result.functions[0].address == 0,
+		      "small-model .EXE produces an MZ image starting at CS:0000 with no BSS");
+		ddc_dos_result_free(&result);
+
+		check(compile_one("char big[60000];\nint main(void) { return big[0]; }\n", &exe_options, &result) &&
+		          result.ok && result.image[0] == 'M' && result.image[1] == 'Z' && result.bss_size == 60000 &&
+		          result.image_size < 1024,
+		      "a 60 KiB BSS fits small-model .EXE without inflating the file");
+		ddc_dos_result_free(&result);
+
+		check(compile_one("int main(void) { return (int)__psp(); }\n", &exe_options, &result) && result.ok &&
+		          result.bss_size == 2,
+		      "__psp() pulls in the 2-byte PSP storage in an .EXE");
+		ddc_dos_result_free(&result);
+
+		check(!compile_one("char huge[65000];\nint main(void) { return huge[0]; }\n", &exe_options, &result) &&
+		          mentions(result.diagnostics_json, "\"ddc.dos.image-too-large\""),
+		      "an .EXE whose data and stack exceed 64 KiB is still refused");
+		ddc_dos_result_free(&result);
+	}
+
 	check(!compile_one("int x;\nchar c = (char)&x;\nint main(void) { return c; }\n", &options, &result) &&
 	          mentions(result.diagnostics_json, "\"ddc.dos.invalid-relocation\""),
 	      "an address does not fit a byte of initialised data");
@@ -529,6 +564,81 @@ static void library_tests(void)
 		check(!ddc_dos_compile(missing, 1, &sources.base, &options, &result) &&
 		          mentions(result.diagnostics, "cannot open 'absent.c'") && sources.asked == 1,
 		      "a source the caller cannot supply is an error, not a file opened");
+		ddc_dos_result_free(&result);
+	}
+
+	{
+		static const char* const single[] = {"main.c"};
+		static const char* const single_text[] = {"int helper(int x) { return x + 1; }\n"
+		                                          "int main(void) { return helper(41); }\n"};
+		static const size_t fail_points[] = {1, 2, 3, 5, 10, 20, 40, 80, 160, 320};
+		TargetKind saved_target = target_kind();
+		DdcDosResult baseline;
+		int oom_hits = 0;
+		size_t point;
+
+		target_select(TARGET_WIN64);
+		memory_sources(&sources, single, single_text, 1);
+		check(!ddc_dos_compile(single, 1, &sources.base, &options, NULL) && target_kind() == TARGET_WIN64,
+		      "ddc_dos_compile rejects a NULL result pointer without crashing or changing target");
+		ddc_dos_result_free(NULL);
+
+		check(ddc_dos_compile(single, 1, &sources.base, &options, &baseline) && baseline.image_size > 0,
+		      "baseline compilation succeeds before OOM fault injection");
+
+		for (point = 0; point < sizeof(fail_points) / sizeof(fail_points[0]); point += 1)
+		{
+			int ok;
+			memory_sources(&sources, single, single_text, 1);
+			util_fail_allocation_after(fail_points[point]);
+			ok = ddc_dos_compile(single, 1, &sources.base, &options, &result);
+			util_fail_allocation_after(0);
+			if (!ok)
+			{
+				oom_hits += 1;
+				check(!result.ok && result.error_count == 1 && result.image == NULL && result.functions == NULL &&
+				          result.ir == NULL && mentions(result.diagnostics, "out of memory") &&
+				          mentions(result.diagnostics_json, "out of memory") && target_kind() == TARGET_WIN64,
+				      "simulated OOM returns an error result cleanly and restores target");
+			}
+			ddc_dos_result_free(&result);
+		}
+		check(oom_hits >= 4, "simulated OOM triggered across multiple compilation stages");
+
+		memory_sources(&sources, single, single_text, 1);
+		check(ddc_dos_compile(single, 1, &sources.base, &options, &result) && result.ok &&
+		          result.image_size == baseline.image_size &&
+		          memcmp(result.image, baseline.image, baseline.image_size) == 0 && target_kind() == TARGET_WIN64,
+		      "subsequent compilation succeeds with identical output after OOM recovery");
+		ddc_dos_result_free(&result);
+		ddc_dos_result_free(&baseline);
+		target_select(saved_target);
+	}
+
+	{
+		TargetKind saved_target = target_kind();
+		OptOptions opt;
+		static const char* const sc_name[] = {"sc.c"};
+		static const char* const sc_text[] = {
+			"int pick(int a, int b) { return a > 0 && b < 10; }\n"
+			"int main(void) { return pick(1, 2); }\n",
+		};
+		DdcDosOptions ir_options;
+
+		target_select(TARGET_DOS);
+		opt_defaults(&opt, 2);
+		check(!opt.if_convert, "opt_defaults disables if_convert on TARGET_DOS");
+		target_select(TARGET_WIN64);
+		opt_defaults(&opt, 2);
+		check(opt.if_convert != 0, "opt_defaults enables if_convert on TARGET_WIN64");
+		target_select(saved_target);
+
+		ddc_dos_options_init(&ir_options);
+		ir_options.emit_ir = 1;
+		memory_sources(&sources, sc_name, sc_text, 1);
+		check(ddc_dos_compile(sc_name, 1, &sources.base, &ir_options, &result) && result.ir != NULL &&
+		          !mentions(result.ir, "select "),
+		      "DOS -O2 keeps short-circuit branches instead of emitting IR_SELECT");
 		ddc_dos_result_free(&result);
 	}
 }

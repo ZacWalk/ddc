@@ -1,7 +1,8 @@
 # Design
 
 How ddc turns C into an executable. What it accepts is in
-[c23-conformance.md](./c23-conformance.md), how it reports problems in
+[c23-conformance.md](./c23-conformance.md), how each optimisation pass works in
+[optimisation.md](./optimisation.md), how it reports problems in
 [diagnostics.md](./diagnostics.md), and how its code is measured in
 [performance.md](./performance.md).
 
@@ -9,9 +10,9 @@ How ddc turns C into an executable. What it accepts is in
 
 ```
 source -> lex.c -> pp.c -> parse.c -> lower.c -> egraph.c + opt.c -> x64.c -> ml64 + link
-          tokens   macros  typed AST  SSA IR     equality saturation assembly
+          tokens   macros  typed AST  SSA IR     optimiser           assembly
                                                                    -> i86.c -> dos_link.c
-                                                                      16-bit   a DOS .COM
+                                                                      16-bit   DOS .COM/.EXE
 ```
 
 `driver.c` runs the pipeline once per source file, each a separate translation
@@ -27,7 +28,10 @@ Two design choices matter downstream:
   hash-conses them and wants dense indices for union-find and cost tables.
 - **Pure and effectful instructions are separated.** Pure ones carry no
   ordering constraints and may float anywhere their operands dominate; loads,
-  stores, calls and terminators stay pinned. This makes code motion cheap.
+  stores, calls, terminators and potentially trapping integer divisions or
+  remainders (any whose divisor is not a provably non-trapping constant, i.e.
+  `0`, or `-1` for signed division) stay pinned. This makes code motion cheap
+  without hoisting a trap past a guard.
 
 SSA is built during the AST walk (Braun et al.) rather than by emitting loads
 and stores and cleaning up, so the optimiser sees a clean graph immediately.
@@ -44,7 +48,7 @@ and stores and cleaning up, so the optimiser sees a clean graph immediately.
 | `src/ir.c` | SSA IR, dominators, loop depth, block layout, verifier, printer |
 | `src/lower.c` | AST to SSA |
 | `src/egraph.c` | e-graph engine |
-| `src/opt.c` | rewrite rules, cost model, extraction, code motion, inlining, strength reduction, unrolling |
+| `src/opt.c` | rewrite rules, cost model, extraction, code motion, inlining, load forwarding, if-conversion, SSE2 vectorisation, strength reduction, unrolling |
 | `src/x64.c` | register allocation and code emission |
 | `src/x64_encode.c`, `src/coff.c` | typed instruction encoding and COFF serialisation |
 | `src/target.c` | the data model of each target |
@@ -52,164 +56,34 @@ and stores and cleaning up, so the optimiser sees a clean graph immediately.
 | `src/dos_link.c`, `src/api.c`, `include/ddc.h` | DOS objects, runtime and linker; the library interface |
 | `src/driver.c`, `src/main.c` | pipeline, assembler and linker, CLI |
 
-## Equality saturation
+## Optimiser
 
-Conventional optimisers rewrite the IR in place: if instruction combining
-destroys the shape the vectoriser needed, that opportunity is gone for good —
-the phase-ordering problem. ddc uses **equality saturation** instead, where
-rewrites only ever *add* to an e-graph:
-
-- an **e-node** is an operator with child *classes*, hash-consed so identical
-  expressions share a class (global value numbering comes for free);
-- an **e-class** is a set of e-nodes known to be equal;
-- `x * 8`, `x << 3` and shift-add forms all coexist in one class.
-
-Nothing commits to a representation until extraction, which picks the globally
-cheapest node in every class with a cost model tuned for Zen 3, iterated to a
-fixed point. Among equally cheap nodes it prefers the one whose value is ready
-soonest after the phis it depends on, by the same model's latencies, so a
-loop's recurrence passes through as few operations as the rewrites allow:
-`(total + x) + c` is extracted as `total + (x + c)`, and `(v + 16 * a) - a`,
-where `v` arrives last, as `v + (16 * a - a)`. A value that depends on no phi
-is ready soonest when what arrives last is used last, each load or call
-arriving at its place in the function, so the products of an unrolled loop are
-summed as they arrive rather than all held until the last. Constant folding is
-an e-class analysis, so it propagates through merges without a separate pass.
-`-O0` skips the optimiser; `-O3` raises the e-graph and saturation budget.
-
-Integer folding and rewrite constants use unsigned host arithmetic, then
-canonicalise to the IR width: overflow and the sign bit are bit patterns, not
-signed host overflow, and combined shift counts are checked before addition.
-
-On the Windows target the rules also rewrite a 32-bit division or remainder by
-a constant as a multiplication by a magic number in 64 bits, chosen by
-Granlund and Montgomery's bound so that the quotient is exact for every
-dividend, and a signed division by a power of two as a biased shift.
-
-A function's e-graph holds at most 120,000 nodes at `-O2` and 400,000 at
-`-O3`, and at most 32 for each node it starts with, 128 at `-O3`:
-associativity and commutativity alone give a long sum every order of its
-terms, and the rewrites that pay are found in the early rounds. At the budget,
-insertion rejects new expressions rather than substituting one of their
-operands. A rejected rewrite adds no equivalence, and IR values that cannot
-enter the graph keep their original instructions.
-
-Extraction produces expressions with no location. Each is pushed as **early**
-as its operands allow, sunk to the dominator-tree meet of its uses, and hoisted
-back to the **shallowest loop depth** on that path. Loop invariant code motion,
-partial redundancy elimination and common subexpression elimination all fall
-out of that one placement rule rather than three passes. Within its block, a
-value goes in just before the first pinned instruction that reads it, or
-earlier, once its operands are in place, when it is the last reader of a value
-made in the block: it then frees a register rather than holding one.
-
-Because extraction merges expressions found in unrelated blocks, the result is
-verified: every operand must be defined in a block dominating its use, and the
-phis must lead their blocks. On
-failure the function is restored from a snapshot, so a bad extraction costs
-optimisation quality, never correctness.
-
-## Inlining, strength reduction and unrolling
-
-Three transformations of whole loops and calls run around saturation, on the
-Windows target only: a DOS `.COM` keeps its calls, since its code and data
-share 64 KB, and its addresses are 16 bits wide.
-
-- **Inlining.** Before any function is optimised, a direct call to a function
-  of the same unit with at most 48 instructions is replaced by a copy of its
-  body, so the copy is optimised for the caller's arguments:
-  `rotate_left(v, 7)` becomes two shifts by constants. Variadic and
-  self-recursive callees, and calls whose argument or result types differ from
-  the callee's, are left alone, and a caller grows at most fourfold.
-- **Strength reduction.** In a counted loop - one entry, one back edge, and a
-  header that tests a phi stepping by a positive constant against a bound -
-  each load or store address that is an affine function of the counter becomes
-  a pointer phi of its own that advances by a constant, and addresses that
-  differ by a constant share one. An index computed in 32 bits is sign
-  extended into the address; the extension is distributed over its arithmetic
-  only where interval arithmetic over constants and the counters of the
-  enclosing loops proves that none of it wraps, so the transformation never
-  depends on signed overflow being undefined. It runs before saturation, which
-  then simplifies and places the start values.
-- **Unrolling.** A counted loop whose iteration is the header's test and a
-  chain of blocks running straight back to it, and whose trip count is a
-  constant multiple of eight, four or two, runs that many iterations per test.
-  The chain becomes one block, which gains copies of the iteration, each
-  taking the values the copy before it leaves for the header's phis. Only what
-  depends on the phis or touches memory is copied, at most 32 instructions
-  in all, and each copy's counter and pointers are the phi plus a constant
-  rather than a chain of additions. It runs after strength reduction, so
-  saturation folds the copies' addresses into displacements and their sums
-  into a tree. A loop whose trip count is not a known multiple stays rolled:
-  there is no remainder loop.
+Rather than running a long sequence of destructive in-place passes, ddc pairs
+a small set of pre-saturation CFG and loop transforms (inlining, load
+forwarding, if-conversion, opt-in `-msse2` vectorisation, strength reduction
+and loop unrolling) with **equality saturation** over a hash-consed e-graph
+(`src/egraph.c`, `src/opt.c`), followed by two-stage DAG-aware extraction,
+dominator-based global code motion, register-pressure-aware intra-block
+scheduling and branch folding. [optimisation.md](./optimisation.md) owns the
+pass ordering, rewrite rules, budgets, cost model and vectorisation rules in
+full.
 
 ## Backend
 
-`x64.c` splits critical edges, and every edge from a branch into a block with
-phis, so a branch's own edges never carry copies. It lays blocks out in the
-order `ir_layout` gives both backends: a loop's body or an `if`'s then-arm comes
-straight after its branch, and each loop's blocks stay together ahead of its
-exit. A branch on an integer comparison evaluates the comparison itself, as a
-`cmp` and a conditional jump that falls through to whichever successor comes
-next, so a comparison is materialised as 0 or 1 only where its value is used.
-A loop's back edge into a header that does nothing but test its phis repeats
-that test, once its phi copies are made, so a loop takes one branch per
-iteration; and a block that a jump reaches from further down - a loop's head -
-starts on a 16-byte boundary.
-
-Integer constants never occupy a register: an instruction that can encode one
-as a 32-bit immediate does, and any other use loads it into a scratch register
-just before the instruction. A rotation by a constant, `(x << c) | (x >> (w -
-c))`, is one `rol`.
-
-Registers are allocated by a linear scan over lifetimes that are lists of
-ranges, one for each run of blocks where a value is live, with holes between
-them, so a loop accumulator that is also read after the loop can share its
-register with its update in the loop's tail. Instruction `i` reads its operands
-and writes its result at position `2i + 1`, and a value live into a block
-starts at the even position before its first instruction. The scan understands
-**clobber constraints**: a register is unavailable to a value live across a
-point that requires it (`rax`/`rdx` at a division, `rcx` at a variable shift,
-all volatiles at a call). Each value prefers, in order, the register of a
-two-address operand that dies where the value is made, that of the phi it
-feeds, that of one of its own inputs when it is a phi, and the register its
-value arrives or leaves in: an argument's, a call result's, the return
-value's, a variable shift count's `rcx`, a dividend's `rax`. A shift's other
-operand and result, and a divisor, keep out of the registers their
-instruction claims. With no register free, a value takes one from intervals
-whose uses and definitions, each weighted eight times more for every loop
-around it, weigh less in total, which are spilled, or it is spilled itself.
-A spilled address of a global or a stack slot gets no slot: each use
-recomputes it. `r10`, `r11`, `xmm4` and `xmm5` are reserved so spilled
-operands always have a landing place.
-
-Addressing folds an indexed access's scaling and addition into a
-`base + index*scale + disp` memory operand, with scales 1, 2, 4 and 8 and
-signed 32-bit displacements for integer and floating-point loads and stores, so
-`c[i]` on a global array is three instructions:
-
-```asm
-lea     rcx, c
-movsxd  rdx, eax
-mov     eax, DWORD PTR [rcx+rdx*4]
-```
-
-A global base needs its own `lea`, because x86-64 cannot combine RIP-relative
-addressing with an index register; signed index extensions and narrow integer
-wrapping stay explicit, and unsupported expressions keep their arithmetic. Live
-ranges track the selected operands, and stores handle a base, index and value
-that all spill.
-
-When an arithmetic result begins where one of its operands ends, it may take
-that operand's register, so the two-address x86 form needs no copy. Integer
-commutative operations may reuse either operand; floating-point and
-noncommutative ones keep their operand order. A `lea` or a load may reuse a
-register of its address. Both backends stage fixed-register memory operands as
-parallel copies, so overlapping register assignments survive.
+`x64.c` turns optimised SSA into Windows x86-64 code through a pipeline shared
+by both the MASM and `--direct-coff` emitters: critical-edge splitting,
+block layout (`ir_layout`), addressing and load folding, linear-scan register
+allocation with lifetime holes and clobber constraints, empty-trampoline
+pruning, loop-head alignment and frame layout. The instruction-selection,
+allocation and pure-SSE2 lowering strategies are detailed in
+[optimisation.md](./optimisation.md#backend-optimisations).
 
 Frames of 4096 bytes or more are probed with the CRT's `__chkstk` before
-allocation. A frame that cannot fit signed 32-bit offsets is rejected with
-`ddc.backend.stack-frame-too-large`.
+allocation, and leaf functions with no calls, stack slots, spills or
+callee-saved registers omit the `rbp` frame prologue and epilogue. A frame
+that cannot fit signed 32-bit offsets is rejected with
+`ddc.backend.stack-frame-too-large`. Both backends stage fixed-register memory
+operands as parallel copies, so overlapping register assignments survive.
 
 ## MASM output
 
@@ -261,10 +135,9 @@ system lays out, and whether floating point exists at run time. Windows x86-64
 is LLP64; DOS's model is in [dos.md](./dos.md#data-model). Lowering takes the
 pointer and size types from it, so the IR of a DOS unit has 16-bit addresses
 and its comparisons produce a 16-bit `int`. A target is selected before a unit
-is parsed, which re-lays the basic types. The e-graph and its cost model are
-the same for both targets, and so are its rules but for division by a
-constant; inlining, strength reduction and unrolling are not
-([above](#inlining-strength-reduction-and-unrolling)).
+is parsed, which re-lays the basic types. The e-graph and its cost model are the same for both targets, and so are its
+rules except for 64-bit constant division; the Windows-only loop and inlining
+passes are gated off ([optimisation.md](./optimisation.md#levels-and-target-gating)).
 
 **Code generation** in `i86.c` starts from the optimised SSA:
 
@@ -310,11 +183,13 @@ are fixups, absolute or relative, for the linker.
 **Objects and linking** are `dos_link.c`. Each unit becomes an object of atoms,
 one per function and per object, in code, initialised data or storage that
 starts zeroed, each with relocations naming symbols. The runtime is an object
-too, assembled by the same encoder for the processor in use: the startup, the
-INT builtins and the arithmetic helpers. The linker looks a symbol up in its
-own object, then among the units, then in the runtime, keeps only the atoms the
-startup can reach, and lays them out from 100h: the startup, the code, the
-data, then the zeroed storage, which takes no room in the file. It defines the
-numbers only it knows - the top of the stack, the paragraphs to keep, where the
-zeroed storage starts and how many words it has - as symbols the startup refers
-to. [dos.md](./dos.md#tests) says how the target is tested.
+too, assembled by the same encoder for the processor and format in use: the
+startup, the INT and low-level builtins and the arithmetic helpers. The linker
+looks a symbol up in its own object, then among the units, then in the runtime,
+keeps only the atoms the startup can reach, and lays them out either as a `.COM`
+from 100h (startup, code, data, zeroed storage) or as a small-model MZ `.EXE`
+(32-byte MZ header, code from `CS:0000`, and data, zeroed storage and stack in
+a separate segment `DS = SS = ES` from offset 2). It defines the numbers only
+it knows - the top of the stack, the paragraphs to keep, where the zeroed
+storage starts and how many words it has - as symbols the startup refers to.
+[dos.md](./dos.md#tests) says how the target is tested.

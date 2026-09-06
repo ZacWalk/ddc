@@ -603,7 +603,7 @@ static Node* build_sub(Parser* parser, Node* left, Node* right, int offset)
 	}
 	if (left->type->kind == TY_PTR && right->type->kind == TY_PTR)
 	{
-		int scale = left->type->base != NULL ? left->type->base->size : 1;
+		int scale = left->type->base != NULL && left->type->base->size > 0 ? left->type->base->size : 1;
 		Node* difference = new_binary(parser, ND_SUB, left, right, offset);
 		difference->type = type_ptrdiff_t();
 		if (scale != 1)
@@ -835,7 +835,7 @@ static int eval_const_raw(Parser* parser, Node* node, long long* out)
 	}
 	case ND_NEG:
 		if (!eval_const(parser, node->lhs, &left)) return 0;
-		*out = -left;
+		*out = (long long)(0ull - (unsigned long long)left);
 		return 1;
 	case ND_BITNOT:
 		if (!eval_const(parser, node->lhs, &left)) return 0;
@@ -852,11 +852,19 @@ static int eval_const_raw(Parser* parser, Node* node, long long* out)
 	case ND_LOGOR:
 	{
 		int other = 0;
-		if (!eval_const_truth(parser, node->lhs, &truth) || !eval_const_truth(parser, node->rhs, &other))
+		if (!eval_const_truth(parser, node->lhs, &truth)) return 0;
+		if (node->kind == ND_LOGAND && !truth)
 		{
-			return 0;
+			*out = 0;
+			return 1;
 		}
-		*out = node->kind == ND_LOGAND ? (truth && other) : (truth || other);
+		if (node->kind == ND_LOGOR && truth)
+		{
+			*out = 1;
+			return 1;
+		}
+		if (!eval_const_truth(parser, node->rhs, &other)) return 0;
+		*out = other ? 1 : 0;
 		return 1;
 	}
 	default: break;
@@ -888,9 +896,9 @@ static int eval_const_raw(Parser* parser, Node* node, long long* out)
 		int is_unsigned = node->lhs->type != NULL && node->lhs->type->is_unsigned;
 		switch (node->kind)
 		{
-		case ND_ADD: *out = left + right; return 1;
-		case ND_SUB: *out = left - right; return 1;
-		case ND_MUL: *out = left * right; return 1;
+		case ND_ADD: *out = (long long)((unsigned long long)left + (unsigned long long)right); return 1;
+		case ND_SUB: *out = (long long)((unsigned long long)left - (unsigned long long)right); return 1;
+		case ND_MUL: *out = (long long)((unsigned long long)left * (unsigned long long)right); return 1;
 		case ND_DIV:
 			if (right == 0) return 0;
 			if (!is_unsigned && right == -1)
@@ -2010,6 +2018,7 @@ static Type* parse_pointers(Parser* parser, Type* base)
 		while (at(parser, T_KW_CONST) || at(parser, T_KW_VOLATILE) || at(parser, T_KW_RESTRICT))
 		{
 			if (at(parser, T_KW_CONST)) base->is_const = 1;
+			if (at(parser, T_KW_VOLATILE)) base->is_volatile = 1;
 			advance(parser);
 		}
 		if (at_attribute_start(parser)) parse_attribute_specifiers(parser, NULL);

@@ -1941,16 +1941,24 @@ static void run_text(Preprocessor* pp, const char* name, const char* text, Token
 /* What a DOS source written for libdos's cc expects to find: its builtins
    declared, and the memory-model and calling-convention keywords of 16-bit
    compilers accepted and ignored, as cc ignores them. */
-static const char dos_prelude[] = "#define __far\n#define _far\n#define __near\n#define _near\n"
-								  "#define __huge\n#define _huge\n#define __interrupt\n#define _interrupt\n"
-								  "#define __cdecl\n#define _cdecl\n#define __attribute__(x)\n"
-								  "int __int21(int, int, int, int);\n"
-								  "int __int21si(int, int, int, int, int);\n"
-								  "int __int10(int, int, int, int);\n"
-								  "int __int13(int, int, int, int);\n"
-								  "int __int13si(int, int, int, int, int);\n"
-								  "unsigned int __seg(void);\n"
-								  "extern int __cf;\nextern int __bx;\nextern int __cx;\nextern int __dx;\n";
+static const char dos_prelude[] =
+	"#define __far\n#define _far\n#define __near\n#define _near\n"
+	"#define __huge\n#define _huge\n#define __interrupt\n#define _interrupt\n"
+	"#define __cdecl\n#define _cdecl\n#define __attribute__(x)\n"
+	"int __int21(int, int, int, int);\n"
+	"int __int21si(int, int, int, int, int);\n"
+	"int __int21di(int, int, int, int, int);\n"
+	"int __int10(int, int, int, int);\n"
+	"int __int13(int, int, int, int);\n"
+	"int __int13si(int, int, int, int, int);\n"
+	"int __int16(int, int, int, int);\n"
+	"unsigned int __seg(void);\n"
+	"unsigned int __psp(void);\n"
+	"void __far_copy(unsigned int, unsigned int, unsigned int, unsigned int, unsigned int);\n"
+	"int __inb(int);\n"
+	"void __outb(int, int);\n"
+	"extern int __cf;\nextern int __zf;\n"
+	"extern int __bx;\nextern int __cx;\nextern int __dx;\n";
 
 static void define_target(Preprocessor* pp, TokenBuf* out)
 {

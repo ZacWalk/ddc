@@ -169,6 +169,7 @@ void i86_push(I86Asm* assembler, const I86Operand* operand);
 void i86_pop(I86Asm* assembler, const I86Operand* operand);
 void i86_xchg(I86Asm* assembler, int width, int reg, const I86Operand* other);
 void i86_mov_from_segment(I86Asm* assembler, int reg, int segment);
+void i86_mov_to_segment(I86Asm* assembler, int segment, int reg);
 /* 386: MOVSX and MOVZX from a byte. */
 void i86_extend(I86Asm* assembler, int is_signed, int reg, const I86Operand* source);
 /* 386: SETcc of a byte. */

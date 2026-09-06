@@ -316,35 +316,81 @@ static void assemble_startup(I86Asm* as, int zero_storage)
 	i86_interrupt(as, 0x21);
 }
 
+/* Small-model MZ .EXE startup: DOS enters with CS=load, IP=0, SS=data,
+   SP=stack_top, and DS=ES=PSP. Points DS at SS, shrinks the PSP memory block,
+   points ES at DS, clears zeroed storage, optionally records the PSP segment
+   for __psp(), calls main, and exits with AH=4Ch. */
+static void assemble_exe_startup(I86Asm* as, int zero_storage, int save_psp)
+{
+	i86_mov_from_segment(as, I86_AX, I86_SS);
+	i86_mov_to_segment(as, I86_DS, I86_AX);
+	if (save_psp) i86_byte(as, 0x06); /* push es */
+	mov_rs(as, I86_BX, "__ddc_paragraphs");
+	mov_byte_ri(as, I86_AH, 0x4a);
+	i86_interrupt(as, 0x21);
+	i86_mov_from_segment(as, I86_AX, I86_DS);
+	i86_mov_to_segment(as, I86_ES, I86_AX);
+	i86_byte(as, 0xfc); /* cld */
+	if (zero_storage)
+	{
+		mov_rs(as, I86_DI, "__ddc_bss_start");
+		mov_rs(as, I86_CX, "__ddc_bss_words");
+		alu_rr(as, I86_XOR, I86_AX, I86_AX);
+		i86_byte(as, 0xf3); /* rep stosw */
+		i86_byte(as, 0xab);
+	}
+	if (save_psp)
+	{
+		pop_r(as, I86_AX);
+		store_symbol(as, "__ddc_psp", I86_AX);
+	}
+	i86_call(as, "main");
+	mov_byte_ri(as, I86_AH, 0x4c);
+	i86_interrupt(as, 0x21);
+}
+
 /* A builtin that calls a DOS or BIOS service: its arguments go in AX, BX, CX,
-   DX and perhaps SI, AX comes back, and what the service leaves in BX, CX, DX
-   and the carry flag is kept in __bx, __cx, __dx and __cf. SI, DI and ES are
-   put back, since a disk service returns a table in ES:DI. */
-static void build_interrupt(DosObject* object, I86Cpu cpu, const char* name, int number, int with_si)
+   DX and optionally SI (extra_reg=1) or DI (extra_reg=2), AX comes back, and
+   what the service leaves in BX, CX, DX and the carry flag (and the zero flag
+   when save_zf is set) is kept in __bx, __cx, __dx, __cf and __zf. SI, DI, DS
+   and ES are put back so real-mode services that clobber DS or ES:DI (such as
+   INT 21h AH=4Bh or INT 13h AH=08h) stay safe. */
+static void build_interrupt(DosObject* object, I86Cpu cpu, const char* name, int number, int extra_reg, int save_zf)
 {
 	I86Asm as;
 	I86Operand a;
 	I86Operand b;
-	int done;
+	int no_cf;
 	i86_init(&as, cpu);
-	done = i86_label(&as);
+	no_cf = i86_label(&as);
 	enter(&as);
 	push_r(&as, I86_SI);
 	push_r(&as, I86_DI);
 	i86_byte(&as, 0x06); /* push es */
+	i86_byte(&as, 0x1e); /* push ds */
 	mov_rm(&as, I86_AX, I86_BP, 4);
 	mov_rm(&as, I86_BX, I86_BP, 6);
 	mov_rm(&as, I86_CX, I86_BP, 8);
 	mov_rm(&as, I86_DX, I86_BP, 10);
-	if (with_si) mov_rm(&as, I86_SI, I86_BP, 12);
+	if (extra_reg == 1) mov_rm(&as, I86_SI, I86_BP, 12);
+	else if (extra_reg == 2) mov_rm(&as, I86_DI, I86_BP, 12);
 	i86_interrupt(&as, number);
+	i86_byte(&as, 0x1f); /* pop ds; preserves flags */
 	store_symbol(&as, "__bx", I86_BX);
 	store_symbol(&as, "__cx", I86_CX);
 	store_symbol(&as, "__dx", I86_DX);
 	i86_mov(&as, 2, i86_mem_symbol(&a, I86_NOREG, I86_NOREG, "__cf", 0), i86_imm(&b, 0));
-	i86_jump_if(&as, I86_AE, done);
-	i86_incdec(&as, 0, 2, i86_mem_symbol(&a, I86_NOREG, I86_NOREG, "__cf", 0));
-	i86_bind(&as, done);
+	i86_jump_if(&as, I86_AE, no_cf);
+	i86_mov(&as, 2, i86_mem_symbol(&a, I86_NOREG, I86_NOREG, "__cf", 0), i86_imm(&b, 1));
+	i86_bind(&as, no_cf);
+	if (save_zf)
+	{
+		int no_zf = i86_label(&as);
+		i86_mov(&as, 2, i86_mem_symbol(&a, I86_NOREG, I86_NOREG, "__zf", 0), i86_imm(&b, 0));
+		i86_jump_if(&as, I86_NE, no_zf);
+		i86_mov(&as, 2, i86_mem_symbol(&a, I86_NOREG, I86_NOREG, "__zf", 0), i86_imm(&b, 1));
+		i86_bind(&as, no_zf);
+	}
 	i86_byte(&as, 0x07); /* pop es */
 	pop_r(&as, I86_DI);
 	pop_r(&as, I86_SI);
@@ -353,14 +399,98 @@ static void build_interrupt(DosObject* object, I86Cpu cpu, const char* name, int
 	finish(object, name, &as);
 }
 
-/* The program's segment, for handing DOS a far pointer. */
-static void build_segment(DosObject* object, I86Cpu cpu)
+/* The program's data segment, for handing DOS a far pointer. */
+static void build_segment(DosObject* object, I86Cpu cpu, int exe)
 {
 	I86Asm as;
 	i86_init(&as, cpu);
-	i86_mov_from_segment(&as, I86_AX, I86_CS);
+	i86_mov_from_segment(&as, I86_AX, exe ? I86_DS : I86_CS);
 	ret(&as);
 	finish(object, "__seg", &as);
+}
+
+/* The program's PSP segment: CS in a .COM, or the saved initial ES in an .EXE. */
+static void build_psp(DosObject* object, I86Cpu cpu, int exe)
+{
+	I86Asm as;
+	i86_init(&as, cpu);
+	if (exe)
+	{
+		I86Operand a;
+		I86Operand b;
+		i86_mov(&as, 2, i86_reg(&a, I86_AX), i86_mem_symbol(&b, I86_NOREG, I86_NOREG, "__ddc_psp", 0));
+	}
+	else
+	{
+		i86_mov_from_segment(&as, I86_AX, I86_CS);
+	}
+	ret(&as);
+	finish(object, "__psp", &as);
+}
+
+/* void __far_copy(dst_seg, dst_off, src_seg, src_off, count): copies `count`
+   bytes between arbitrary real-mode segment:offset pairs using REP MOVSW plus
+   a trailing MOVSB when `count` is odd. */
+static void build_far_copy(DosObject* object, I86Cpu cpu)
+{
+	I86Asm as;
+	int done;
+	i86_init(&as, cpu);
+	done = i86_label(&as);
+	enter(&as);
+	i86_byte(&as, 0x1e); /* push ds */
+	i86_byte(&as, 0x06); /* push es */
+	push_r(&as, I86_SI);
+	push_r(&as, I86_DI);
+	mov_rm(&as, I86_AX, I86_BP, 4);
+	i86_mov_to_segment(&as, I86_ES, I86_AX);
+	mov_rm(&as, I86_DI, I86_BP, 6);
+	mov_rm(&as, I86_SI, I86_BP, 10);
+	mov_rm(&as, I86_CX, I86_BP, 12);
+	mov_rm(&as, I86_AX, I86_BP, 8);
+	i86_mov_to_segment(&as, I86_DS, I86_AX);
+	i86_byte(&as, 0xfc); /* cld */
+	shift_r(&as, I86_SHR, I86_CX);
+	i86_byte(&as, 0xf3); /* rep movsw */
+	i86_byte(&as, 0xa5);
+	i86_jump_if(&as, I86_AE, done);
+	i86_byte(&as, 0xa4); /* movsb */
+	i86_bind(&as, done);
+	pop_r(&as, I86_DI);
+	pop_r(&as, I86_SI);
+	i86_byte(&as, 0x07); /* pop es */
+	i86_byte(&as, 0x1f); /* pop ds */
+	pop_r(&as, I86_BP);
+	ret(&as);
+	finish(object, "__far_copy", &as);
+}
+
+/* int __inb(int port): reads one byte from an x86 I/O port. */
+static void build_inb(DosObject* object, I86Cpu cpu)
+{
+	I86Asm as;
+	i86_init(&as, cpu);
+	enter(&as);
+	mov_rm(&as, I86_DX, I86_BP, 4);
+	alu_rr(&as, I86_XOR, I86_AX, I86_AX);
+	i86_byte(&as, 0xec); /* in al, dx */
+	pop_r(&as, I86_BP);
+	ret(&as);
+	finish(object, "__inb", &as);
+}
+
+/* void __outb(int port, int value): writes one byte to an x86 I/O port. */
+static void build_outb(DosObject* object, I86Cpu cpu)
+{
+	I86Asm as;
+	i86_init(&as, cpu);
+	enter(&as);
+	mov_rm(&as, I86_DX, I86_BP, 4);
+	mov_rm(&as, I86_AX, I86_BP, 6);
+	i86_byte(&as, 0xee); /* out dx, al */
+	pop_r(&as, I86_BP);
+	ret(&as);
+	finish(object, "__outb", &as);
 }
 
 /* DX:AX / CX:BX, unsigned: the quotient in DX:AX and the remainder in CX:BX.
@@ -702,22 +832,31 @@ static void build_storage(DosObject* object, const char* name)
 	object->atoms[atom].size = 2;
 }
 
-void dos_runtime_build(DosObject* object, I86Cpu cpu)
+void dos_runtime_build(DosObject* object, I86Cpu cpu, int exe)
 {
 	I86Asm as;
 	i86_init(&as, cpu);
-	assemble_startup(&as, 1);
+	if (exe) assemble_exe_startup(&as, 1, 0);
+	else assemble_startup(&as, 1);
 	finish(object, "__ddc_start", &as);
-	build_interrupt(object, cpu, "__int21", 0x21, 0);
-	build_interrupt(object, cpu, "__int21si", 0x21, 1);
-	build_interrupt(object, cpu, "__int10", 0x10, 0);
-	build_interrupt(object, cpu, "__int13", 0x13, 0);
-	build_interrupt(object, cpu, "__int13si", 0x13, 1);
-	build_segment(object, cpu);
+	build_interrupt(object, cpu, "__int21", 0x21, 0, 0);
+	build_interrupt(object, cpu, "__int21si", 0x21, 1, 0);
+	build_interrupt(object, cpu, "__int21di", 0x21, 2, 0);
+	build_interrupt(object, cpu, "__int10", 0x10, 0, 0);
+	build_interrupt(object, cpu, "__int13", 0x13, 0, 0);
+	build_interrupt(object, cpu, "__int13si", 0x13, 1, 0);
+	build_interrupt(object, cpu, "__int16", 0x16, 0, 1);
+	build_segment(object, cpu, exe);
+	build_psp(object, cpu, exe);
+	build_far_copy(object, cpu);
+	build_inb(object, cpu);
+	build_outb(object, cpu);
 	build_storage(object, "__cf");
+	build_storage(object, "__zf");
 	build_storage(object, "__bx");
 	build_storage(object, "__cx");
 	build_storage(object, "__dx");
+	if (exe) build_storage(object, "__ddc_psp");
 	build_udivmod32(object, cpu);
 	build_divide32(object, cpu, "__ddc_udiv32", 0, 0);
 	build_divide32(object, cpu, "__ddc_umod32", 0, 1);
@@ -970,11 +1109,16 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 	Linker linker;
 	LinkTarget start;
 	const unsigned char nop = 0x90;
+	const int exe = options->exe != 0;
+	const int header_size = exe ? 32 : 0;
+	const int data_guard = exe ? 2 : 0;
 	int start_symbol;
 	int object;
 	int index;
-	int address = 0x100;
+	int address = exe ? 0 : 0x100;
 	int code_end;
+	int data_para = 0;
+	int data_file_base = 0;
 	int data_end;
 	int bss_start;
 	int bss_end;
@@ -982,7 +1126,7 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 
 	memset(&linker, 0, sizeof(linker));
 	dos_object_init(&runtime);
-	dos_runtime_build(&runtime, cpu);
+	dos_runtime_build(&runtime, cpu, exe);
 	linker.count = count + 1;
 	linker.objects = (DosObject**)xcalloc((size_t)linker.count, sizeof(DosObject*));
 	for (index = 0; index < count; index += 1) linker.objects[index] = objects[index];
@@ -1015,10 +1159,12 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 	mark_reachable(&linker, start.object, start.atom);
 	if (diagnostics->error_count != 0) goto cleanup;
 
-	/* Code from 100h, the startup first, then the data, then the storage that
-	   starts zeroed, which takes no room in the file. */
+	/* Trim the startup to what the program actually needs: omit BSS zeroing
+	   when nothing lives in BSS, and in an .EXE save the PSP only when
+	   __psp() is reached. */
 	{
 		int zeroed = 0;
+		int save_psp = 0;
 		for (object = 0; object < linker.count; object += 1)
 		{
 			for (index = 0; index < linker.objects[object]->atom_count; index += 1)
@@ -1027,19 +1173,30 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 				if (atom->reachable && atom->section == DOS_BSS) zeroed += atom->size;
 			}
 		}
-		if (zeroed == 0 && start.object == count)
+		if (exe)
+		{
+			int psp_symbol = dos_object_symbol(&runtime, "__ddc_psp");
+			int psp_atom = runtime.symbols[psp_symbol].atom;
+			if (psp_atom >= 0 && runtime.atoms[psp_atom].reachable) save_psp = 1;
+		}
+		if (start.object == count && (zeroed == 0 || save_psp))
 		{
 			StrBuf code;
 			I86Asm as;
 			sb_init(&code);
 			i86_init(&as, cpu);
-			assemble_startup(&as, 0);
+			if (exe) assemble_exe_startup(&as, zeroed != 0, save_psp);
+			else assemble_startup(&as, 0);
 			i86_finish(&as, &code);
 			set_code(&runtime, start.atom, &code, &as);
 			i86_free(&as);
 			sb_free(&code);
 		}
 	}
+
+	/* Place code atoms first (from 100h in .COM, from 0 in .EXE), then data
+	   and BSS. In .EXE, data lives in its own segment starting at DS:0002 so
+	   no valid C object address is ever zero. */
 	address = place(&linker.objects[start.object]->atoms[start.atom], address);
 	for (object = 0; object < linker.count; object += 1)
 	{
@@ -1052,6 +1209,12 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 		}
 	}
 	code_end = address;
+	if (exe)
+	{
+		data_para = (code_end + 15) / 16;
+		data_file_base = header_size + data_para * 16;
+		address = data_guard;
+	}
 	for (object = 0; object < linker.count; object += 1)
 	{
 		for (index = 0; index < linker.objects[object]->atom_count; index += 1)
@@ -1073,30 +1236,76 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 	}
 	bss_end = address;
 	linker.absolute[0] = (bss_end + options->stack_size + 1) & ~1;
-	linker.absolute[1] = (linker.absolute[0] + 15) / 16;
 	linker.absolute[2] = bss_start;
 	linker.absolute[3] = (bss_end - bss_start + 1) / 2;
-	if (linker.absolute[0] > 0xfff0)
+	if (exe)
 	{
-		diag_error(diagnostics, "ddc.dos.image-too-large", -1,
-		           "the program does not fit one 64 KiB segment: %d bytes of code, %d of data, %d zeroed and a "
-		           "%d-byte stack",
-		           code_end - 0x100, data_end - code_end, bss_end - bss_start, options->stack_size);
-		goto cleanup;
+		int data_paras = (linker.absolute[0] + 15) / 16;
+		linker.absolute[1] = 0x10 + data_para + data_paras;
+		if (code_end > 0xfff0 || linker.absolute[0] > 0xfff0)
+		{
+			diag_error(diagnostics, "ddc.dos.image-too-large", -1,
+			           "the program does not fit the small DOS model (64 KiB code, 64 KiB data): %d bytes of code, "
+			           "%d of data, %d zeroed and a %d-byte stack",
+			           code_end, data_end - data_guard, bss_end - bss_start, options->stack_size);
+			goto cleanup;
+		}
+	}
+	else
+	{
+		linker.absolute[1] = (linker.absolute[0] + 15) / 16;
+		if (linker.absolute[0] > 0xfff0)
+		{
+			diag_error(diagnostics, "ddc.dos.image-too-large", -1,
+			           "the program does not fit one 64 KiB segment: %d bytes of code, %d of data, %d zeroed and a "
+			           "%d-byte stack",
+			           code_end - 0x100, data_end - code_end, bss_end - bss_start, options->stack_size);
+			goto cleanup;
+		}
 	}
 
 	sb_clear(&out->image);
-	/* A byte that pads the code to a word boundary is a NOP. */
-	for (index = 0x100; index < data_end; index += 1) sb_addch(&out->image, (char)nop);
+	if (exe)
+	{
+		int file_size = data_file_base + data_end;
+		int data_paras = (linker.absolute[0] + 15) / 16;
+		int min_alloc = data_paras - ((data_end + 15) / 16);
+		for (index = 0; index < header_size; index += 1) sb_addch(&out->image, 0);
+		for (index = 0; index < data_para * 16; index += 1) sb_addch(&out->image, (char)nop);
+		for (index = 0; index < data_end; index += 1) sb_addch(&out->image, 0);
+		out->image.data[0] = 'M';
+		out->image.data[1] = 'Z';
+		put16(&out->image, 0x02, file_size % 512);
+		put16(&out->image, 0x04, (file_size + 511) / 512);
+		put16(&out->image, 0x06, 0);
+		put16(&out->image, 0x08, header_size / 16);
+		put16(&out->image, 0x0a, min_alloc);
+		put16(&out->image, 0x0c, 0xffff);
+		put16(&out->image, 0x0e, data_para);
+		put16(&out->image, 0x10, linker.absolute[0]);
+		put16(&out->image, 0x12, 0);
+		put16(&out->image, 0x14, 0);
+		put16(&out->image, 0x16, 0);
+		put16(&out->image, 0x18, 0x1c);
+		put16(&out->image, 0x1a, 0);
+	}
+	else
+	{
+		/* A byte that pads the code to a word boundary is a NOP. */
+		for (index = 0x100; index < data_end; index += 1) sb_addch(&out->image, (char)nop);
+	}
 	for (object = 0; object < linker.count; object += 1)
 	{
 		for (index = 0; index < linker.objects[object]->atom_count; index += 1)
 		{
 			const DosAtom* atom = &linker.objects[object]->atoms[index];
+			int file_offset;
 			if (!atom->reachable || atom->section == DOS_BSS) continue;
+			file_offset = exe ? (atom->section == DOS_TEXT ? header_size : data_file_base) + atom->address
+			                  : atom->address - 0x100;
 			if (atom->bytes.count > 0)
 			{
-				memcpy(out->image.data + (atom->address - 0x100), atom->bytes.data, atom->bytes.count);
+				memcpy(out->image.data + file_offset, atom->bytes.data, atom->bytes.count);
 			}
 		}
 	}
@@ -1105,8 +1314,10 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 		for (index = 0; index < linker.objects[object]->atom_count; index += 1)
 		{
 			const DosAtom* atom = &linker.objects[object]->atoms[index];
+			int file_base;
 			int reloc;
 			if (!atom->reachable || atom->section == DOS_BSS) continue;
+			file_base = exe ? (atom->section == DOS_TEXT ? header_size : data_file_base) : -0x100;
 			for (reloc = 0; reloc < atom->reloc_count; reloc += 1)
 			{
 				const DosReloc* entry = &atom->relocs[reloc];
@@ -1118,13 +1329,13 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 				                             : linker.objects[target.object]->atoms[target.atom].address;
 				value += entry->addend;
 				if (entry->kind == I86_FIX_REL16) value -= site + 2;
-				put16(&out->image, site - 0x100, value);
+				put16(&out->image, file_base + site, value);
 			}
 		}
 	}
 
-	out->code_size = code_end - 0x100;
-	out->data_size = data_end - code_end;
+	out->code_size = exe ? code_end : code_end - 0x100;
+	out->data_size = exe ? data_end - data_guard : data_end - code_end;
 	out->bss_size = bss_end - bss_start;
 	out->stack_top = linker.absolute[0];
 	free(out->functions);

@@ -31,11 +31,13 @@ digit separators are not recognised. C11 spellings such as `_Bool`,
 From C11 and earlier:
 
 - structures, unions, enumerations, typedefs, arrays, pointers, function
-  pointers and nested declarators, with anonymous structure and union members;
+  pointers and nested declarators, with anonymous structure and union members
+  and `volatile`-qualified accesses;
 - the expression grammar with C's conversion rules, including `float` and
   `double` arithmetic, which the DOS target refuses at run time
   ([dos.md](./dos.md#floating-point));
-- every statement, including `switch` fall-through and `goto`;
+- every statement, including `switch` fall-through, GNU `case lo ... hi:`
+  ranges and `goto`;
 - nested and designated initialisers, brace elision, compound literals, and
   `static` objects at file and function scope;
 - `_Generic`, `_Static_assert`, `_Alignof`, `_Alignas` and `_Noreturn`;
@@ -65,9 +67,9 @@ The preprocessor supports object-like and function-like macros, `#` and `##`,
 `__VA_ARGS__` and `__VA_OPT__`; `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`
 and `#endif` with `defined`; `#include` with `-I` search paths, `#undef`,
 `#error`, `#warning`, `#pragma once` and `#line`; and the predefined
-`__STDC__`, `__STDC_VERSION__`, `__FILE__` and `__LINE__`, with `_WIN32`,
-`_WIN64` and `__x86_64__` for Windows or `__DOS__`, `_M_I86` and `__LIBDOS__`
-for DOS. A macro may take a keyword's name, as `#define bool int` does, since
+`__STDC__`, `__STDC_HOSTED__`, `__STDC_VERSION__`, `__ddc__`, `__FILE__` and
+`__LINE__`, with `_WIN32`, `_WIN64` and `__x86_64__` for Windows or `__DOS__`,
+`_M_I86` and `__LIBDOS__` for DOS. A macro may take a keyword's name, as `#define bool int` does, since
 keywords exist only after preprocessing. `#pragma once` recognises one file
 reached by different paths, and `#line` changes the presumed file and line
 without moving physical offsets
