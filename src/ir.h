@@ -83,9 +83,9 @@ typedef enum {
     IR_FPTOUI,
     IR_SITOFP,
     IR_UITOFP,
-    IR_BITCAST,
+    IR_BITCAST, /* preserves bits; source and result have the same byte width */
 
-    IR_SELECT, /* arg0 ? arg1 : arg2 */
+    IR_SELECT, /* integer arg0 != 0 ? arg1 : arg2; both values match the result type */
 
     /* Memory and calls. */
     IR_LOAD,   /* arg0 = address, imm = byte offset */

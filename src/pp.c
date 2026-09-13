@@ -1,0 +1,1613 @@
+/* C preprocessor. See pp.h for the design.
+
+   Expansion uses a pushback stack: a macro's replacement list is pushed back in
+   reverse and re-scanned, which is what lets one macro expand into another.
+   Recursion is stopped by marking a token that names the macro currently being
+   expanded, so `#define X X + 1` terminates. */
+#include "pp.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PP_MAX_INCLUDE_DEPTH 32
+#define PP_MAX_CONDITIONALS 64
+
+typedef struct Macro Macro;
+
+struct Macro {
+    Macro *next;
+    const char *name;
+    Token *body;
+    int body_count;
+    const char **params;
+    int param_count;
+    int name_offset;  /* where the macro was defined, for the backtrace */
+    int body_start;   /* offsets spanned by the replacement list, or -1 when */
+    int body_end;     /* the macro is empty; used to tell body from argument */
+    unsigned char is_function_like;
+    unsigned char is_variadic;
+    unsigned char is_builtin; /* __LINE__ and __FILE__, computed at each use */
+};
+
+typedef struct {
+    Token *data;
+    int count;
+    int capacity;
+} TokenBuf;
+
+typedef struct {
+    Token *tokens;
+    int count;
+    int pos;
+} TokenCursor;
+
+typedef struct OnceFile OnceFile;
+
+struct OnceFile {
+    OnceFile *next;
+    unsigned long long device;
+    unsigned long long number;
+};
+
+typedef struct {
+    Diagnostics *diagnostics;
+    Arena *arena;
+    LangOptions options;
+    IncludePaths includes;
+    Macro *macros;
+    SourceFile *primary;
+    OnceFile *once_files;
+
+    TokenCursor input;
+    TokenBuf pushback; /* a stack: the top is the next token */
+    int include_depth;
+} Preprocessor;
+
+struct PPHideSet {
+    const PPHideSet *next;
+    const char *name;
+};
+
+static int hidden(const PPHideSet *set, const char *name) {
+    for (; set != NULL; set = set->next) {
+        if (strcmp(set->name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static const PPHideSet *hide_add(Preprocessor *pp, const PPHideSet *set, const char *name) {
+    PPHideSet *entry;
+    if (hidden(set, name)) return set;
+    entry = (PPHideSet *)arena_alloc(pp->arena, sizeof(PPHideSet));
+    entry->name = name;
+    entry->next = set;
+    return entry;
+}
+
+/* ------------------------------------------------------------- token buffer */
+
+static void buf_init(TokenBuf *buf) {
+    buf->data = NULL;
+    buf->count = 0;
+    buf->capacity = 0;
+}
+
+static void buf_push(TokenBuf *buf, Token token) {
+    if (buf->count + 1 > buf->capacity) {
+        buf->capacity = buf->capacity != 0 ? buf->capacity * 2 : 32;
+        buf->data = (Token *)xrealloc(buf->data, (size_t)buf->capacity * sizeof(Token));
+    }
+    buf->data[buf->count] = token;
+    buf->count += 1;
+}
+
+static void buf_free(TokenBuf *buf) {
+    free(buf->data);
+    buf_init(buf);
+}
+
+/* ------------------------------------------------------------ token helpers */
+
+static Token eof_token(void) {
+    Token token;
+    memset(&token, 0, sizeof(token));
+    token.kind = T_EOF;
+    token.offset = -1;
+    token.at_line_start = 1;
+    return token;
+}
+
+static Token peek_token(Preprocessor *pp) {
+    if (pp->pushback.count > 0) return pp->pushback.data[pp->pushback.count - 1];
+    if (pp->input.pos < pp->input.count) return pp->input.tokens[pp->input.pos];
+    return eof_token();
+}
+
+static Token next_token(Preprocessor *pp) {
+    if (pp->pushback.count > 0) {
+        pp->pushback.count -= 1;
+        return pp->pushback.data[pp->pushback.count];
+    }
+    if (pp->input.pos < pp->input.count) {
+        Token token = pp->input.tokens[pp->input.pos];
+        pp->input.pos += 1;
+        return token;
+    }
+    return eof_token();
+}
+
+static int at_end(Preprocessor *pp) {
+    return pp->pushback.count == 0 && pp->input.pos >= pp->input.count;
+}
+
+/* Directive lines are read straight from the input, never through pushback. */
+static Token *raw_peek(Preprocessor *pp, int ahead) {
+    static Token eof;
+    int index = pp->input.pos + ahead;
+    if (index >= pp->input.count) {
+        eof = eof_token();
+        return &eof;
+    }
+    return &pp->input.tokens[index];
+}
+
+/* A directive line ends at the newline and also at the end of the file: the EOF
+   token lex_file appends does not start a line, so a directive on the last line
+   would otherwise absorb it — and a macro whose body ended up holding EOF
+   terminates the translation unit at its first use. */
+static int raw_at_line_end(Preprocessor *pp) {
+    if (pp->input.pos >= pp->input.count) return 1;
+    return pp->input.tokens[pp->input.pos].at_line_start ||
+           pp->input.tokens[pp->input.pos].kind == T_EOF;
+}
+
+static void raw_skip_line(Preprocessor *pp) {
+    while (!raw_at_line_end(pp)) pp->input.pos += 1;
+}
+
+static int spelled(const Token *token, const char *name) {
+    return token->text != NULL && strcmp(token->text, name) == 0;
+}
+
+static Token make_number(long long value, int offset) {
+    Token token;
+    memset(&token, 0, sizeof(token));
+    token.kind = T_INT_LIT;
+    token.value = (unsigned long long)value;
+    token.offset = offset;
+    token.synthetic = 1;
+    return token;
+}
+
+static Token make_string(Preprocessor *pp, const char *text, int offset) {
+    Token token;
+    size_t length = strlen(text);
+    memset(&token, 0, sizeof(token));
+    token.kind = T_STR_LIT;
+    token.offset = offset;
+    token.synthetic = 1;
+    token.string_data = arena_strndup(pp->arena, text, length);
+    token.string_length = (int)length;
+    token.text = token.string_data;
+    return token;
+}
+
+/* ------------------------------------------------------------------- macros */
+
+static Macro *find_macro(Preprocessor *pp, const char *name) {
+    Macro *macro;
+    if (name == NULL) return NULL;
+    for (macro = pp->macros; macro != NULL; macro = macro->next) {
+        if (strcmp(macro->name, name) == 0) return macro;
+    }
+    return NULL;
+}
+
+static void undefine(Preprocessor *pp, const char *name) {
+    Macro **link = &pp->macros;
+    while (*link != NULL) {
+        if (strcmp((*link)->name, name) == 0) {
+            *link = (*link)->next;
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+static Macro *new_macro(Preprocessor *pp, const char *name) {
+    Macro *macro = (Macro *)arena_alloc(pp->arena, sizeof(Macro));
+    undefine(pp, name);
+    macro->name = name;
+    macro->name_offset = -1;
+    macro->body_start = -1;
+    macro->body_end = -1;
+    macro->next = pp->macros;
+    pp->macros = macro;
+    return macro;
+}
+
+static void define_number(Preprocessor *pp, const char *name, long long value) {
+    Macro *macro = new_macro(pp, name);
+    Token *body = (Token *)arena_alloc(pp->arena, sizeof(Token));
+    body[0] = make_number(value, -1);
+    macro->body = body;
+    macro->body_count = 1;
+}
+
+static void define_builtin(Preprocessor *pp, const char *name) {
+    Macro *macro = new_macro(pp, name);
+    macro->is_builtin = 1;
+}
+
+/* ------------------------------------------------------------ stringify/paste */
+
+static const char *prefix_spelling(int prefix) {
+    switch (prefix) {
+    case LIT_PREFIX_U8: return "u8";
+    case LIT_PREFIX_U16: return "u";
+    case LIT_PREFIX_U32: return "U";
+    case LIT_PREFIX_WIDE: return "L";
+    default: return "";
+    }
+}
+
+/* Re-spells one code unit of a literal. A token carries its decoded form, so
+   anything that is not printable ASCII goes back as an escape — and a wide unit
+   may be zero, which must never reach the buffer as a bare NUL. */
+static void spell_unit(StrBuf *buffer, unsigned long long unit, int width) {
+    if (unit == '"' || unit == '\\' || unit == '\'') {
+        sb_addch(buffer, '\\');
+        sb_addch(buffer, (char)unit);
+        return;
+    }
+    if (unit >= 0x20 && unit < 0x7f) {
+        sb_addch(buffer, (char)unit);
+        return;
+    }
+    if (width == 1) {
+        sb_addf(buffer, "\\%03llo", unit & 0xffull);
+        return;
+    }
+    sb_addf(buffer, width == 2 ? "\\u%04llX" : "\\U%08llX", unit);
+}
+
+static void spell_token(Preprocessor *pp, StrBuf *buffer, const Token *token) {
+    (void)pp;
+    if (token->kind == T_STR_LIT || token->kind == T_CHAR_LIT) {
+        /* # reproduces what the author wrote, and the lexer kept that spelling:
+           the decoded units have lost the quotes, the escapes and the encoding
+           prefix. A token the preprocessor built has no spelling to reproduce,
+           so it is rendered from its units instead. */
+        if (!token->synthetic && token->text != NULL) {
+            sb_add(buffer, token->text);
+            return;
+        }
+    }
+    if (token->kind == T_STR_LIT) {
+        int width = lex_prefix_width(token->prefix);
+        int index;
+        sb_add(buffer, prefix_spelling(token->prefix));
+        sb_addch(buffer, '"');
+        for (index = 0; index + width <= token->string_length; index += width) {
+            unsigned long long unit = 0;
+            int byte;
+            for (byte = 0; byte < width; byte += 1) {
+                unit |= (unsigned long long)(unsigned char)token->string_data[index + byte]
+                        << (8 * byte);
+            }
+            spell_unit(buffer, unit, width);
+        }
+        sb_addch(buffer, '"');
+        return;
+    }
+    if (token->kind == T_CHAR_LIT) {
+        sb_add(buffer, prefix_spelling(token->prefix));
+        sb_addch(buffer, '\'');
+        spell_unit(buffer, token->value, lex_prefix_width(token->prefix));
+        sb_addch(buffer, '\'');
+        return;
+    }
+    if (token->kind == T_INT_LIT) {
+        if (token->text != NULL) {
+            sb_add(buffer, token->text);
+            return;
+        }
+        sb_addf(buffer, "%llu", token->value);
+        return;
+    }
+    if (token->kind == T_FLOAT_LIT && token->text != NULL) {
+        sb_add(buffer, token->text);
+        return;
+    }
+    if (token->text != NULL) {
+        sb_add(buffer, token->text);
+        return;
+    }
+    sb_add(buffer, token_kind_name(token->kind));
+}
+
+static Token stringify(Preprocessor *pp, Token *tokens, int count, int offset) {
+    StrBuf buffer;
+    Token result;
+    int index;
+    sb_init(&buffer);
+    for (index = 0; index < count; index += 1) {
+        if (index > 0 && tokens[index].has_space) sb_addch(&buffer, ' ');
+        spell_token(pp, &buffer, &tokens[index]);
+    }
+    result = make_string(pp, buffer.data != NULL ? buffer.data : "", offset);
+    /* The spelling was assembled from several tokens, so it occupies no range
+       of source that a fix could edit. */
+    result.in_macro_use = 1;
+    sb_free(&buffer);
+    return result;
+}
+
+/* Concatenates two tokens by re-lexing their combined spelling. */
+static int paste(Preprocessor *pp, const Token *left, const Token *right, Token *out) {
+    StrBuf buffer;
+    SourceFile scratch;
+    TokenStream tokens;
+    Diagnostics quiet;
+    char *text;
+    size_t length;
+    int ok = 0;
+
+    sb_init(&buffer);
+    spell_token(pp, &buffer, left);
+    spell_token(pp, &buffer, right);
+    length = buffer.data != NULL ? strlen(buffer.data) : 0;
+    text = (char *)xmalloc(length + 1);
+    memcpy(text, buffer.data != NULL ? buffer.data : "", length + 1);
+    sb_free(&buffer);
+
+    memset(&scratch, 0, sizeof(scratch));
+    memset(&tokens, 0, sizeof(tokens));
+    source_file_init(&scratch, "<paste>", text, length);
+    diag_init(&quiet, &scratch);
+    /* lex_file appends an EOF token, so a single pasted token gives count 2. */
+    if (lex_preprocessing_file(&scratch, &quiet, pp->arena, &pp->options, &tokens) &&
+        tokens.count == 2 &&
+        tokens.tokens[0].kind != T_EOF) {
+        *out = tokens.tokens[0];
+        out->offset = left->offset;
+        out->has_space = left->has_space;
+        out->at_line_start = 0;
+        /* The spelling was concatenated, so the length no longer describes any
+           range of source: nothing may be edited around it. */
+        out->in_macro_use = 1;
+        out->synthetic = 1;
+        ok = 1;
+    }
+    free(tokens.tokens);
+    diag_free(&quiet);
+    source_file_free(&scratch);
+    return ok;
+}
+
+/* ---------------------------------------------------------------- expansion */
+
+static void expand_all(Preprocessor *pp, TokenBuf *out);
+
+/* Fully expands an isolated token sequence, used for macro arguments and for
+   the controlling expression of #if. */
+static void expand_sequence(Preprocessor *pp, Token *tokens, int count, TokenBuf *out) {
+    Preprocessor nested = *pp;
+    nested.input.tokens = tokens;
+    nested.input.count = count;
+    nested.input.pos = 0;
+    buf_init(&nested.pushback);
+    expand_all(&nested, out);
+    buf_free(&nested.pushback);
+}
+
+static int parameter_index(Macro *macro, const Token *token) {
+    int index;
+    if (token->kind != T_IDENT || token->text == NULL) return -1;
+    for (index = 0; index < macro->param_count; index += 1) {
+        if (strcmp(macro->params[index], token->text) == 0) return index;
+    }
+    return -1;
+}
+
+/* Reads the arguments of a function-like invocation. The '(' has been seen. */
+/* Marks a token as sitting inside a macro invocation. Such a token keeps its
+   own position — it is text the user wrote — but the text either side of it is
+   the macro call, so no source edit may be proposed around it. */
+static Token mark_macro_use(Token token) {
+    token.in_macro_use = 1;
+    return token;
+}
+
+static void collect_arguments(Preprocessor *pp, Macro *macro, TokenBuf *arguments, int offset) {
+    int depth = 0;
+    int slot = 0;
+    int last = macro->param_count > 0 ? macro->param_count - 1 : 0;
+
+    next_token(pp); /* '(' */
+    if (peek_token(pp).kind == T_RPAREN) {
+        next_token(pp);
+        return;
+    }
+    for (;;) {
+        Token token = peek_token(pp);
+        if (token.kind == T_EOF) {
+            diag_error(pp->diagnostics, "ddc.pp.unterminated-arguments", offset,
+                       "unterminated argument list for macro '%s'", macro->name);
+            return;
+        }
+        if (token.kind == T_LPAREN) depth += 1;
+        if (token.kind == T_RPAREN) {
+            if (depth == 0) {
+                next_token(pp);
+                return;
+            }
+            depth -= 1;
+        }
+        if (token.kind == T_COMMA && depth == 0) {
+            /* Commas within the variadic tail are part of that argument. */
+            int in_variadic_tail = macro->is_variadic && slot >= last;
+            if (!in_variadic_tail) {
+                next_token(pp);
+                if (slot + 1 < macro->param_count) slot += 1;
+                continue;
+            }
+        }
+        buf_push(&arguments[slot], mark_macro_use(next_token(pp)));
+    }
+}
+
+static void substitute(Preprocessor *pp, Macro *macro, TokenBuf *arguments, int offset,
+                       TokenBuf *out) {
+    int index;
+    int variadic_slot = macro->is_variadic ? macro->param_count - 1 : -1;
+    int variadic_present = variadic_slot >= 0 && arguments[variadic_slot].count > 0;
+
+    for (index = 0; index < macro->body_count; index += 1) {
+        Token token = macro->body[index];
+        int param;
+
+        if (token.kind == T_HASH && macro->is_function_like && index + 1 < macro->body_count) {
+            param = parameter_index(macro, &macro->body[index + 1]);
+            if (param >= 0) {
+                Token text = stringify(pp, arguments[param].data, arguments[param].count, offset);
+                text.has_space = token.has_space;
+                buf_push(out, text);
+                index += 1;
+                continue;
+            }
+        }
+
+        /* __VA_OPT__(x) contributes x only when the variadic argument is
+           present and non-empty. */
+        if (spelled(&token, "__VA_OPT__") && index + 1 < macro->body_count &&
+            macro->body[index + 1].kind == T_LPAREN) {
+            int depth = 0;
+            int cursor = index + 1;
+            for (; cursor < macro->body_count; cursor += 1) {
+                if (macro->body[cursor].kind == T_LPAREN) depth += 1;
+                if (macro->body[cursor].kind == T_RPAREN) {
+                    depth -= 1;
+                    if (depth == 0) break;
+                }
+            }
+            if (variadic_present) {
+                int inner;
+                for (inner = index + 2; inner < cursor; inner += 1) {
+                    int inner_param = parameter_index(macro, &macro->body[inner]);
+                    if (inner_param >= 0) {
+                        int argument_index;
+                        for (argument_index = 0; argument_index < arguments[inner_param].count;
+                             argument_index += 1) {
+                            buf_push(out, arguments[inner_param].data[argument_index]);
+                        }
+                        continue;
+                    }
+                    buf_push(out, macro->body[inner]);
+                }
+            }
+            index = cursor;
+            continue;
+        }
+
+        /* left ## right, possibly chained. Operands are not pre-expanded. */
+        if (index + 1 < macro->body_count && macro->body[index + 1].kind == T_HASH_HASH) {
+            TokenBuf pending;
+            int cursor = index;
+            int left_param = parameter_index(macro, &token);
+            buf_init(&pending);
+            if (left_param >= 0) {
+                int argument_index;
+                for (argument_index = 0; argument_index < arguments[left_param].count;
+                     argument_index += 1) {
+                    buf_push(&pending, arguments[left_param].data[argument_index]);
+                }
+            } else {
+                buf_push(&pending, token);
+            }
+            cursor += 1;
+            while (cursor < macro->body_count && macro->body[cursor].kind == T_HASH_HASH &&
+                   cursor + 1 < macro->body_count) {
+                Token right = macro->body[cursor + 1];
+                int right_param = parameter_index(macro, &right);
+                Token pasted;
+                if (right_param >= 0) {
+                    int argument_index;
+                    if (arguments[right_param].count == 0) {
+                        cursor += 2;
+                        continue;
+                    }
+                    right = arguments[right_param].data[0];
+                    if (pending.count > 0 &&
+                        paste(pp, &pending.data[pending.count - 1], &right, &pasted)) {
+                        pending.data[pending.count - 1] = pasted;
+                    } else {
+                        buf_push(&pending, right);
+                    }
+                    for (argument_index = 1; argument_index < arguments[right_param].count;
+                         argument_index += 1) {
+                        buf_push(&pending, arguments[right_param].data[argument_index]);
+                    }
+                } else if (pending.count > 0 &&
+                           paste(pp, &pending.data[pending.count - 1], &right, &pasted)) {
+                    pending.data[pending.count - 1] = pasted;
+                } else {
+                    buf_push(&pending, right);
+                }
+                cursor += 2;
+            }
+            {
+                int pending_index;
+                for (pending_index = 0; pending_index < pending.count; pending_index += 1) {
+                    buf_push(out, pending.data[pending_index]);
+                }
+            }
+            buf_free(&pending);
+            index = cursor - 1;
+            continue;
+        }
+
+        param = parameter_index(macro, &token);
+        if (param >= 0) {
+            TokenBuf expanded;
+            int argument_index;
+            buf_init(&expanded);
+            expand_sequence(pp, arguments[param].data, arguments[param].count, &expanded);
+            for (argument_index = 0; argument_index < expanded.count; argument_index += 1) {
+                Token copy = expanded.data[argument_index];
+                if (argument_index == 0) copy.has_space = token.has_space;
+                buf_push(out, copy);
+            }
+            buf_free(&expanded);
+            continue;
+        }
+
+        buf_push(out, token);
+    }
+}
+
+/* Records one step of the backtrace. Publication is left to pp_run, which walks
+   the finished stream: only tokens that survived expansion should speak for the
+   offset they ended up at. */
+static const DiagExpansion *record_expansion(Preprocessor *pp, Macro *macro, Token invocation) {
+    DiagExpansion *expansion = (DiagExpansion *)arena_alloc(pp->arena, sizeof(DiagExpansion));
+    expansion->outer = invocation.expansion;
+    expansion->macro = macro->name;
+    expansion->use = invocation.offset;
+    expansion->definition = macro->name_offset;
+    return expansion;
+}
+
+/* True when the token came from the macro's replacement list rather than from
+   an argument. An argument is text the user wrote at the call, so it keeps its
+   own position; a replacement-list token is reported at the invocation, which is
+   the position that explains the error. */
+static int from_replacement_list(const Macro *macro, int offset) {
+    if (offset < 0) return 1;
+    if (macro->body_start < 0) return 0;
+    return offset >= macro->body_start && offset < macro->body_end;
+}
+
+/* Expands __LINE__ and __FILE__, which depend on where they appear. */
+static int expand_builtin(Preprocessor *pp, Macro *macro, Token token, TokenBuf *out) {
+    SourceFile *file = diag_resolve(pp->diagnostics, token.offset);
+    const DiagExpansion *expansion = record_expansion(pp, macro, token);
+    long long line = 0;
+    int column = 0;
+    const char *name = "<unknown>";
+    if (file != NULL) {
+        name = source_file_presumed_position(file, token.offset - file->base, &line, &column);
+    }
+    if (strcmp(macro->name, "__LINE__") == 0) {
+        Token expanded;
+        expanded = make_number(line, token.offset);
+        expanded.expansion = expansion;
+        buf_push(out, expanded);
+        return 1;
+    }
+    if (strcmp(macro->name, "__FILE__") == 0) {
+        Token expanded = make_string(pp, name, token.offset);
+        expanded.expansion = expansion;
+        buf_push(out, expanded);
+        return 1;
+    }
+    return 0;
+}
+
+/* Attempts to expand `token`. Returns 1 when it was a macro invocation. */
+static int try_expand(Preprocessor *pp, Token token, TokenBuf *out) {
+    Macro *macro;
+    TokenBuf expansion;
+    TokenBuf *arguments = NULL;
+    const DiagExpansion *backtrace;
+    int index;
+
+    if (token.kind != T_IDENT || hidden(token.hide, token.text)) return 0;
+    macro = find_macro(pp, token.text);
+    if (macro == NULL) return 0;
+
+    if (macro->is_builtin) return expand_builtin(pp, macro, token, out);
+
+    if (macro->is_function_like) {
+        /* Without a following '(' the name is an ordinary identifier. */
+        if (peek_token(pp).kind != T_LPAREN) return 0;
+        arguments = (TokenBuf *)xcalloc((size_t)(macro->param_count > 0 ? macro->param_count : 1),
+                                        sizeof(TokenBuf));
+        for (index = 0; index < macro->param_count; index += 1) buf_init(&arguments[index]);
+        collect_arguments(pp, macro, arguments, token.offset);
+    }
+
+    /* Registered before the arguments are substituted so that an inner
+       expansion can name this one as its outer step. */
+    backtrace = record_expansion(pp, macro, token);
+
+    buf_init(&expansion);
+    substitute(pp, macro, arguments, token.offset, &expansion);
+
+    /* Every token from this expansion inherits the invocation's hide set plus
+       the macro just expanded, so neither direct nor mutual recursion can
+       expand the same name again. */
+    for (index = 0; index < expansion.count; index += 1) {
+        const PPHideSet *set = expansion.data[index].hide;
+        const PPHideSet *walk;
+        for (walk = token.hide; walk != NULL; walk = walk->next) {
+            set = hide_add(pp, set, walk->name);
+        }
+        expansion.data[index].hide = hide_add(pp, set, macro->name);
+        if (from_replacement_list(macro, expansion.data[index].offset)) {
+            expansion.data[index].offset = token.offset;
+            expansion.data[index].expansion = backtrace;
+        }
+    }
+    if (expansion.count > 0) {
+        expansion.data[0].has_space = token.has_space;
+        expansion.data[0].at_line_start = token.at_line_start;
+    }
+
+    /* Push back in reverse so the expansion is re-scanned in order. */
+    for (index = expansion.count - 1; index >= 0; index -= 1) {
+        buf_push(&pp->pushback, expansion.data[index]);
+    }
+    buf_free(&expansion);
+
+    if (arguments != NULL) {
+        for (index = 0; index < macro->param_count; index += 1) buf_free(&arguments[index]);
+        free(arguments);
+    }
+    return 1;
+}
+
+static void expand_all(Preprocessor *pp, TokenBuf *out) {
+    while (!at_end(pp)) {
+        Token token = next_token(pp);
+        if (token.kind == T_EOF) break;
+        if (try_expand(pp, token, out)) continue;
+        buf_push(out, token);
+    }
+}
+
+/* --------------------------------------------------- #if constant expressions */
+
+/* The controlling expression of #if, over a fully expanded token sequence. */
+typedef struct {
+    Token *tokens;
+    int count;
+    int pos;
+    Diagnostics *diagnostics;
+    int offset;
+} CondParser;
+
+static long long cond_ternary(CondParser *cp);
+
+static Token *cond_peek(CondParser *cp) {
+    static Token eof;
+    if (cp->pos >= cp->count) {
+        eof = eof_token();
+        return &eof;
+    }
+    return &cp->tokens[cp->pos];
+}
+
+static int cond_accept(CondParser *cp, TokenKind kind) {
+    if (cond_peek(cp)->kind == kind) {
+        cp->pos += 1;
+        return 1;
+    }
+    return 0;
+}
+
+static long long cond_primary(CondParser *cp) {
+    Token *token = cond_peek(cp);
+    if (token->kind == T_INT_LIT) {
+        cp->pos += 1;
+        return (long long)token->value;
+    }
+    if (token->kind == T_CHAR_LIT) {
+        cp->pos += 1;
+        return (long long)token->value;
+    }
+    if (cond_accept(cp, T_LPAREN)) {
+        long long value = cond_ternary(cp);
+        if (!cond_accept(cp, T_RPAREN)) {
+            diag_error(cp->diagnostics, "ddc.pp.malformed-condition", cp->offset,
+                       "expected ')' in preprocessor condition");
+        }
+        return value;
+    }
+    /* C says any identifier surviving expansion is replaced by 0, and true and
+       false keep their values. */
+    if (token->kind == T_KW_TRUE) {
+        cp->pos += 1;
+        return 1;
+    }
+    if (token->kind == T_KW_FALSE) {
+        cp->pos += 1;
+        return 0;
+    }
+    if (token->kind == T_EOF) {
+        diag_error(cp->diagnostics, "ddc.pp.malformed-condition", cp->offset,
+                   "missing operand in preprocessor condition");
+        return 0;
+    }
+    cp->pos += 1;
+    return 0;
+}
+
+static long long cond_unary(CondParser *cp) {
+    if (cond_accept(cp, T_BANG)) return !cond_unary(cp);
+    if (cond_accept(cp, T_MINUS)) return -cond_unary(cp);
+    if (cond_accept(cp, T_PLUS)) return cond_unary(cp);
+    if (cond_accept(cp, T_TILDE)) return ~cond_unary(cp);
+    return cond_primary(cp);
+}
+
+static long long cond_binary(CondParser *cp, int precedence) {
+    long long left = cond_unary(cp);
+    for (;;) {
+        TokenKind kind = cond_peek(cp)->kind;
+        int level;
+        switch (kind) {
+        case T_STAR: case T_SLASH: case T_PERCENT: level = 10; break;
+        case T_PLUS: case T_MINUS: level = 9; break;
+        case T_SHL: case T_SHR: level = 8; break;
+        case T_LT: case T_GT: case T_LE: case T_GE: level = 7; break;
+        case T_EQ: case T_NE: level = 6; break;
+        case T_AMP: level = 5; break;
+        case T_CARET: level = 4; break;
+        case T_PIPE: level = 3; break;
+        case T_ANDAND: level = 2; break;
+        case T_OROR: level = 1; break;
+        default: return left;
+        }
+        if (level < precedence) return left;
+        cp->pos += 1;
+        {
+            long long right = cond_binary(cp, level + 1);
+            switch (kind) {
+            case T_STAR: left = left * right; break;
+            case T_SLASH: left = right != 0 ? left / right : 0; break;
+            case T_PERCENT: left = right != 0 ? left % right : 0; break;
+            case T_PLUS: left = left + right; break;
+            case T_MINUS: left = left - right; break;
+            case T_SHL: left = left << (right & 63); break;
+            case T_SHR: left = left >> (right & 63); break;
+            case T_LT: left = left < right; break;
+            case T_GT: left = left > right; break;
+            case T_LE: left = left <= right; break;
+            case T_GE: left = left >= right; break;
+            case T_EQ: left = left == right; break;
+            case T_NE: left = left != right; break;
+            case T_AMP: left = left & right; break;
+            case T_CARET: left = left ^ right; break;
+            case T_PIPE: left = left | right; break;
+            case T_ANDAND: left = (left != 0) && (right != 0); break;
+            case T_OROR: left = (left != 0) || (right != 0); break;
+            default: break;
+            }
+        }
+    }
+}
+
+static long long cond_ternary(CondParser *cp) {
+    long long condition = cond_binary(cp, 1);
+    if (cond_accept(cp, T_QUESTION)) {
+        long long then_value = cond_ternary(cp);
+        long long else_value = 0;
+        if (!cond_accept(cp, T_COLON)) {
+            diag_error(cp->diagnostics, "ddc.pp.malformed-condition", cp->offset,
+                       "expected ':' in preprocessor condition");
+        }
+        else_value = cond_ternary(cp);
+        return condition != 0 ? then_value : else_value;
+    }
+    return condition;
+}
+
+/* Replaces `defined X` and `defined(X)` before the line is macro expanded. */
+static void resolve_defined(Preprocessor *pp, TokenBuf *line) {
+    int index = 0;
+    TokenBuf result;
+    buf_init(&result);
+    while (index < line->count) {
+        Token token = line->data[index];
+        if (spelled(&token, "defined")) {
+            int cursor = index + 1;
+            int parenthesised = 0;
+            const char *name = NULL;
+            if (cursor < line->count && line->data[cursor].kind == T_LPAREN) {
+                parenthesised = 1;
+                cursor += 1;
+            }
+            if (cursor < line->count && line->data[cursor].text != NULL) {
+                name = line->data[cursor].text;
+                cursor += 1;
+            }
+            if (parenthesised && cursor < line->count && line->data[cursor].kind == T_RPAREN) {
+                cursor += 1;
+            }
+            if (name == NULL) {
+                diag_error(pp->diagnostics, "ddc.pp.malformed-condition", token.offset,
+                           "'defined' requires a macro name");
+                buf_push(&result, make_number(0, token.offset));
+            } else {
+                buf_push(&result, make_number(find_macro(pp, name) != NULL ? 1 : 0, token.offset));
+            }
+            index = cursor;
+            continue;
+        }
+        buf_push(&result, token);
+        index += 1;
+    }
+    buf_free(line);
+    *line = result;
+}
+
+static long long evaluate_condition(Preprocessor *pp, int offset) {
+    TokenBuf line;
+    TokenBuf expanded;
+    CondParser cp;
+    long long value;
+    int index;
+    int valid = 1;
+
+    buf_init(&line);
+    while (!raw_at_line_end(pp)) buf_push(&line, pp->input.tokens[pp->input.pos++]);
+    resolve_defined(pp, &line);
+
+    buf_init(&expanded);
+    expand_sequence(pp, line.data, line.count, &expanded);
+    for (index = 0; index < expanded.count; index += 1) {
+        if (!lex_validate_number(&expanded.data[index], pp->diagnostics)) valid = 0;
+    }
+
+    cp.tokens = expanded.data;
+    cp.count = expanded.count;
+    cp.pos = 0;
+    cp.diagnostics = pp->diagnostics;
+    cp.offset = offset;
+    value = valid ? cond_ternary(&cp) : 0;
+
+    buf_free(&line);
+    buf_free(&expanded);
+    return value;
+}
+
+/* -------------------------------------------------------------- directives */
+
+static int run_tokens(Preprocessor *pp, Token *tokens, int count, TokenBuf *out);
+
+static char *read_file_text(const char *path, size_t *length_out) {
+    FILE *handle = fopen(path, "rb");
+    long size;
+    char *text;
+    size_t read;
+    if (handle == NULL) return NULL;
+    if (fseek(handle, 0, SEEK_END) != 0) {
+        fclose(handle);
+        return NULL;
+    }
+    size = ftell(handle);
+    if (size < 0) {
+        fclose(handle);
+        return NULL;
+    }
+    rewind(handle);
+    text = (char *)xmalloc((size_t)size + 1);
+    read = fread(text, 1, (size_t)size, handle);
+    fclose(handle);
+    text[read] = '\0';
+    *length_out = read;
+    return text;
+}
+
+/* Joins a directory and a file name. Result is malloc'd. */
+static char *join_path(const char *directory, size_t directory_length, const char *name) {
+    size_t name_length = strlen(name);
+    char *result;
+    if (name[0] == '/' || name[0] == '\\' ||
+        (name_length >= 2 && name[1] == ':')) directory_length = 0;
+    result = (char *)xmalloc(directory_length + name_length + 2);
+    memcpy(result, directory, directory_length);
+    if (directory_length > 0 && result[directory_length - 1] != '\\' &&
+        result[directory_length - 1] != '/') {
+#ifdef _WIN32
+        result[directory_length] = '\\';
+#else
+        result[directory_length] = '/';
+#endif
+        directory_length += 1;
+    }
+    memcpy(result + directory_length, name, name_length + 1);
+    return result;
+}
+
+static char *directory_of(const char *path, size_t *length_out) {
+    size_t length = strlen(path);
+    while (length > 0 && path[length - 1] != '\\' && path[length - 1] != '/') length -= 1;
+    *length_out = length;
+    return (char *)path;
+}
+
+static int was_included_once(Preprocessor *pp, unsigned long long device,
+                             unsigned long long number) {
+    OnceFile *entry;
+    for (entry = pp->once_files; entry != NULL; entry = entry->next) {
+        if (entry->device == device && entry->number == number) return 1;
+    }
+    return 0;
+}
+
+static void handle_pragma(Preprocessor *pp, int offset) {
+    SourceFile *file;
+    OnceFile *entry;
+    unsigned long long device;
+    unsigned long long number;
+    if (raw_at_line_end(pp) || !spelled(raw_peek(pp, 0), "once")) {
+        raw_skip_line(pp);
+        return;
+    }
+    pp->input.pos += 1;
+    if (!raw_at_line_end(pp)) {
+        diag_error(pp->diagnostics, "ddc.pp.malformed-pragma-once", offset,
+                   "#pragma once does not accept operands");
+        raw_skip_line(pp);
+        return;
+    }
+    file = diag_resolve(pp->diagnostics, offset);
+    if (file == NULL || !read_file_identity(file->name, &device, &number)) {
+        diag_error(pp->diagnostics, "ddc.pp.file-identity", offset,
+                   "cannot determine physical file identity for #pragma once");
+        return;
+    }
+    if (was_included_once(pp, device, number)) return;
+    entry = (OnceFile *)arena_alloc(pp->arena, sizeof(OnceFile));
+    entry->device = device;
+    entry->number = number;
+    entry->next = pp->once_files;
+    pp->once_files = entry;
+}
+
+static int unspliced_character(const SourceFile *file, int *cursor) {
+    while ((size_t)*cursor < file->length && file->text[*cursor] == '\\') {
+        if ((size_t)(*cursor + 1) < file->length && file->text[*cursor + 1] == '\n') {
+            *cursor += 2;
+        } else if ((size_t)(*cursor + 2) < file->length && file->text[*cursor + 1] == '\r' &&
+                   file->text[*cursor + 2] == '\n') {
+            *cursor += 3;
+        } else {
+            break;
+        }
+    }
+    return (size_t)*cursor < file->length ? (unsigned char)file->text[*cursor] : -1;
+}
+
+/* The next source line, not the next token: blank lines after a directive
+   still advance the presumed line. Spliced newlines do not end a directive. */
+static int after_directive_line(const SourceFile *file, int offset) {
+    int cursor = offset - file->base;
+    int block_comment = 0;
+    int line_comment = 0;
+    int quote = 0;
+    for (;;) {
+        int c = unspliced_character(file, &cursor);
+        int ahead;
+        int next;
+        if (c < 0) return cursor;
+        cursor += 1;
+        ahead = cursor;
+        next = unspliced_character(file, &ahead);
+        if (block_comment) {
+            if (c == '*' && next == '/') {
+                block_comment = 0;
+                cursor = ahead + 1;
+            }
+            continue;
+        }
+        if (c == '\n') return cursor;
+        if (line_comment) continue;
+        if (quote != 0) {
+            if (c == '\\' && next >= 0) {
+                cursor = ahead + 1;
+                continue;
+            }
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '/') {
+            if (next == '*') {
+                block_comment = 1;
+                cursor = ahead + 1;
+                continue;
+            }
+            if (next == '/') line_comment = 1;
+        }
+    }
+}
+
+static int line_number(const Token *token, int *number) {
+    unsigned long long value = 0;
+    const char *text = token->text;
+    if (token->kind != T_INT_LIT) return 0;
+    if (text == NULL && token->synthetic) {
+        value = token->value;
+    } else {
+        if (text == NULL || *text == '\0') return 0;
+        for (; *text != '\0'; text += 1) {
+            unsigned int digit;
+            if (*text < '0' || *text > '9') return 0;
+            digit = (unsigned int)(*text - '0');
+            if (value > (2147483647ull - digit) / 10) return 0;
+            value = value * 10 + digit;
+        }
+    }
+    if (value < 1 || value > 2147483647ull) return 0;
+    *number = (int)value;
+    return 1;
+}
+
+static void handle_line(Preprocessor *pp, int offset) {
+    TokenBuf operands;
+    TokenBuf expanded;
+    SourceFile *file = diag_resolve(pp->diagnostics, offset);
+    const char *name = NULL;
+    int number = 0;
+    int valid;
+    int errors = pp->diagnostics->error_count;
+    int following = file != NULL ? after_directive_line(file, offset) : 0;
+    buf_init(&operands);
+    buf_init(&expanded);
+    while (!raw_at_line_end(pp)) {
+        buf_push(&operands, pp->input.tokens[pp->input.pos++]);
+    }
+    expand_sequence(pp, operands.data, operands.count, &expanded);
+    valid = (expanded.count == 1 || expanded.count == 2) &&
+            line_number(&expanded.data[0], &number);
+    if (valid && expanded.count == 2) {
+        const Token *filename = &expanded.data[1];
+        valid = filename->kind == T_STR_LIT && filename->prefix == LIT_PREFIX_NONE &&
+                filename->string_data != NULL &&
+                memchr(filename->string_data, '\0', (size_t)filename->string_length) == NULL;
+        if (valid) name = filename->string_data;
+    }
+    if (valid && file != NULL) {
+        Diagnostic *diagnostic;
+        for (diagnostic = pp->diagnostics->first; diagnostic != NULL;
+             diagnostic = diagnostic->next) {
+            if (diagnostic->severity == DIAG_ERROR && diagnostic->span.start >= offset &&
+                diagnostic->span.start < file->base + following) {
+                valid = 0;
+                break;
+            }
+        }
+    }
+    if (!valid) {
+        diag_error(pp->diagnostics, "ddc.pp.malformed-line", offset,
+                   "#line requires a decimal number from 1 to 2147483647 "
+                   "and an optional unprefixed filename string");
+    } else if (file != NULL && errors == pp->diagnostics->error_count) {
+        source_file_add_line_map(file, following, number, name);
+    }
+    buf_free(&expanded);
+    buf_free(&operands);
+}
+
+/* Reads the file name of an #include, which may be spelled "x.h" or <x.h>. */
+static char *include_name(Preprocessor *pp, int *is_system, int offset) {
+    Token *token = raw_peek(pp, 0);
+    if (token->kind == T_STR_LIT) {
+        size_t length = (size_t)token->string_length;
+        char *name = (char *)xmalloc(length + 1);
+        memcpy(name, token->string_data, length);
+        name[length] = '\0';
+        pp->input.pos += 1;
+        *is_system = 0;
+        return name;
+    }
+    if (token->kind == T_LT) {
+        StrBuf buffer;
+        char *name;
+        sb_init(&buffer);
+        pp->input.pos += 1;
+        while (!raw_at_line_end(pp) && raw_peek(pp, 0)->kind != T_GT) {
+            StrBuf piece;
+            sb_init(&piece);
+            spell_token(pp, &piece, raw_peek(pp, 0));
+            if (piece.data != NULL) sb_add(&buffer, piece.data);
+            sb_free(&piece);
+            pp->input.pos += 1;
+        }
+        if (raw_peek(pp, 0)->kind == T_GT) pp->input.pos += 1;
+        name = (char *)xmalloc((buffer.data != NULL ? strlen(buffer.data) : 0) + 1);
+        strcpy(name, buffer.data != NULL ? buffer.data : "");
+        sb_free(&buffer);
+        *is_system = 1;
+        return name;
+    }
+    diag_error(pp->diagnostics, "ddc.pp.malformed-include", offset,
+               "expected \"file\" or <file> after #include");
+    return NULL;
+}
+
+static void handle_include(Preprocessor *pp, int offset, TokenBuf *out) {
+    int is_system = 0;
+    char *name;
+    char *path = NULL;
+    char *text = NULL;
+    size_t length = 0;
+    SourceFile *file;
+    TokenStream tokens;
+    int index;
+
+    name = include_name(pp, &is_system, offset);
+    raw_skip_line(pp);
+    if (name == NULL) return;
+
+    /* A quoted include is looked for beside the including file first. */
+    if (!is_system) {
+        size_t directory_length = 0;
+        SourceFile *current = diag_resolve(pp->diagnostics, offset);
+        const char *base = current != NULL ? current->name
+                                           : (pp->primary != NULL ? pp->primary->name : "");
+        directory_of(base, &directory_length);
+        path = join_path(base, directory_length, name);
+        text = read_file_text(path, &length);
+        if (text == NULL) {
+            free(path);
+            path = NULL;
+        }
+    }
+    for (index = 0; text == NULL && index < pp->includes.count; index += 1) {
+        path = join_path(pp->includes.paths[index], strlen(pp->includes.paths[index]), name);
+        text = read_file_text(path, &length);
+        if (text == NULL) {
+            free(path);
+            path = NULL;
+        }
+    }
+    if (text == NULL) {
+        text = read_file_text(name, &length);
+        if (text != NULL) {
+            path = (char *)xmalloc(strlen(name) + 1);
+            strcpy(path, name);
+        }
+    }
+    if (text == NULL) {
+        diag_error(pp->diagnostics, "ddc.pp.include-not-found", offset,
+                   "cannot open include file '%s'", name);
+        free(name);
+        return;
+    }
+
+    if (pp->once_files != NULL) {
+        unsigned long long device;
+        unsigned long long number;
+        int known = read_file_identity(path, &device, &number);
+        if (!known) {
+            diag_error(pp->diagnostics, "ddc.pp.file-identity", offset,
+                       "cannot determine physical identity of include file '%s'", path);
+        }
+        if (!known || was_included_once(pp, device, number)) {
+            free(text);
+            free(path);
+            free(name);
+            return;
+        }
+    }
+    if (pp->include_depth >= PP_MAX_INCLUDE_DEPTH) {
+        diag_error(pp->diagnostics, "ddc.pp.include-depth", offset,
+                   "#include nested more than %d deep while including '%s'",
+                   PP_MAX_INCLUDE_DEPTH, name);
+        free(text);
+        free(path);
+        free(name);
+        return;
+    }
+
+    file = (SourceFile *)xcalloc(1, sizeof(SourceFile));
+    source_file_init(file, path, text, length);
+    free(path);
+    diag_add_owned_file(pp->diagnostics, file);
+    free(name);
+
+    memset(&tokens, 0, sizeof(tokens));
+    lex_preprocessing_file(file, pp->diagnostics, pp->arena, &pp->options, &tokens);
+    pp->include_depth += 1;
+    run_tokens(pp, tokens.tokens, tokens.count, out);
+    pp->include_depth -= 1;
+    free(tokens.tokens);
+}
+
+static void handle_define(Preprocessor *pp, int offset) {
+    Token *name_token = raw_peek(pp, 0);
+    Macro *macro;
+    TokenBuf body;
+
+    if (name_token->text == NULL || raw_at_line_end(pp)) {
+        diag_error(pp->diagnostics, "ddc.pp.malformed-define", offset,
+                   "#define requires a macro name");
+        raw_skip_line(pp);
+        return;
+    }
+    macro = new_macro(pp, name_token->text);
+    macro->name_offset = name_token->offset;
+    pp->input.pos += 1;
+
+    /* A '(' with no space before it starts a parameter list. */
+    if (!raw_at_line_end(pp) && raw_peek(pp, 0)->kind == T_LPAREN &&
+        !raw_peek(pp, 0)->has_space) {
+        const char **params = NULL;
+        int count = 0;
+        int capacity = 0;
+        pp->input.pos += 1;
+        macro->is_function_like = 1;
+        while (!raw_at_line_end(pp) && raw_peek(pp, 0)->kind != T_RPAREN) {
+            Token *param = raw_peek(pp, 0);
+            const char *param_name = NULL;
+            if (param->kind == T_ELLIPSIS) {
+                macro->is_variadic = 1;
+                param_name = "__VA_ARGS__";
+            } else if (param->text != NULL) {
+                param_name = param->text;
+                if (strcmp(param_name, "__VA_ARGS__") == 0) macro->is_variadic = 1;
+            } else {
+                diag_error(pp->diagnostics, "ddc.pp.malformed-define", param->offset,
+                           "expected a parameter name in the definition of '%s'", macro->name);
+                break;
+            }
+            if (count + 1 > capacity) {
+                capacity = capacity != 0 ? capacity * 2 : 4;
+                params = (const char **)xrealloc((void *)params,
+                                                 (size_t)capacity * sizeof(const char *));
+            }
+            params[count] = param_name;
+            count += 1;
+            pp->input.pos += 1;
+            if (raw_at_line_end(pp) || raw_peek(pp, 0)->kind != T_COMMA) break;
+            pp->input.pos += 1;
+        }
+        if (!raw_at_line_end(pp) && raw_peek(pp, 0)->kind == T_RPAREN) pp->input.pos += 1;
+        macro->params = params;
+        macro->param_count = count;
+    }
+
+    buf_init(&body);
+    while (!raw_at_line_end(pp)) {
+        Token token = pp->input.tokens[pp->input.pos];
+        token.at_line_start = 0;
+        buf_push(&body, token);
+        pp->input.pos += 1;
+    }
+    if (body.count > 0) {
+        macro->body = (Token *)arena_alloc(pp->arena, (size_t)body.count * sizeof(Token));
+        memcpy(macro->body, body.data, (size_t)body.count * sizeof(Token));
+        macro->body_count = body.count;
+        macro->body[0].has_space = 0;
+        macro->body_start = macro->body[0].offset;
+        macro->body_end = macro->body[body.count - 1].offset + macro->body[body.count - 1].length;
+    }
+    buf_free(&body);
+}
+
+/* Skips to the matching #else, #elif or #endif of a false branch. `taken`
+   records whether any branch of this conditional has been taken. */
+static int skip_false_branch(Preprocessor *pp, int taken) {
+    int depth = 0;
+    for (;;) {
+        Token *token;
+        if (pp->input.pos >= pp->input.count) return 0;
+        token = &pp->input.tokens[pp->input.pos];
+        if (token->kind == T_HASH && token->at_line_start) {
+            Token *directive = raw_peek(pp, 1);
+            if (spelled(directive, "if") || spelled(directive, "ifdef") ||
+                spelled(directive, "ifndef")) {
+                depth += 1;
+            } else if (spelled(directive, "endif")) {
+                if (depth == 0) {
+                    pp->input.pos += 2;
+                    raw_skip_line(pp);
+                    return 0;
+                }
+                depth -= 1;
+            } else if (depth == 0 && (spelled(directive, "else") || spelled(directive, "elif") ||
+                                      spelled(directive, "elifdef") ||
+                                      spelled(directive, "elifndef"))) {
+                if (taken) {
+                    /* A branch already ran, so keep skipping to #endif. */
+                    if (spelled(directive, "else")) {
+                        pp->input.pos += 2;
+                        raw_skip_line(pp);
+                        continue;
+                    }
+                    pp->input.pos += 2;
+                    raw_skip_line(pp);
+                    continue;
+                }
+                return 1; /* the caller evaluates this branch */
+            }
+        }
+        pp->input.pos += 1;
+    }
+}
+
+typedef struct {
+    unsigned char taken;   /* some branch of this conditional has run */
+    unsigned char in_else; /* #else has been seen */
+} Conditional;
+
+static void handle_directive(Preprocessor *pp, Conditional *stack, int *depth, TokenBuf *out) {
+    int offset = pp->input.tokens[pp->input.pos].offset;
+    Token *directive;
+
+    pp->input.pos += 1; /* '#' */
+    if (raw_at_line_end(pp)) return; /* a bare # is a null directive */
+    directive = raw_peek(pp, 0);
+
+    if (spelled(directive, "define")) {
+        pp->input.pos += 1;
+        handle_define(pp, offset);
+        return;
+    }
+    if (spelled(directive, "undef")) {
+        pp->input.pos += 1;
+        if (!raw_at_line_end(pp) && raw_peek(pp, 0)->text != NULL) {
+            undefine(pp, raw_peek(pp, 0)->text);
+        }
+        raw_skip_line(pp);
+        return;
+    }
+    if (spelled(directive, "include")) {
+        pp->input.pos += 1;
+        handle_include(pp, offset, out);
+        return;
+    }
+    if (spelled(directive, "if") || spelled(directive, "ifdef") || spelled(directive, "ifndef")) {
+        int condition;
+        int is_ifdef = spelled(directive, "ifdef");
+        int is_ifndef = spelled(directive, "ifndef");
+        pp->input.pos += 1;
+        if (is_ifdef || is_ifndef) {
+            const char *name = raw_at_line_end(pp) ? NULL : raw_peek(pp, 0)->text;
+            condition = name != NULL && find_macro(pp, name) != NULL;
+            if (is_ifndef) condition = !condition;
+            raw_skip_line(pp);
+        } else {
+            condition = evaluate_condition(pp, offset) != 0;
+        }
+        if (*depth >= PP_MAX_CONDITIONALS) {
+            diag_error(pp->diagnostics, "ddc.pp.conditional-depth", offset,
+                       "conditional directives nested more than %d deep", PP_MAX_CONDITIONALS);
+            return;
+        }
+        stack[*depth].taken = (unsigned char)condition;
+        stack[*depth].in_else = 0;
+        *depth += 1;
+        if (!condition) {
+            /* skip_false_branch stops either on #endif, which closes the
+               conditional, or on the '#' of an #else/#elif that the main loop
+               then dispatches with this conditional still on the stack. */
+            if (!skip_false_branch(pp, 0)) *depth -= 1;
+        }
+        return;
+    }
+    if (spelled(directive, "elif") || spelled(directive, "elifdef") ||
+        spelled(directive, "elifndef") || spelled(directive, "else")) {
+        int taken = *depth > 0 ? stack[*depth - 1].taken : 0;
+        int condition = 0;
+        int is_else = spelled(directive, "else");
+        int is_elifdef = spelled(directive, "elifdef");
+        int is_elifndef = spelled(directive, "elifndef");
+        pp->input.pos += 1;
+        if (*depth == 0) {
+            diag_error(pp->diagnostics, "ddc.pp.unbalanced-conditional", offset,
+                       "'#%s' without a matching '#if'", directive->text);
+            raw_skip_line(pp);
+            return;
+        }
+        if (is_else) {
+            condition = !taken;
+            raw_skip_line(pp);
+        } else if (is_elifdef || is_elifndef) {
+            const char *name = raw_at_line_end(pp) ? NULL : raw_peek(pp, 0)->text;
+            condition = name != NULL && find_macro(pp, name) != NULL;
+            if (is_elifndef) condition = !condition;
+            condition = condition && !taken;
+            raw_skip_line(pp);
+        } else {
+            condition = !taken && evaluate_condition(pp, offset) != 0;
+        }
+        if (condition) {
+            stack[*depth - 1].taken = 1;
+            return;
+        }
+        if (!skip_false_branch(pp, stack[*depth - 1].taken)) *depth -= 1;
+        return;
+    }
+    if (spelled(directive, "endif")) {
+        pp->input.pos += 1;
+        if (*depth == 0) {
+            diag_error(pp->diagnostics, "ddc.pp.unbalanced-conditional", offset,
+                       "'#endif' without a matching '#if'");
+        } else {
+            *depth -= 1;
+        }
+        raw_skip_line(pp);
+        return;
+    }
+    if (spelled(directive, "error")) {
+        StrBuf message;
+        pp->input.pos += 1;
+        sb_init(&message);
+        while (!raw_at_line_end(pp)) {
+            if (message.count > 0) sb_addch(&message, ' ');
+            spell_token(pp, &message, &pp->input.tokens[pp->input.pos]);
+            pp->input.pos += 1;
+        }
+        diag_error(pp->diagnostics, "ddc.pp.error-directive", offset, "%s",
+                   message.data != NULL ? message.data : "#error");
+        sb_free(&message);
+        return;
+    }
+    if (spelled(directive, "warning")) {
+        StrBuf message;
+        pp->input.pos += 1;
+        sb_init(&message);
+        while (!raw_at_line_end(pp)) {
+            if (message.count > 0) sb_addch(&message, ' ');
+            spell_token(pp, &message, &pp->input.tokens[pp->input.pos]);
+            pp->input.pos += 1;
+        }
+        diag_warning(pp->diagnostics, "ddc.pp.warning-directive", "preprocessor", offset, "%s",
+                     message.data != NULL ? message.data : "#warning");
+        sb_free(&message);
+        return;
+    }
+    if (spelled(directive, "pragma")) {
+        pp->input.pos += 1;
+        handle_pragma(pp, offset);
+        return;
+    }
+    if (spelled(directive, "line")) {
+        pp->input.pos += 1;
+        handle_line(pp, offset);
+        return;
+    }
+
+    diag_error(pp->diagnostics, "ddc.pp.unknown-directive", offset,
+               "unknown preprocessing directive '#%s'",
+               directive->text != NULL ? directive->text : "?");
+    raw_skip_line(pp);
+}
+
+/* -------------------------------------------------------------------- driver */
+
+static int run_tokens(Preprocessor *pp, Token *tokens, int count, TokenBuf *out) {
+    TokenCursor saved = pp->input;
+    Conditional stack[PP_MAX_CONDITIONALS];
+    int depth = 0;
+
+    pp->input.tokens = tokens;
+    pp->input.count = count;
+    pp->input.pos = 0;
+
+    while (pp->input.pos < pp->input.count || pp->pushback.count > 0) {
+        if (pp->pushback.count == 0) {
+            Token *token = &pp->input.tokens[pp->input.pos];
+            if (token->kind == T_HASH && token->at_line_start) {
+                handle_directive(pp, stack, &depth, out);
+                continue;
+            }
+        }
+        {
+            Token token = next_token(pp);
+            if (token.kind == T_EOF) break;
+            if (try_expand(pp, token, out)) continue;
+            buf_push(out, token);
+        }
+    }
+
+    if (depth != 0) {
+        diag_error(pp->diagnostics, "ddc.pp.unbalanced-conditional", -1,
+                   "%d unterminated conditional directive(s) at end of file", depth);
+    }
+    pp->input = saved;
+    return pp->diagnostics->error_count == 0;
+}
+
+int pp_run(TokenStream *input, SourceFile *primary, Diagnostics *diagnostics, Arena *arena,
+           const LangOptions *options, const IncludePaths *includes, TokenStream *out) {
+    Preprocessor pp;
+    TokenBuf result;
+    Token end;
+    int ok;
+
+    memset(&pp, 0, sizeof(pp));
+    pp.diagnostics = diagnostics;
+    pp.arena = arena;
+    pp.options = *options;
+    pp.primary = primary;
+    if (primary != NULL) source_file_clear_line_maps(primary);
+    if (includes != NULL) pp.includes = *includes;
+    buf_init(&pp.pushback);
+
+    define_number(&pp, "__STDC__", 1);
+    define_number(&pp, "__STDC_HOSTED__", 1);
+    define_number(&pp, "__STDC_VERSION__",
+                  options->standard >= LANG_C23   ? 202311LL
+                  : options->standard == LANG_C17 ? 201710LL
+                                                  : 201112LL);
+    define_number(&pp, "__ddc__", 1);
+    define_number(&pp, "_WIN32", 1);
+    define_number(&pp, "_WIN64", 1);
+    define_number(&pp, "__x86_64__", 1);
+    define_builtin(&pp, "__LINE__");
+    define_builtin(&pp, "__FILE__");
+
+    buf_init(&result);
+    ok = run_tokens(&pp, input->tokens, input->count, &result);
+
+    /* Publish the backtraces of the tokens that survived expansion, so a
+       diagnostic raised at an offset is told what produced the text there. */
+    {
+        int index;
+        for (index = 0; index < result.count; index += 1) {
+            if (result.data[index].expansion == NULL) continue;
+            diag_register_expansion(diagnostics, result.data[index].offset,
+                                    result.data[index].expansion);
+        }
+        for (index = 0; index < result.count; index += 1) {
+            if (!lex_validate_number(&result.data[index], diagnostics)) ok = 0;
+        }
+    }
+
+    end = eof_token();
+    if (primary != NULL) end.offset = primary->base + (int)primary->length;
+    buf_push(&result, end);
+
+    out->tokens = result.data;
+    out->count = result.count;
+    out->arena = arena;
+
+    buf_free(&pp.pushback);
+    return ok;
+}

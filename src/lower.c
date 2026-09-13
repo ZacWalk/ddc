@@ -7,6 +7,7 @@
    here avoids a separate mem2reg pass and gives the optimiser a clean graph to
    work with from the very first instruction. */
 #include "lower.h"
+#include "parse.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,7 @@ struct LabelBlock {
     LabelBlock *next;
     const char *name;
     int block;
+    int replay;
 };
 
 typedef struct CaseBlock CaseBlock;
@@ -50,6 +52,12 @@ typedef struct {
 
     IntVec break_stack;
     IntVec continue_stack;
+    IntVec break_defer_depth;    /* defer depth when each break target was pushed */
+    IntVec continue_defer_depth; /* likewise for continue */
+    ControlFlow flow;
+    FlowScope *scope;
+    int replay;
+    int next_replay;
     LabelBlock *labels;
     CaseBlock *case_blocks;
 
@@ -61,6 +69,7 @@ typedef struct {
 static int lower_expression(Lower *lower, Node *node);
 static void lower_statement(Lower *lower, Node *node);
 static int lower_address(Lower *lower, Node *node);
+static void lower_initializer(Lower *lower, Obj *object, InitElem *elements);
 
 /* ------------------------------------------------------------- type mapping */
 
@@ -75,6 +84,12 @@ static IrType ir_type_of(Type *type) {
     case TY_SHORT:
     case TY_USHORT: return IRT_I16;
     case TY_ENUM:
+        /* A C23 fixed underlying type can make an enumeration wider or
+           narrower than int, so map by size rather than by kind. */
+        if (type->size == 1) return IRT_I8;
+        if (type->size == 2) return IRT_I16;
+        if (type->size == 8) return IRT_I64;
+        return IRT_I32;
     case TY_INT:
     case TY_UINT:
     case TY_LONG:
@@ -145,14 +160,18 @@ static int open_block(Lower *lower) {
 }
 
 static void emit_jump(Lower *lower, int target) {
-    int block = open_block(lower);
+    int block;
+    if (lower->current_block == IR_NONE) return;
+    block = lower->current_block;
     ir_emit_jump(lower->func, block, target);
     add_edge(lower, block, target);
     lower->current_block = IR_NONE;
 }
 
 static void emit_branch(Lower *lower, int condition, int taken, int not_taken) {
-    int block = open_block(lower);
+    int block;
+    if (lower->current_block == IR_NONE) return;
+    block = lower->current_block;
     ir_emit_branch(lower->func, block, condition, taken, not_taken);
     add_edge(lower, block, taken);
     if (not_taken != taken) add_edge(lower, block, not_taken);
@@ -412,6 +431,10 @@ static int convert_value(Lower *lower, int value, Type *from, Type *to) {
         return emit(lower, source == IRT_F32 ? IR_FPEXT : IR_FPTRUNC, target, value, IR_NONE, IR_NONE);
     }
     if (ir_type_is_float(source) && !ir_type_is_float(target)) {
+        if (to != NULL && to->kind == TY_BOOL) {
+            int zero = emit_fconst(lower, source, 0.0);
+            return emit(lower, IR_FNE, IRT_I8, value, zero, IR_NONE);
+        }
         int converted = emit(lower, type_is_signed(to) ? IR_FPTOSI : IR_FPTOUI,
                              ir_type_size(target) < 4 ? IRT_I32 : target, value, IR_NONE, IR_NONE);
         if (ir_type_size(target) < 4) {
@@ -440,16 +463,26 @@ static int convert_value(Lower *lower, int value, Type *from, Type *to) {
 }
 
 static int lower_address(Lower *lower, Node *node) {
-    if (node == NULL) return IR_NONE;
+    if (node == NULL || lower->current_block == IR_NONE) return IR_NONE;
     switch (node->kind) {
+    case ND_COMPOUND_LITERAL: {
+        /* The object is materialised where it is evaluated, so a literal in a
+           loop is re-initialised on each iteration. */
+        Obj *object = node->var;
+        if (object == NULL) return IR_NONE;
+        lower_initializer(lower, object, node->init_list);
+        if (lower->current_block == IR_NONE) return IR_NONE;
+        return ir_emit_frame_addr(lower->func, open_block(lower),
+                                  lower->slot_of_local[object->slot]);
+    }
     case ND_VAR: {
         Obj *object = node->var;
         if (object == NULL) return IR_NONE;
         if (object->kind == OBJ_LOCAL) {
             int slot = lower->slot_of_local[object->slot];
             if (slot < 0) {
-                diag_error(lower->diagnostics, node->offset,
-                           "internal: address of register-allocated local '%s'",
+                diag_error(lower->diagnostics, "ddc.internal.address-of-register-local",
+                           node->offset, "internal: address of register-allocated local '%s'",
                            object->name != NULL ? object->name : "?");
                 return emit_const(lower, IRT_I64, 0);
             }
@@ -461,12 +494,14 @@ static int lower_address(Lower *lower, Node *node) {
     case ND_MEMBER: {
         int base = lower_address(lower, node->lhs);
         int offset;
+        if (lower->current_block == IR_NONE) return IR_NONE;
         if (node->member == NULL || node->member->offset == 0) return base;
         offset = emit_const(lower, IRT_I64, node->member->offset);
         return emit(lower, IR_ADD, IRT_I64, base, offset, IR_NONE);
     }
     default:
-        diag_error(lower->diagnostics, node->offset, "expression is not addressable");
+        diag_error(lower->diagnostics, "ddc.type.not-addressable", node->offset,
+                   "expression is not addressable");
         return emit_const(lower, IRT_I64, 0);
     }
 }
@@ -480,10 +515,12 @@ static int lower_load(Lower *lower, Node *node) {
     }
     if (type_needs_memory(node->type)) return lower_address(lower, node);
     address = lower_address(lower, node);
+    if (lower->current_block == IR_NONE) return IR_NONE;
     return ir_emit_load(lower->func, open_block(lower), ir_type_of(node->type), address, 0);
 }
 
 static void lower_store(Lower *lower, Node *target, int value) {
+    if (lower->current_block == IR_NONE) return;
     if (target->kind == ND_VAR && target->var != NULL && target->var->kind == OBJ_LOCAL &&
         !lower->in_memory[target->var->slot]) {
         write_variable(lower, target->var->slot, open_block(lower), value);
@@ -491,6 +528,7 @@ static void lower_store(Lower *lower, Node *target, int value) {
     }
     {
         int address = lower_address(lower, target);
+        if (lower->current_block == IR_NONE) return;
         ir_emit_store(lower->func, open_block(lower), ir_type_of(target->type), address, value, 0);
     }
 }
@@ -528,6 +566,7 @@ static int lower_comparison(Lower *lower, Node *node) {
     Type *operand_type = node->arith_type != NULL ? node->arith_type : node->lhs->type;
     int is_unsigned = operand_type != NULL && operand_type->is_unsigned;
     IrOp op;
+    if (lower->current_block == IR_NONE) return IR_NONE;
     if (operand_type != NULL && type_is_float(operand_type)) {
         switch (node->kind) {
         case ND_EQ: op = IR_FEQ; break;
@@ -551,6 +590,7 @@ static int lower_truth(Lower *lower, Node *node) {
     int value = lower_expression(lower, node);
     IrType type = ir_type_of(node->type);
     int zero;
+    if (lower->current_block == IR_NONE) return IR_NONE;
     if (node->kind == ND_EQ || node->kind == ND_NE || node->kind == ND_LT || node->kind == ND_LE ||
         node->kind == ND_LOGAND || node->kind == ND_LOGOR || node->kind == ND_NOT) {
         return value;
@@ -568,12 +608,15 @@ static int lower_logical(Lower *lower, Node *node) {
     int right_block = new_block(lower, is_and ? "and.rhs" : "or.rhs");
     int join = new_block(lower, is_and ? "and.join" : "or.join");
     int left_value = lower_truth(lower, node->lhs);
-    int short_circuit = emit_const(lower, IRT_I32, is_and ? 0 : 1);
-    int left_block = open_block(lower);
+    int short_circuit;
+    int left_block;
     int right_value;
     int right_exit;
     int pairs[4];
 
+    if (lower->current_block == IR_NONE) return IR_NONE;
+    short_circuit = emit_const(lower, IRT_I32, is_and ? 0 : 1);
+    left_block = lower->current_block;
     if (is_and) {
         emit_branch(lower, left_value, right_block, join);
     } else {
@@ -582,10 +625,11 @@ static int lower_logical(Lower *lower, Node *node) {
     seal_block(lower, right_block);
     lower->current_block = right_block;
     right_value = lower_truth(lower, node->rhs);
-    right_exit = open_block(lower);
+    right_exit = lower->current_block;
     emit_jump(lower, join);
     seal_block(lower, join);
     lower->current_block = join;
+    if (right_exit == IR_NONE) return short_circuit;
 
     pairs[0] = left_block;
     pairs[1] = short_circuit;
@@ -605,34 +649,53 @@ static int lower_conditional(Lower *lower, Node *node) {
     int else_exit;
     int pairs[4];
 
+    if (lower->current_block == IR_NONE) return IR_NONE;
     emit_branch(lower, condition, then_block, else_block);
     seal_block(lower, then_block);
     seal_block(lower, else_block);
 
     lower->current_block = then_block;
     then_value = lower_expression(lower, node->then_arm);
-    if (node->type != NULL && node->type->kind != TY_VOID) {
+    if (lower->current_block != IR_NONE && node->type != NULL && node->type->kind != TY_VOID) {
         then_value = convert_value(lower, then_value, node->then_arm->type, node->type);
     }
-    then_exit = open_block(lower);
+    then_exit = lower->current_block;
     emit_jump(lower, join);
 
     lower->current_block = else_block;
     else_value = lower_expression(lower, node->else_arm);
-    if (node->type != NULL && node->type->kind != TY_VOID) {
+    if (lower->current_block != IR_NONE && node->type != NULL && node->type->kind != TY_VOID) {
         else_value = convert_value(lower, else_value, node->else_arm->type, node->type);
     }
-    else_exit = open_block(lower);
+    else_exit = lower->current_block;
     emit_jump(lower, join);
 
     seal_block(lower, join);
-    lower->current_block = join;
+    lower->current_block = then_exit == IR_NONE && else_exit == IR_NONE ? IR_NONE : join;
     if (node->type == NULL || node->type->kind == TY_VOID) return IR_NONE;
+    if (then_exit == IR_NONE) return else_value;
+    if (else_exit == IR_NONE) return then_value;
     pairs[0] = then_exit;
     pairs[1] = then_value;
     pairs[2] = else_exit;
     pairs[3] = else_value;
     return ir_emit_phi(lower->func, join, ir_type_of(node->type), pairs, 2);
+}
+
+static Obj *direct_function(Node *node) {
+    while (node != NULL) {
+        if (node->kind == ND_CAST ||
+            (node->kind == ND_ADDR && node->lhs != NULL && node->lhs->type != NULL &&
+             node->lhs->type->kind == TY_FUNC) ||
+            (node->kind == ND_DEREF && node->type != NULL && node->type->kind == TY_FUNC)) {
+            node = node->lhs;
+        } else {
+            break;
+        }
+    }
+    if (node != NULL && node->kind == ND_VAR && node->var != NULL &&
+        node->var->kind == OBJ_FUNCTION) return node->var;
+    return NULL;
 }
 
 static int lower_call(Lower *lower, Node *node) {
@@ -643,6 +706,7 @@ static int lower_call(Lower *lower, Node *node) {
     int result;
     int is_variadic = 0;
     Node *target = node->lhs;
+    Obj *function = direct_function(target);
 
     intvec_init(&arguments);
     while (target != NULL && target->kind == ND_CAST) target = target->lhs;
@@ -650,40 +714,49 @@ static int lower_call(Lower *lower, Node *node) {
         target->type->base != NULL && target->type->base->kind == TY_FUNC) {
         is_variadic = target->type->base->is_variadic || !target->type->base->has_prototype;
     }
-    if (target != NULL && target->kind == ND_ADDR && target->lhs != NULL &&
-        target->lhs->kind == ND_VAR && target->lhs->var != NULL &&
-        target->lhs->var->kind == OBJ_FUNCTION) {
-        symbol = target->lhs->var->name;
-        if (target->lhs->var->type != NULL) {
-            is_variadic = target->lhs->var->type->is_variadic ||
-                          !target->lhs->var->type->has_prototype;
+    if (function != NULL) {
+        symbol = function->name;
+        if (function->type != NULL) {
+            is_variadic = function->type->is_variadic || !function->type->has_prototype;
         }
     } else {
         callee = lower_expression(lower, node->lhs);
     }
 
     for (argument = node->args; argument != NULL; argument = argument->next) {
+        if (lower->current_block == IR_NONE) break;
         if (type_needs_memory(argument->type)) {
-            diag_error(lower->diagnostics, argument->offset,
+            diag_error(lower->diagnostics, "ddc.limit.aggregate-argument", argument->offset,
                        "passing aggregates by value is not supported yet");
             intvec_push(&arguments, emit_const(lower, IRT_I64, 0));
             continue;
         }
         intvec_push(&arguments, lower_expression(lower, argument));
     }
+    if (lower->current_block == IR_NONE) {
+        intvec_free(&arguments);
+        return IR_NONE;
+    }
     if (type_needs_memory(node->type)) {
-        diag_error(lower->diagnostics, node->offset,
+        diag_error(lower->diagnostics, "ddc.limit.aggregate-return", node->offset,
                    "returning aggregates by value is not supported yet");
     }
 
     result = ir_emit_call(lower->func, open_block(lower), ir_type_of(node->type), symbol, callee,
                           arguments.data, arguments.count);
     if (is_variadic) lower->func->insts[result].flags |= IR_FLAG_VARIADIC_CALL;
+    if (function != NULL && function->is_noreturn) {
+        lower->func->insts[result].flags |= IR_FLAG_NORETURN;
+        ir_emit(lower->func, lower->current_block, IR_UNREACHABLE, IRT_VOID,
+                IR_NONE, IR_NONE, IR_NONE);
+        lower->current_block = IR_NONE;
+    }
     intvec_free(&arguments);
-    return result;
+    return lower->current_block != IR_NONE ? result : IR_NONE;
 }
 
 static void lower_aggregate_copy(Lower *lower, int destination, int source, int size) {
+    if (lower->current_block == IR_NONE) return;
     int id = emit(lower, IR_MEMCPY, IRT_VOID, destination, source, IR_NONE);
     lower->func->insts[id].imm = size;
 }
@@ -698,11 +771,13 @@ static int lower_compound_assign(Lower *lower, Node *node) {
     int result;
 
     if (!in_register) address = lower_address(lower, node->lhs);
+    if (lower->current_block == IR_NONE) return IR_NONE;
     old_value = in_register ? read_variable(lower, node->lhs->var->slot, open_block(lower))
                             : ir_emit_load(lower->func, open_block(lower),
                                            ir_type_of(node->lhs->type), address, 0);
     old_value = convert_value(lower, old_value, node->lhs->type, value_type);
     right = lower_expression(lower, node->rhs);
+    if (lower->current_block == IR_NONE) return IR_NONE;
 
     if (node->lhs->type != NULL && node->lhs->type->kind == TY_PTR) {
         int scale = node->lhs->type->base != NULL ? node->lhs->type->base->size : 1;
@@ -744,6 +819,7 @@ static int lower_post_increment(Lower *lower, Node *node) {
     int updated;
 
     if (!in_register) address = lower_address(lower, node->lhs);
+    if (lower->current_block == IR_NONE) return IR_NONE;
     old_value = in_register ? read_variable(lower, node->lhs->var->slot, open_block(lower))
                             : ir_emit_load(lower->func, open_block(lower), type, address, 0);
 
@@ -765,12 +841,25 @@ static int lower_post_increment(Lower *lower, Node *node) {
 }
 
 static int lower_expression(Lower *lower, Node *node) {
-    if (node == NULL) return IR_NONE;
+    if (node == NULL || lower->current_block == IR_NONE) return IR_NONE;
 
     switch (node->kind) {
     case ND_NUM: return emit_const(lower, ir_type_of(node->type), node->int_value);
     case ND_FNUM: return emit_fconst(lower, ir_type_of(node->type), node->float_value);
     case ND_VAR: return lower_load(lower, node);
+    case ND_UNREACHABLE:
+        /* Control must not arrive here. Terminating the block lets the
+           optimiser treat everything after it as dead. */
+        ir_emit(lower->func, open_block(lower), IR_UNREACHABLE, IRT_VOID, IR_NONE, IR_NONE,
+                IR_NONE);
+        lower->current_block = IR_NONE;
+        return IR_NONE;
+    case ND_COMPOUND_LITERAL: {
+        int address = lower_address(lower, node);
+        if (lower->current_block == IR_NONE) return IR_NONE;
+        if (type_needs_memory(node->type)) return address;
+        return ir_emit_load(lower->func, open_block(lower), ir_type_of(node->type), address, 0);
+    }
     case ND_MEMBER: return lower_load(lower, node);
     case ND_DEREF:
         if (type_needs_memory(node->type)) return lower_expression(lower, node->lhs);
@@ -782,15 +871,18 @@ static int lower_expression(Lower *lower, Node *node) {
     }
     case ND_NEG: {
         int value = lower_expression(lower, node->lhs);
+        if (lower->current_block == IR_NONE) return IR_NONE;
         return emit(lower, type_is_float(node->type) ? IR_FNEG : IR_NEG, ir_type_of(node->type),
                     value, IR_NONE, IR_NONE);
     }
     case ND_BITNOT: {
         int value = lower_expression(lower, node->lhs);
+        if (lower->current_block == IR_NONE) return IR_NONE;
         return emit(lower, IR_NOT, ir_type_of(node->type), value, IR_NONE, IR_NONE);
     }
     case ND_NOT: {
         int value = lower_truth(lower, node->lhs);
+        if (lower->current_block == IR_NONE) return IR_NONE;
         int zero = emit_const(lower, IRT_I32, 0);
         return emit(lower, IR_EQ, IRT_I32, value, zero, IR_NONE);
     }
@@ -807,6 +899,7 @@ static int lower_expression(Lower *lower, Node *node) {
         int left = lower_expression(lower, node->lhs);
         int right = lower_expression(lower, node->rhs);
         IrType type = ir_type_of(node->type);
+        if (lower->current_block == IR_NONE) return IR_NONE;
         if (type_is_float(node->type)) {
             return emit(lower, float_op(node->kind), type, left, right, IR_NONE);
         }
@@ -840,8 +933,8 @@ static int lower_expression(Lower *lower, Node *node) {
     case ND_POSTDEC: return lower_post_increment(lower, node);
     case ND_CALL: return lower_call(lower, node);
     default:
-        diag_error(lower->diagnostics, node->offset, "internal: cannot lower '%s'",
-                   node_kind_name(node->kind));
+        diag_error(lower->diagnostics, "ddc.internal.cannot-lower", node->offset,
+                   "internal: cannot lower '%s'", node_kind_name(node->kind));
         return emit_const(lower, IRT_I32, 0);
     }
 }
@@ -851,16 +944,24 @@ static int lower_expression(Lower *lower, Node *node) {
 static void lower_initializer(Lower *lower, Obj *object, InitElem *elements) {
     InitElem *element;
     int slot = lower->slot_of_local[object->slot];
+    if (lower->current_block == IR_NONE) return;
 
     if (slot < 0) {
         /* Register local: a single scalar initialiser at offset zero. */
         if (elements != NULL && elements->expr != NULL) {
             int value = lower_expression(lower, elements->expr);
+            if (lower->current_block == IR_NONE) return;
             write_variable(lower, object->slot, open_block(lower), value);
         }
         return;
     }
 
+    if (type_needs_memory(object->type)) {
+        int base = ir_emit_frame_addr(lower->func, open_block(lower), slot);
+        int zero = emit_const(lower, IRT_I8, 0);
+        int id = emit(lower, IR_MEMSET, IRT_VOID, base, zero, IR_NONE);
+        lower->func->insts[id].imm = object->type->size;
+    }
     for (element = elements; element != NULL; element = element->next) {
         int base = ir_emit_frame_addr(lower->func, open_block(lower), slot);
         int address = base;
@@ -884,7 +985,12 @@ static void lower_initializer(Lower *lower, Obj *object, InitElem *elements) {
         if (element->expr == NULL) continue;
         {
             int value = lower_expression(lower, element->expr);
-            ir_emit_store(lower->func, open_block(lower), ir_type_of(element->type), address, value, 0);
+            if (lower->current_block == IR_NONE) return;
+            if (type_needs_memory(element->type)) {
+                lower_aggregate_copy(lower, address, value, element->type->size);
+            } else {
+                ir_emit_store(lower->func, open_block(lower), ir_type_of(element->type), address, value, 0);
+            }
         }
     }
 }
@@ -892,21 +998,125 @@ static void lower_initializer(Lower *lower, Obj *object, InitElem *elements) {
 static int find_label_block(Lower *lower, const char *name, int create) {
     LabelBlock *entry;
     for (entry = lower->labels; entry != NULL; entry = entry->next) {
-        if (strcmp(entry->name, name) == 0) return entry->block;
+        if (entry->replay == lower->replay && strcmp(entry->name, name) == 0) return entry->block;
     }
     if (!create) return IR_NONE;
     entry = (LabelBlock *)arena_alloc(lower->arena, sizeof(LabelBlock));
     entry->name = name;
     entry->block = new_block(lower, name);
+    entry->replay = lower->replay;
     entry->next = lower->labels;
     lower->labels = entry;
     return entry->block;
 }
 
+/* ------------------------------------------------------------------- defer */
+
+static int scope_depth(FlowScope *scope) {
+    int depth = 0;
+    for (; scope != NULL; scope = scope->parent) depth += 1;
+    return depth;
+}
+
+static int defer_depth(Lower *lower) { return scope_depth(lower->scope); }
+
+static void defer_initialize_scope(Lower *lower, FlowScope *scope) {
+    FlowDefer *entry;
+    if (lower->current_block == IR_NONE) return;
+    for (entry = scope->defers; entry != NULL; entry = entry->next) {
+        int zero = emit_const(lower, IRT_I32, 0);
+        write_variable(lower, lower->function_obj->local_count + entry->index,
+                       open_block(lower), zero);
+    }
+}
+
+static void defer_register(Lower *lower, Node *node) {
+    FlowDefer *entry;
+    if (lower->current_block == IR_NONE) return;
+    for (entry = lower->scope->defers; entry != NULL; entry = entry->next) {
+        if (entry->node == node) {
+            int one = emit_const(lower, IRT_I32, 1);
+            write_variable(lower, lower->function_obj->local_count + entry->index,
+                           open_block(lower), one);
+            return;
+        }
+    }
+}
+
+/* Registration is idempotent. The flags also preserve a reached defer when a
+   backward goto reaches an exit lexically before its declaration. */
+static void defer_run_down_to(Lower *lower, int target) {
+    FlowScope *saved_scope = lower->scope;
+    FlowScope *scope = saved_scope;
+    int depth = scope_depth(scope);
+    int saved_replay = lower->replay;
+    for (; scope != NULL && depth > target; scope = scope->parent, depth -= 1) {
+        FlowDefer *entry;
+        for (entry = scope->defers; entry != NULL; entry = entry->next) {
+            int variable = lower->function_obj->local_count + entry->index;
+            int active;
+            int body;
+            int next;
+            int zero;
+            if (lower->current_block == IR_NONE) break;
+            active = read_variable(lower, variable, open_block(lower));
+            body = new_block(lower, "defer.body");
+            next = new_block(lower, "defer.end");
+            emit_branch(lower, active, body, next);
+            seal_block(lower, body);
+            lower->current_block = body;
+            zero = emit_const(lower, IRT_I32, 0);
+            write_variable(lower, variable, body, zero);
+            lower->scope = scope;
+            lower->replay = ++lower->next_replay;
+            lower_statement(lower, entry->node->body);
+            if (lower->current_block != IR_NONE) emit_jump(lower, next);
+            seal_block(lower, next);
+            lower->current_block = next;
+        }
+    }
+    lower->scope = saved_scope;
+    lower->replay = saved_replay;
+}
+
+static FlowScope *common_scope(FlowScope *left, FlowScope *right) {
+    int left_depth = scope_depth(left);
+    int right_depth = scope_depth(right);
+    while (left_depth > right_depth) {
+        left = left->parent;
+        left_depth -= 1;
+    }
+    while (right_depth > left_depth) {
+        right = right->parent;
+        right_depth -= 1;
+    }
+    while (left != right) {
+        left = left->parent;
+        right = right->parent;
+    }
+    return left;
+}
+
+static void lower_goto(Lower *lower, Node *node) {
+    FlowPoint *destination = parse_flow_label(&lower->flow, node->label);
+    FlowScope *shared;
+    FlowScope *entered;
+    int target = find_label_block(lower, node->label, 1);
+    if (destination == NULL) return; /* The parser diagnoses undefined labels. */
+    shared = common_scope(lower->scope, destination->scope);
+    defer_run_down_to(lower, scope_depth(shared));
+    /* A legal jump into a block lands before its first defer. Its ordinary
+       entry initialization is bypassed, so initialize these scopes on the edge. */
+    for (entered = destination->scope; entered != shared; entered = entered->parent) {
+        defer_initialize_scope(lower, entered);
+    }
+    emit_jump(lower, target);
+}
+
 /* Collects the switch cases in source order so the dispatch chain is stable. */
 static void collect_cases(Node *node, PtrVec *cases, int depth) {
     if (node == NULL || depth > 4096) return;
-    if (node->kind == ND_SWITCH) {
+    if (node->kind == ND_SWITCH || node->kind == ND_DEFER) {
         /* A nested switch owns its own cases; only continue with siblings. */
         collect_cases(node->next, cases, depth + 1);
         return;
@@ -938,6 +1148,26 @@ static int case_block_for(Lower *lower, Node *node) {
     return entry->block;
 }
 
+static int case_dispatch_block(Lower *lower, Node *node) {
+    FlowScope *destination = parse_flow_point(&lower->flow, node)->scope;
+    FlowScope *shared = common_scope(lower->scope, destination);
+    FlowScope *entered;
+    int saved = lower->current_block;
+    int dispatch;
+    for (entered = destination; entered != shared; entered = entered->parent) {
+        if (entered->defers != NULL) break;
+    }
+    if (entered == shared) return case_block_for(lower, node);
+    dispatch = new_block(lower, "switch.enter");
+    lower->current_block = dispatch;
+    for (entered = destination; entered != shared; entered = entered->parent) {
+        defer_initialize_scope(lower, entered);
+    }
+    emit_jump(lower, case_block_for(lower, node));
+    lower->current_block = saved;
+    return dispatch;
+}
+
 static void lower_switch(Lower *lower, Node *node) {
     PtrVec cases;
     int value = lower_expression(lower, node->cond);
@@ -955,11 +1185,13 @@ static void lower_switch(Lower *lower, Node *node) {
 
     for (index = 0; index < cases.count; index += 1) {
         Node *entry = (Node *)cases.data[index];
-        int target = case_block_for(lower, entry);
+        int target;
         int next_test;
         int condition;
         int constant;
+        if (lower->current_block == IR_NONE) break;
         if (entry->is_default) continue;
+        target = case_dispatch_block(lower, entry);
         next_test = new_block(lower, "switch.test");
         constant = emit_const(lower, ir_type_of(node->cond->type), entry->int_value);
         condition = emit(lower, IR_EQ, IRT_I32, value, constant, IR_NONE);
@@ -967,19 +1199,23 @@ static void lower_switch(Lower *lower, Node *node) {
         seal_block(lower, next_test);
         lower->current_block = next_test;
     }
-    if (node->default_case != NULL) {
-        emit_jump(lower, case_block_for(lower, node->default_case));
-    } else {
-        emit_jump(lower, break_target);
+    if (lower->current_block != IR_NONE) {
+        if (node->default_case != NULL) {
+            emit_jump(lower, case_dispatch_block(lower, node->default_case));
+        } else {
+            emit_jump(lower, break_target);
+        }
     }
 
     /* Statements before the first case label are unreachable, so the body
        starts in a fresh block with no predecessors. */
     lower->current_block = IR_NONE;
     intvec_push(&lower->break_stack, break_target);
+    intvec_push(&lower->break_defer_depth, defer_depth(lower));
     lower_statement(lower, node->body);
     if (lower->current_block != IR_NONE) emit_jump(lower, break_target);
     lower->break_stack.count -= 1;
+    lower->break_defer_depth.count -= 1;
 
     for (index = 0; index < cases.count; index += 1) {
         seal_block(lower, case_block_for(lower, (Node *)cases.data[index]));
@@ -997,18 +1233,37 @@ static void lower_statement(Lower *lower, Node *node) {
     switch (node->kind) {
     case ND_BLOCK: {
         Node *statement;
+        int depth = defer_depth(lower);
+        FlowScope *saved_scope = lower->scope;
+        lower->scope = parse_flow_point(&lower->flow, node)->scope;
+        defer_initialize_scope(lower, lower->scope);
         for (statement = node->body; statement != NULL; statement = statement->next) {
             lower_statement(lower, statement);
         }
+        /* Falling off the end of the block is an exit like any other. */
+        if (lower->current_block != IR_NONE) defer_run_down_to(lower, depth);
+        lower->scope = saved_scope;
         return;
     }
+    case ND_DEFER:
+        defer_register(lower, node);
+        return;
     case ND_EXPR_STMT: lower_expression(lower, node->lhs); return;
     case ND_VAR_DECL:
-        if (node->init_list != NULL) lower_initializer(lower, node->var, node->init_list);
+        /* `= {}` yields no elements but must still zero the object. */
+        if (node->init_list != NULL || node->has_initializer) {
+            lower_initializer(lower, node->var, node->init_list);
+        }
         return;
     case ND_RETURN: {
         int value = IR_NONE;
+        /* N3199: the result is evaluated before the deferred statements run,
+           so a defer that mutates the returned variable cannot change it.
+           Building SSA during this walk gives that for free. */
         if (node->lhs != NULL) value = lower_expression(lower, node->lhs);
+        if (lower->current_block == IR_NONE) return;
+        defer_run_down_to(lower, 0);
+        if (lower->current_block == IR_NONE) return;
         ir_emit_return(lower->func, open_block(lower), value);
         lower->current_block = IR_NONE;
         return;
@@ -1048,11 +1303,15 @@ static void lower_statement(Lower *lower, Node *node) {
 
         intvec_push(&lower->break_stack, exit_block);
         intvec_push(&lower->continue_stack, header);
+        intvec_push(&lower->break_defer_depth, defer_depth(lower));
+        intvec_push(&lower->continue_defer_depth, defer_depth(lower));
         lower->current_block = body;
         lower_statement(lower, node->body);
         if (lower->current_block != IR_NONE) emit_jump(lower, header);
         lower->break_stack.count -= 1;
         lower->continue_stack.count -= 1;
+        lower->break_defer_depth.count -= 1;
+        lower->continue_defer_depth.count -= 1;
 
         seal_block(lower, header);
         seal_block(lower, exit_block);
@@ -1068,11 +1327,15 @@ static void lower_statement(Lower *lower, Node *node) {
 
         intvec_push(&lower->break_stack, exit_block);
         intvec_push(&lower->continue_stack, latch);
+        intvec_push(&lower->break_defer_depth, defer_depth(lower));
+        intvec_push(&lower->continue_defer_depth, defer_depth(lower));
         lower->current_block = body;
         lower_statement(lower, node->body);
         if (lower->current_block != IR_NONE) emit_jump(lower, latch);
         lower->break_stack.count -= 1;
         lower->continue_stack.count -= 1;
+        lower->break_defer_depth.count -= 1;
+        lower->continue_defer_depth.count -= 1;
 
         seal_block(lower, latch);
         lower->current_block = latch;
@@ -1106,11 +1369,15 @@ static void lower_statement(Lower *lower, Node *node) {
 
         intvec_push(&lower->break_stack, exit_block);
         intvec_push(&lower->continue_stack, step_block);
+        intvec_push(&lower->break_defer_depth, defer_depth(lower));
+        intvec_push(&lower->continue_defer_depth, defer_depth(lower));
         lower->current_block = body;
         lower_statement(lower, node->body);
         if (lower->current_block != IR_NONE) emit_jump(lower, step_block);
         lower->break_stack.count -= 1;
         lower->continue_stack.count -= 1;
+        lower->break_defer_depth.count -= 1;
+        lower->continue_defer_depth.count -= 1;
 
         seal_block(lower, step_block);
         lower->current_block = step_block;
@@ -1124,30 +1391,32 @@ static void lower_statement(Lower *lower, Node *node) {
     }
     case ND_BREAK:
         if (lower->break_stack.count == 0) {
-            diag_error(lower->diagnostics, node->offset, "'break' outside of a loop or switch");
+            diag_error(lower->diagnostics, "ddc.sema.break-outside-loop", node->offset,
+                       "'break' outside of a loop or switch");
             return;
         }
+        defer_run_down_to(lower,
+                          lower->break_defer_depth.data[lower->break_defer_depth.count - 1]);
         emit_jump(lower, lower->break_stack.data[lower->break_stack.count - 1]);
         return;
     case ND_CONTINUE:
         if (lower->continue_stack.count == 0) {
-            diag_error(lower->diagnostics, node->offset, "'continue' outside of a loop");
+            diag_error(lower->diagnostics, "ddc.sema.continue-outside-loop", node->offset,
+                       "'continue' outside of a loop");
             return;
         }
+        defer_run_down_to(
+            lower, lower->continue_defer_depth.data[lower->continue_defer_depth.count - 1]);
         emit_jump(lower, lower->continue_stack.data[lower->continue_stack.count - 1]);
         return;
     case ND_LABEL: {
         int target = find_label_block(lower, node->label, 1);
-        emit_jump(lower, target);
+        if (lower->current_block != IR_NONE) emit_jump(lower, target);
         lower->current_block = target;
         lower_statement(lower, node->lhs);
         return;
     }
-    case ND_GOTO: {
-        int target = find_label_block(lower, node->label, 1);
-        emit_jump(lower, target);
-        return;
-    }
+    case ND_GOTO: lower_goto(lower, node); return;
     case ND_CASE: {
         int target = case_block_for(lower, node);
         if (lower->current_block != IR_NONE) emit_jump(lower, target);
@@ -1174,8 +1443,12 @@ static void lower_function(Lower *lower, IrModule *module, Obj *object) {
     lower->func->is_variadic = type->is_variadic;
     lower->func->is_static = object->is_static;
 
-    slot_count = object->local_count > 0 ? object->local_count : 1;
-    lower->var_count = object->local_count;
+    parse_control_flow(object->body, lower->arena, &lower->flow);
+    lower->scope = NULL;
+    lower->replay = 0;
+    lower->next_replay = 0;
+    lower->var_count = object->local_count + lower->flow.defer_count;
+    slot_count = lower->var_count > 0 ? lower->var_count : 1;
     lower->defs = (VarDefs *)xcalloc((size_t)slot_count, sizeof(VarDefs));
     for (index = 0; index < slot_count; index += 1) {
         lower->defs[index].values = NULL;
@@ -1185,18 +1458,25 @@ static void lower_function(Lower *lower, IrModule *module, Obj *object) {
     lower->type_of_local = (IrType *)xmalloc(sizeof(IrType) * (size_t)slot_count);
     lower->in_memory = (unsigned char *)xcalloc((size_t)slot_count, 1);
     for (index = 0; index < slot_count; index += 1) lower->slot_of_local[index] = -1;
+    for (index = object->local_count; index < lower->var_count; index += 1) {
+        lower->type_of_local[index] = IRT_I32;
+    }
 
     for (local = object->locals; local != NULL; local = local->next) {
         if (local->slot < 0) continue;
         lower->type_of_local[local->slot] = ir_type_of(local->type);
         if (type_needs_memory(local->type)) lower->in_memory[local->slot] = 1;
+        /* A compound literal is addressable by construction, so it always
+           needs a stack slot even when its type would fit in a register. */
+        if (local->is_compound_literal) lower->in_memory[local->slot] = 1;
     }
     mark_address_taken(lower, object->body);
 
     for (local = object->locals; local != NULL; local = local->next) {
         if (local->slot < 0 || !lower->in_memory[local->slot]) continue;
         lower->slot_of_local[local->slot] =
-            ir_slot_new(lower->func, local->type->size, local->type->align, local->name);
+            ir_slot_new(lower->func, local->type->size,
+                        local->align > 0 ? local->align : local->type->align, local->name);
     }
 
     entry = new_block(lower, "entry");
@@ -1270,6 +1550,8 @@ static void lower_function(Lower *lower, IrModule *module, Obj *object) {
     lower->labels = NULL;
     intvec_clear(&lower->break_stack);
     intvec_clear(&lower->continue_stack);
+    intvec_clear(&lower->break_defer_depth);
+    intvec_clear(&lower->continue_defer_depth);
 }
 
 int lower_translation_unit(TranslationUnit *unit, Diagnostics *diagnostics, Arena *arena,
@@ -1283,6 +1565,8 @@ int lower_translation_unit(TranslationUnit *unit, Diagnostics *diagnostics, Aren
     lower.current_block = IR_NONE;
     intvec_init(&lower.break_stack);
     intvec_init(&lower.continue_stack);
+    intvec_init(&lower.break_defer_depth);
+    intvec_init(&lower.continue_defer_depth);
     ir_module_init(module, arena);
 
     for (object = unit->globals; object != NULL; object = object->next) {
@@ -1292,5 +1576,7 @@ int lower_translation_unit(TranslationUnit *unit, Diagnostics *diagnostics, Aren
 
     intvec_free(&lower.break_stack);
     intvec_free(&lower.continue_stack);
+    intvec_free(&lower.break_defer_depth);
+    intvec_free(&lower.continue_defer_depth);
     return diagnostics->error_count == 0;
 }

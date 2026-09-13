@@ -74,6 +74,10 @@ void *xcalloc(size_t count, size_t size);
 void *xrealloc(void *pointer, size_t size);
 char *read_entire_file(const char *path, size_t *length_out);
 int write_entire_file(const char *path, const char *data, size_t length);
+/* OS file identity, not spelling: aliases, links and relative paths to the
+   same physical file compare equal. Returns 0 if the identity cannot be read. */
+int read_file_identity(const char *path, unsigned long long *device,
+                       unsigned long long *number);
 void fatal(const char *format, ...);
 
 /* Rounds up to the next power of two, used for hash table growth. */

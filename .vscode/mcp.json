@@ -3,7 +3,13 @@
     "dd": {
       "type": "stdio",
       "command": "pwsh",
-      "args": ["-NoProfile", "-NonInteractive", "-File", "${workspaceFolder}/.dd/mcp/server.ps1", "-Root", "${workspaceFolder}"]
+      "args": [
+        "-NoProfile",
+        "-NonInteractive",
+        "-File",
+        "${workspaceFolder}/dd.ps1",
+        "mcp"
+      ]
     }
   }
 }

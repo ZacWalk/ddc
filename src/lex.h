@@ -50,6 +50,8 @@ typedef enum {
 
     T_QUESTION,
     T_COLON,
+    T_HASH,       /* # — only meaningful to the preprocessor */
+    T_HASH_HASH,  /* ## */
 
     T_ASSIGN,
     T_PLUS_ASSIGN,
@@ -101,11 +103,56 @@ typedef enum {
     T_KW_WHILE,
     T_KW_BOOL,
 
+    /* C23 keywords. In earlier standards these spellings stay identifiers. */
+    T_KW_TRUE,
+    T_KW_FALSE,
+    T_KW_STATIC_ASSERT,
+    T_KW_ALIGNOF,
+    T_KW_ALIGNAS,
+    T_KW_THREAD_LOCAL,
+    T_KW_TYPEOF,
+    T_KW_TYPEOF_UNQUAL,
+    T_KW_NULLPTR,
+    T_KW_GENERIC,
+    T_KW_CONSTEXPR,
+
+    /* Extension: N3199 defer, enabled with -fdefer. */
+    T_KW_DEFER,
+
     T_TOKEN_KIND_COUNT
 } TokenKind;
 
+/* Which revision of C to accept. Newer keywords are only keywords in the
+   standard that introduced them, so C11 sources may still use them as names. */
+typedef enum { LANG_C11 = 0, LANG_C17 = 1, LANG_C23 = 2 } LangStandard;
+
+/* The accepted dialect: a standard plus any enabled extensions. */
+typedef struct {
+    LangStandard standard;
+    int enable_defer;
+} LangOptions;
+
 /* Integer literal width as written, before the usual conversions. */
 typedef enum { LIT_INT = 0, LIT_LONG = 1, LIT_LLONG = 2 } LiteralWidth;
+
+/* The encoding prefix on a character constant or string literal. NONE and U8
+   are byte oriented; the rest are sequences of wider code units. */
+typedef enum {
+    LIT_PREFIX_NONE = 0,
+    LIT_PREFIX_U8,  /* u8: UTF-8 code units */
+    LIT_PREFIX_U16, /* u:  UTF-16 code units */
+    LIT_PREFIX_U32, /* U:  UTF-32 code units */
+    LIT_PREFIX_WIDE /* L:  wchar_t, UTF-16 on Windows */
+} LiteralPrefix;
+
+/* Bytes per code unit of a prefixed literal. */
+int lex_prefix_width(int prefix);
+/* Re-encodes byte-oriented literal text into `width`-byte code units, which is
+   what an unprefixed piece of a concatenation becomes. Returns 0 when the bytes
+   are not valid UTF-8 and so cannot be read as characters. */
+int lex_widen_literal(const char *bytes, int length, int width, StrBuf *out);
+
+typedef struct PPHideSet PPHideSet;
 
 typedef struct {
     TokenKind kind;
@@ -118,7 +165,29 @@ typedef struct {
     int string_length;        /* decoded length, excluding the trailing NUL */
     unsigned char is_unsigned;
     unsigned char width;      /* LiteralWidth */
+    unsigned char prefix;     /* LiteralPrefix, for T_CHAR_LIT and T_STR_LIT */
     unsigned char is_float32; /* 'f' suffix on a floating literal */
+    unsigned char at_line_start; /* first token on its logical line */
+    unsigned char has_space;     /* whitespace preceded this token */
+    /* A preprocessing number is not required to be a C literal until it
+       survives preprocessing. #line, # and inactive branches use its spelling. */
+    unsigned char number_error;
+    /* Set when the token came from a macro's replacement list: the backtrace
+       from the innermost macro outwards. Its offset is then the invocation
+       rather than text the user wrote, so source edits must not be suggested
+       for it. NULL for ordinary source tokens and for macro arguments, which
+       are the user's own text. */
+    const DiagExpansion *expansion;
+    /* Set for a token that sits inside a macro invocation — an argument, or the
+       result of ## — whose surrounding text is the call rather than anything a
+       fix may edit. */
+    unsigned char in_macro_use;
+    /* Built by the preprocessor rather than read from a file, so its offset and
+       length describe no source text. */
+    unsigned char synthetic;
+    /* Macros that must not be expanded again at this token. This is what stops
+       both `#define X X` and mutually recursive pairs. */
+    const PPHideSet *hide;
 } Token;
 
 typedef struct {
@@ -128,10 +197,22 @@ typedef struct {
 } TokenStream;
 
 /* Tokenises the whole file. Returns 0 when a lexical error was reported. */
-int lex_file(SourceFile *file, Diagnostics *diagnostics, Arena *arena, TokenStream *out);
+int lex_file(SourceFile *file, Diagnostics *diagnostics, Arena *arena,
+             const LangOptions *options, TokenStream *out);
+int lex_preprocessing_file(SourceFile *file, Diagnostics *diagnostics, Arena *arena,
+                           const LangOptions *options, TokenStream *out);
+/* Reports a deferred malformed-number error, if any. Returns 0 on error. */
+int lex_validate_number(const Token *token, Diagnostics *diagnostics);
 
 const char *token_kind_name(TokenKind kind);
+/* The text a token kind is written as, or NULL for kinds such as an identifier
+   whose name is a description rather than a spelling. Only a kind with a
+   spelling can be suggested as an insertion. */
+const char *token_kind_spelling(TokenKind kind);
 /* Maps an identifier spelling to its keyword token, or T_IDENT. */
-TokenKind lex_keyword_lookup(const char *text, int length);
+TokenKind lex_keyword_lookup(const char *text, int length, const LangOptions *options);
+/* Maps a --std= argument to a standard. Returns 0 when unrecognised. */
+int lex_standard_from_name(const char *name, LangStandard *out);
+void lang_options_defaults(LangOptions *options);
 
 #endif

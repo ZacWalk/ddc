@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static Type basic_types[TY_ENUM + 1];
+static Type basic_types[TY_AUTO + 1];
 static int basic_ready = 0;
 
 static void set_basic(TypeKind kind, int size, int align, int is_unsigned) {
@@ -21,6 +21,7 @@ void types_init(Arena *arena) {
     (void)arena;
     if (basic_ready) return;
     set_basic(TY_VOID, 1, 1, 0);
+    set_basic(TY_AUTO, 1, 1, 0);
     set_basic(TY_BOOL, 1, 1, 1);
     set_basic(TY_CHAR, 1, 1, 0);
     set_basic(TY_SCHAR, 1, 1, 0);
@@ -53,6 +54,7 @@ Type *type_llong(void) { return &basic_types[TY_LLONG]; }
 Type *type_ullong(void) { return &basic_types[TY_ULLONG]; }
 Type *type_float(void) { return &basic_types[TY_FLOAT]; }
 Type *type_double(void) { return &basic_types[TY_DOUBLE]; }
+Type *type_auto(void) { return &basic_types[TY_AUTO]; }
 
 Type *type_clone(Arena *arena, Type *source) {
     Type *copy = (Type *)arena_alloc(arena, sizeof(Type));
@@ -175,6 +177,8 @@ int type_rank(const Type *type) {
     case TY_SHORT:
     case TY_USHORT: return 2;
     case TY_ENUM:
+        if (type->has_fixed_underlying && type->size == 8) return 5;
+        return 3;
     case TY_INT:
     case TY_UINT: return 3;
     case TY_LONG:
@@ -196,7 +200,12 @@ Type *type_decay(Arena *arena, Type *type) {
 
 Type *type_promote(Type *type) {
     if (type == NULL) return NULL;
-    if (type->kind == TY_ENUM) return type_int();
+    if (type->kind == TY_ENUM) {
+        /* An enumeration with a C23 fixed underlying type promotes as that
+           type does, so a wide one must not be narrowed to int. */
+        if (type->has_fixed_underlying && type->size > 4) return type;
+        return type_int();
+    }
     if (type_is_integer(type) && type->size < 4) return type_int();
     return type;
 }
@@ -280,7 +289,11 @@ void type_finish_record(Type *type) {
     int offset = 0;
     int align = 1;
     for (member = type->members; member != NULL; member = member->next) {
-        int member_align = member->type->align > 0 ? member->type->align : 1;
+        /* alignas on a member strengthens where it sits, and with it the
+           alignment of the record that contains it. */
+        int member_align = member->align > 0 ? member->align
+                           : member->type->align > 0 ? member->type->align
+                                                     : 1;
         if (type->kind == TY_UNION) {
             member->offset = 0;
             if (member->type->size > offset) offset = member->type->size;

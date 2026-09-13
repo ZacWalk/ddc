@@ -1,5 +1,8 @@
 #include "x64.h"
+#include "coff.h"
+#include "x64_encode.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,6 +107,15 @@ static const char *masm_symbol(const char *name) {
     return slot;
 }
 
+/* Keep the C linkage name even when MASM needs a non-keyword identifier. */
+static void emit_masm_alias(StrBuf *out, const char *name, int definition) {
+    const char *symbol;
+    if (!is_masm_reserved(name)) return;
+    symbol = masm_symbol(name);
+    sb_addf(out, "    DB \" /alternatename:%s=%s\"\n",
+            definition ? name : symbol, definition ? symbol : name);
+}
+
 static int is_callee_saved(int reg) {
     switch (reg) {
     case R_RBX: case R_RBP: case R_RSI: case R_RDI:
@@ -141,6 +153,14 @@ typedef struct {
 } FloatConst;
 
 typedef struct {
+    int base;
+    int index;
+    int scale;
+    long long displacement;
+    unsigned char selected;
+} Address;
+
+typedef struct {
     IrFunc *func;
     TranslationUnit *unit;
     StrBuf *out;
@@ -155,6 +175,8 @@ typedef struct {
     int *reg_of;        /* value -> physical register, or -1 */
     int *spill_of;      /* value -> frame offset (negative), or 0 */
     unsigned char *folded;
+    unsigned char *omitted;
+    Address *addresses;
 
     IntVec *clobbers;   /* per physical register: sorted clobber positions */
 
@@ -171,6 +193,9 @@ typedef struct {
     int label_counter;
     int saves_base;          /* frame offset where callee-saved slots begin */
     const char *label_prefix; /* keeps block labels unique across functions */
+    CoffObject *object;
+    X64Encoder encoder;
+    int needs_stack_probe;
 } Backend;
 
 /* ------------------------------------------------------ IR pre-conditioning */
@@ -239,6 +264,122 @@ static void hoist_arguments(IrFunc *function) {
 
 static int fits_int32(long long value) { return value >= -2147483648LL && value <= 2147483647LL; }
 
+static int address_register(Address *address, int value, int scale) {
+    if (scale == 1 && address->base == IR_NONE) {
+        address->base = value;
+        return 1;
+    }
+    if (address->index == IR_NONE) {
+        address->index = value;
+        address->scale = scale;
+        return 1;
+    }
+    return 0;
+}
+
+/* Only 64-bit arithmetic can be absorbed into a 64-bit address. In particular,
+   widening a wrapped 32-bit multiply is not the same as scaling its operand. */
+static int match_address(IrFunc *function, int value, Address *address, int depth) {
+    IrInst *inst = &function->insts[value];
+    Address saved = *address;
+    if (depth > 0 && inst->type == IRT_I64) {
+        if (inst->op == IR_CONST && fits_int32(inst->imm) &&
+            fits_int32(address->displacement + inst->imm)) {
+            address->displacement += inst->imm;
+            return 1;
+        }
+        if (inst->op == IR_ADD &&
+            match_address(function, inst->arg0, address, depth - 1) &&
+            match_address(function, inst->arg1, address, depth - 1)) return 1;
+        *address = saved;
+        if (inst->op == IR_SUB && function->insts[inst->arg1].op == IR_CONST &&
+            fits_int32(function->insts[inst->arg1].imm) &&
+            match_address(function, inst->arg0, address, depth - 1) &&
+            fits_int32(address->displacement - function->insts[inst->arg1].imm)) {
+            address->displacement -= function->insts[inst->arg1].imm;
+            return 1;
+        }
+        *address = saved;
+        if (inst->op == IR_SHL || inst->op == IR_MUL) {
+            int input = inst->arg0;
+            IrInst *constant = &function->insts[inst->arg1];
+            long long scale = 0;
+            if (inst->op == IR_MUL && constant->op != IR_CONST) {
+                constant = &function->insts[inst->arg0];
+                input = inst->arg1;
+            }
+            if (constant->op == IR_CONST) {
+                if (inst->op == IR_SHL && constant->imm >= 0 && constant->imm <= 3) {
+                    scale = 1LL << constant->imm;
+                } else if (inst->op == IR_MUL) {
+                    scale = constant->imm;
+                }
+            }
+            if ((scale == 1 || scale == 2 || scale == 4 || scale == 8) &&
+                function->insts[input].type == IRT_I64 &&
+                address_register(address, input, (int)scale)) return 1;
+        }
+        *address = saved;
+    }
+    return address_register(address, value, 1);
+}
+
+/* These are the operands of the selected machine instruction, not necessarily
+   those of its IR node. Allocation must keep them live until the actual use. */
+static int selected_arg_count(Backend *backend, int id) {
+    Address *address = &backend->addresses[id];
+    if (!address->selected) return ir_arg_count(backend->func, id);
+    return 2 + (backend->func->insts[id].op == IR_STORE ? 1 : 0);
+}
+
+static int selected_arg(Backend *backend, int id, int index) {
+    Address *address = &backend->addresses[id];
+    if (!address->selected) return ir_arg(backend->func, id, index);
+    if (index == 0) return address->base;
+    if (index == 1) return address->index;
+    return backend->func->insts[id].arg1;
+}
+
+static void select_addresses(Backend *backend) {
+    IrFunc *function = backend->func;
+    IntVec work;
+    int cursor;
+    intvec_init(&work);
+    memset(backend->omitted, 1, (size_t)function->inst_count);
+    for (cursor = 0; cursor < backend->order.count; cursor += 1) {
+        int id = backend->order.data[cursor];
+        IrInst *inst = &function->insts[id];
+        Address address;
+        int memory = inst->op == IR_LOAD || inst->op == IR_STORE;
+        address.base = IR_NONE;
+        address.index = IR_NONE;
+        address.scale = 1;
+        address.displacement = memory ? inst->imm : 0;
+        address.selected = 1;
+        if ((memory || (inst->op == IR_ADD && inst->type == IRT_I64)) &&
+            fits_int32(address.displacement) &&
+            match_address(function, memory ? inst->arg0 : id, &address, 8) &&
+            address.base != id && address.index != id) {
+            backend->addresses[id] = address;
+        }
+        if (!ir_is_pure((IrOp)inst->op)) {
+            backend->omitted[id] = 0;
+            intvec_push(&work, id);
+        }
+    }
+    for (cursor = 0; cursor < work.count; cursor += 1) {
+        int id = work.data[cursor];
+        int argument;
+        for (argument = 0; argument < selected_arg_count(backend, id); argument += 1) {
+            int value = selected_arg(backend, id, argument);
+            if (value == IR_NONE || !backend->omitted[value]) continue;
+            backend->omitted[value] = 0;
+            intvec_push(&work, value);
+        }
+    }
+    intvec_free(&work);
+}
+
 static int use_accepts_immediate(IrFunc *function, int user, int operand_index) {
     switch (function->insts[user].op) {
     case IR_ADD: case IR_SUB: case IR_AND: case IR_OR: case IR_XOR: case IR_MUL:
@@ -260,13 +401,18 @@ static void mark_folded_constants(Backend *backend) {
 
     for (index = 0; index < backend->order.count; index += 1) {
         int id = backend->order.data[index];
-        int count = ir_arg_count(function, id);
+        int count = selected_arg_count(backend, id);
         int argument;
+        if (backend->omitted[id]) continue;
         for (argument = 0; argument < count; argument += 1) {
-            int operand = ir_arg(function, id, argument);
+            int operand = selected_arg(backend, id, argument);
             if (operand == IR_NONE) continue;
             use_count[operand] += 1;
-            if (!use_accepts_immediate(function, id, argument)) bad[operand] = 1;
+            if (backend->addresses[id].selected) {
+                if (argument != 2) bad[operand] = 1;
+            } else if (!use_accepts_immediate(function, id, argument)) {
+                bad[operand] = 1;
+            }
         }
     }
     for (index = 0; index < function->inst_count; index += 1) {
@@ -290,13 +436,6 @@ typedef struct {
 
 static int bitset_test(const unsigned int *set, int index) {
     return (set[index >> 5] >> (index & 31)) & 1u;
-}
-
-static int bitset_set(unsigned int *set, int index) {
-    unsigned int mask = 1u << (index & 31);
-    if (set[index >> 5] & mask) return 0;
-    set[index >> 5] |= mask;
-    return 1;
 }
 
 static void compute_liveness(Backend *backend, Liveness *liveness) {
@@ -359,10 +498,11 @@ static void compute_liveness(Backend *backend, Liveness *liveness) {
                 int count;
                 int argument;
                 scratch[id >> 5] &= ~(1u << (id & 31));
+                if (backend->omitted[id]) continue;
                 if (function->insts[id].op == IR_PHI) continue;
-                count = ir_arg_count(function, id);
+                count = selected_arg_count(backend, id);
                 for (argument = 0; argument < count; argument += 1) {
-                    int operand = ir_arg(function, id, argument);
+                    int operand = selected_arg(backend, id, argument);
                     if (operand == IR_NONE || backend->folded[operand]) continue;
                     scratch[operand >> 5] |= 1u << (operand & 31);
                 }
@@ -401,6 +541,7 @@ static void collect_clobbers(Backend *backend) {
     for (index = 0; index < backend->order.count; index += 1) {
         int id = backend->order.data[index];
         IrInst *inst = &function->insts[id];
+        if (backend->omitted[id]) continue;
         switch (inst->op) {
         case IR_SDIV: case IR_UDIV: case IR_SREM: case IR_UREM:
             record_clobber(backend, R_RAX, index);
@@ -414,6 +555,12 @@ static void collect_clobbers(Backend *backend) {
             record_clobber(backend, R_RSI, index);
             record_clobber(backend, R_RDI, index);
             backend->used_reg[R_RSI] = 1;
+            backend->used_reg[R_RDI] = 1;
+            break;
+        case IR_MEMSET:
+            record_clobber(backend, R_RAX, index);
+            record_clobber(backend, R_RCX, index);
+            record_clobber(backend, R_RDI, index);
             backend->used_reg[R_RDI] = 1;
             break;
         case IR_CALL: {
@@ -461,6 +608,40 @@ static void touch_interval(Interval *intervals, int value, int position) {
     if (intervals[value].end < position) intervals[value].end = position;
 }
 
+static int coalescing_operand(Backend *backend, int id, int argument) {
+    IrInst *inst = &backend->func->insts[id];
+    if (backend->addresses[id].selected) return IR_NONE;
+    switch (inst->op) {
+    case IR_ADD: case IR_MUL: case IR_AND: case IR_OR: case IR_XOR:
+        return argument == 0 ? inst->arg0 : inst->arg1;
+    case IR_SUB: case IR_SHL: case IR_SHR: case IR_SAR: case IR_NEG: case IR_NOT:
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FNEG:
+        return argument == 0 ? inst->arg0 : IR_NONE;
+    default: return IR_NONE;
+    }
+}
+
+/* Keep ordinary intervals inclusive: only emitters known to read an operand
+   before overwriting it may transfer its register at a shared endpoint. */
+static int find_coalescing_source(Backend *backend, Interval *intervals, Interval *current,
+                                  int *active, int active_count) {
+    int argument;
+    if (backend->order.data[current->start] != current->value) return -1;
+    for (argument = 0; argument < 2; argument += 1) {
+        int value = coalescing_operand(backend, current->value, argument);
+        int cursor;
+        if (value == IR_NONE) continue;
+        for (cursor = 0; cursor < active_count; cursor += 1) {
+            Interval *source = &intervals[active[cursor]];
+            if (source->value != value || source->reg < 0 ||
+                source->end != current->start || source->is_float != current->is_float) continue;
+            if (register_is_blocked(backend, source->reg, current->start, current->end)) continue;
+            return cursor;
+        }
+    }
+    return -1;
+}
+
 static void allocate_registers(Backend *backend) {
     IrFunc *function = backend->func;
     Liveness liveness;
@@ -487,6 +668,7 @@ static void allocate_registers(Backend *backend) {
         IrInst *inst = &function->insts[id];
         int arguments;
         int argument;
+        if (backend->omitted[id]) continue;
         if (inst->type != IRT_VOID && !backend->folded[id]) touch_interval(intervals, id, index);
         if (inst->op == IR_PHI) {
             for (argument = 0; argument < ir_arg_count(function, id); argument += 1) {
@@ -498,9 +680,9 @@ static void allocate_registers(Backend *backend) {
             }
             continue;
         }
-        arguments = ir_arg_count(function, id);
+        arguments = selected_arg_count(backend, id);
         for (argument = 0; argument < arguments; argument += 1) {
-            int operand = ir_arg(function, id, argument);
+            int operand = selected_arg(backend, id, argument);
             if (operand == IR_NONE || backend->folded[operand]) continue;
             touch_interval(intervals, operand, index);
         }
@@ -539,6 +721,7 @@ static void allocate_registers(Backend *backend) {
         int cursor;
         int chosen = -1;
         int write = 0;
+        int coalesced;
 
         for (cursor = 0; cursor < active_count; cursor += 1) {
             if (intervals[active[cursor]].end >= current->start) {
@@ -548,12 +731,24 @@ static void allocate_registers(Backend *backend) {
         }
         active_count = write;
 
+        /* Synthetic live-in starts can tie a definition's position. Do not
+           retire its source until all intervals at that position are handled. */
+        coalesced = -1;
+        if (index + 1 == count || intervals[index + 1].start != current->start) {
+            coalesced = find_coalescing_source(backend, intervals, current, active, active_count);
+        }
+        if (coalesced >= 0) {
+            chosen = intervals[active[coalesced]].reg;
+            active_count -= 1;
+            active[coalesced] = active[active_count];
+        }
+
         memset(taken, 0, sizeof(taken));
         for (cursor = 0; cursor < active_count; cursor += 1) {
             int reg = intervals[active[cursor]].reg;
             if (reg >= 0) taken[reg] = 1;
         }
-        for (cursor = 0; cursor < pool_size; cursor += 1) {
+        for (cursor = 0; chosen < 0 && cursor < pool_size; cursor += 1) {
             int reg = pool[cursor];
             if (taken[reg]) continue;
             if (register_is_blocked(backend, reg, current->start, current->end)) continue;
@@ -608,6 +803,11 @@ static void allocate_registers(Backend *backend) {
 static void line(Backend *backend, const char *format, ...) {
     va_list arguments;
     char buffer[512];
+    if (backend->object != NULL) {
+        diag_error(backend->diagnostics, "ddc.coff.unsupported-assembly", 0,
+                   "direct COFF: unsupported assembly emission");
+        return;
+    }
     va_start(arguments, format);
     vsnprintf(buffer, sizeof(buffer), format, arguments);
     va_end(arguments);
@@ -619,6 +819,25 @@ static void line(Backend *backend, const char *format, ...) {
 static int value_size(IrFunc *function, int value) {
     int size = ir_type_size((IrType)function->insts[value].type);
     return size > 0 ? size : 8;
+}
+
+static X64Memory encoded_memory(int base, int index, int scale, int displacement) {
+    X64Memory memory;
+    memory.base = base;
+    memory.index = index;
+    memory.scale = scale;
+    memory.displacement = displacement;
+    return memory;
+}
+
+static void encoded_load(Backend *backend, int size, int reg, X64Memory memory) {
+    if (is_xmm(reg)) xe_sse_load(&backend->encoder, size, reg - R_XMM0, memory);
+    else xe_load(&backend->encoder, size, reg, memory);
+}
+
+static void encoded_store(Backend *backend, int size, X64Memory memory, int reg) {
+    if (is_xmm(reg)) xe_sse_store(&backend->encoder, size, memory, reg - R_XMM0);
+    else xe_store(&backend->encoder, size, memory, reg);
 }
 
 static int float_constant_label(Backend *backend, long long bits, int size) {
@@ -651,6 +870,10 @@ static int operand(Backend *backend, int value, int scratch) {
         /* A value with no location is only reachable from dead code. */
         return is_float ? scratch : scratch;
     }
+    if (backend->object != NULL) {
+        encoded_load(backend, size, scratch, encoded_memory(R_RBP, -1, 1, backend->spill_of[value]));
+        return scratch;
+    }
     if (is_float) {
         line(backend, "%s %s, %s [rbp%+d]", size == 4 ? "movss" : "movsd", reg_name(scratch, size),
              size_word(size), backend->spill_of[value]);
@@ -666,12 +889,48 @@ static int define_target(Backend *backend, int value, int scratch) {
     return reg >= 0 ? reg : scratch;
 }
 
+static void emit_address(Backend *backend, int id, char *buffer, size_t capacity) {
+    IrInst *inst = &backend->func->insts[id];
+    Address *address = &backend->addresses[id];
+    int base;
+    int index;
+    if (!address->selected) {
+        base = operand(backend, inst->arg0, SCRATCH_INT0);
+        snprintf(buffer, capacity, "[%s%+lld]", reg_name(base, 8), inst->imm);
+        return;
+    }
+    base = address->base == IR_NONE ? -1 : operand(backend, address->base, SCRATCH_INT0);
+    index = address->index == IR_NONE ? -1 : operand(backend, address->index, SCRATCH_INT1);
+    if (base >= 0 && index >= 0) {
+        snprintf(buffer, capacity, "[%s+%s*%d%+lld]", reg_name(base, 8), reg_name(index, 8),
+                 address->scale, address->displacement);
+    } else if (index >= 0) {
+        snprintf(buffer, capacity, "[%s*%d%+lld]", reg_name(index, 8), address->scale,
+                 address->displacement);
+    } else if (base >= 0) {
+        snprintf(buffer, capacity, "[%s%+lld]", reg_name(base, 8), address->displacement);
+    } else {
+        snprintf(buffer, capacity, "[%lld]", address->displacement);
+    }
+    /* A store can need three spilled operands, but only two integer scratch
+       registers exist. Finish the address before reloading the stored value. */
+    if (inst->op == IR_STORE && index == SCRATCH_INT1 &&
+        !ir_type_is_float((IrType)inst->type) && backend->spill_of[inst->arg1] != 0) {
+        line(backend, "lea %s, %s", reg_name(SCRATCH_INT0, 8), buffer);
+        snprintf(buffer, capacity, "[%s]", reg_name(SCRATCH_INT0, 8));
+    }
+}
+
 static void finish_define(Backend *backend, int value, int reg) {
     IrFunc *function = backend->func;
     int size = value_size(function, value);
     int is_float = ir_type_is_float((IrType)function->insts[value].type);
     if (backend->reg_of[value] >= 0) return;
     if (backend->spill_of[value] == 0) return;
+    if (backend->object != NULL) {
+        encoded_store(backend, size, encoded_memory(R_RBP, -1, 1, backend->spill_of[value]), reg);
+        return;
+    }
     if (is_float) {
         line(backend, "%s %s [rbp%+d], %s", size == 4 ? "movss" : "movsd", size_word(size),
              backend->spill_of[value], reg_name(reg, size));
@@ -738,6 +997,29 @@ static int loc_equal(Loc a, Loc b) {
 
 static void emit_move(Backend *backend, Loc destination, Loc source, int size, int is_float) {
     if (loc_equal(destination, source)) return;
+    if (backend->object != NULL) {
+        int reg = source.kind == 0 ? source.reg :
+                  destination.kind == 0 ? destination.reg : is_float ? SCRATCH_XMM0 : SCRATCH_INT0;
+        if (destination.kind > 1 || source.kind > 2 || (is_float && source.kind == 2)) {
+            diag_error(backend->diagnostics, "ddc.coff.unsupported-copy", 0,
+                       "direct COFF: unsupported copy");
+            return;
+        }
+        if (source.kind == 1) {
+            encoded_load(backend, size, reg, encoded_memory(R_RBP, -1, 1, source.offset));
+        } else if (source.kind == 2) {
+            xe_immediate(&backend->encoder, size, reg, (unsigned long long)source.imm);
+        }
+        if (destination.kind == 0) {
+            if (destination.reg != reg) {
+                if (is_float) xe_sse_move(&backend->encoder, destination.reg - R_XMM0, reg - R_XMM0);
+                else xe_mov(&backend->encoder, size, destination.reg, reg);
+            }
+        } else {
+            encoded_store(backend, size, encoded_memory(R_RBP, -1, 1, destination.offset), reg);
+        }
+        return;
+    }
     if (destination.kind == 0 && source.kind == 0) {
         if (is_float) {
             line(backend, "movaps %s, %s", reg_name(destination.reg, size), reg_name(source.reg, size));
@@ -846,10 +1128,10 @@ static Loc value_location(Backend *backend, int value) {
 static void emit_phi_copies(Backend *backend, int from_block, int to_block) {
     IrFunc *function = backend->func;
     IrBlock *target = &function->blocks[to_block];
-    Copy copies[64];
+    Copy *copies = (Copy *)xcalloc((size_t)target->instructions.count, sizeof(Copy));
     int count = 0;
     int cursor;
-    for (cursor = 0; cursor < target->instructions.count && count < 64; cursor += 1) {
+    for (cursor = 0; cursor < target->instructions.count; cursor += 1) {
         int id = target->instructions.data[cursor];
         int input;
         if (function->insts[id].op != IR_PHI) break;
@@ -869,6 +1151,7 @@ static void emit_phi_copies(Backend *backend, int from_block, int to_block) {
         }
     }
     if (count > 0) emit_parallel_copy(backend, copies, count);
+    free(copies);
 }
 
 /* ------------------------------------------------------------- instructions */
@@ -918,6 +1201,46 @@ static void emit_operand_text(Backend *backend, char *buffer, size_t capacity, i
     snprintf(buffer, capacity, "%s", reg_name(operand(backend, value, scratch), size));
 }
 
+static void emit_shift(Backend *backend, int id) {
+    IrFunc *function = backend->func;
+    IrInst *inst = &function->insts[id];
+    int size = value_size(function, id);
+    int destination = define_target(backend, id, SCRATCH_INT0);
+    int operation = inst->op == IR_SHL ? XE_SHL : inst->op == IR_SHR ? XE_SHR : XE_SAR;
+    if (size < 4) size = 4;
+
+    if (backend->folded[inst->arg1]) {
+        int left = operand(backend, inst->arg0, SCRATCH_INT0);
+        int count = (int)(function->insts[inst->arg1].imm & (size == 8 ? 63 : 31));
+        emit_move(backend, loc_reg(destination), loc_reg(left), size, 0);
+        if (backend->object != NULL) {
+            xe_shift(&backend->encoder, operation, size, destination, count);
+        } else {
+            line(backend, "%s %s, %lld", binary_mnemonic((IrOp)inst->op), reg_name(destination, size),
+                 (long long)count);
+        }
+    } else {
+        /* A variable shift count has to reach cl, which may itself hold the
+           left operand or be the destination, so both are staged first. */
+        int amount = operand(backend, inst->arg1, SCRATCH_INT1);
+        int left = operand(backend, inst->arg0, SCRATCH_INT0);
+        int work = destination != R_RCX ? destination : SCRATCH_INT0;
+        if (work == amount && amount != R_RCX) {
+            emit_move(backend, loc_reg(SCRATCH_INT1), loc_reg(amount), 4, 0);
+            amount = SCRATCH_INT1;
+        }
+        emit_move(backend, loc_reg(work), loc_reg(left), size, 0);
+        emit_move(backend, loc_reg(R_RCX), loc_reg(amount), 1, 0);
+        if (backend->object != NULL) {
+            xe_shift_cl(&backend->encoder, operation, size, work);
+        } else {
+            line(backend, "%s %s, cl", binary_mnemonic((IrOp)inst->op), reg_name(work, size));
+        }
+        emit_move(backend, loc_reg(destination), loc_reg(work), size, 0);
+    }
+    finish_define(backend, id, destination);
+}
+
 static void emit_binary(Backend *backend, int id) {
     IrFunc *function = backend->func;
     IrInst *inst = &function->insts[id];
@@ -926,40 +1249,9 @@ static void emit_binary(Backend *backend, int id) {
     char right[64];
 
     if (size < 4) size = 4;
-
-    /* Two-address form: move the left operand into the destination first. */
     if (inst->op == IR_SHL || inst->op == IR_SHR || inst->op == IR_SAR) {
-        if (backend->folded[inst->arg1]) {
-            int left = operand(backend, inst->arg0, SCRATCH_INT0);
-            if (left != destination) {
-                line(backend, "mov %s, %s", reg_name(destination, size), reg_name(left, size));
-            }
-            line(backend, "%s %s, %lld", binary_mnemonic((IrOp)inst->op), reg_name(destination, size),
-                 function->insts[inst->arg1].imm & (size == 8 ? 63 : 31));
-            finish_define(backend, id, destination);
-            return;
-        }
-        {
-            /* A variable shift count has to reach cl, which may itself hold the
-               left operand or be the destination, so both are staged first. */
-            int amount = operand(backend, inst->arg1, SCRATCH_INT1);
-            int left = operand(backend, inst->arg0, SCRATCH_INT0);
-            int work = destination != R_RCX ? destination : SCRATCH_INT0;
-            if (work == amount && amount != R_RCX) {
-                line(backend, "mov %s, %s", reg_name(SCRATCH_INT1, 4), reg_name(amount, 4));
-                amount = SCRATCH_INT1;
-            }
-            if (left != work) {
-                line(backend, "mov %s, %s", reg_name(work, size), reg_name(left, size));
-            }
-            if (amount != R_RCX) line(backend, "mov cl, %s", reg_name(amount, 1));
-            line(backend, "%s %s, cl", binary_mnemonic((IrOp)inst->op), reg_name(work, size));
-            if (work != destination) {
-                line(backend, "mov %s, %s", reg_name(destination, size), reg_name(work, size));
-            }
-            finish_define(backend, id, destination);
-            return;
-        }
+        emit_shift(backend, id);
+        return;
     }
 
     {
@@ -1043,22 +1335,23 @@ static void emit_divide(Backend *backend, int id) {
     /* Read the divisor before rax and rdx are overwritten. */
     divisor = operand(backend, inst->arg1, SCRATCH_INT1);
     if (divisor == R_RAX || divisor == R_RDX) {
-        line(backend, "mov %s, %s", reg_name(SCRATCH_INT1, size), reg_name(divisor, size));
+        emit_move(backend, loc_reg(SCRATCH_INT1), loc_reg(divisor), size, 0);
         divisor = SCRATCH_INT1;
     }
     dividend = operand(backend, inst->arg0, SCRATCH_INT0);
-    if (dividend != R_RAX) {
-        line(backend, "mov %s, %s", reg_name(R_RAX, size), reg_name(dividend, size));
-    }
-    if (is_signed) {
+    emit_move(backend, loc_reg(R_RAX), loc_reg(dividend), size, 0);
+    if (backend->object != NULL) {
+        if (is_signed) xe_sign_extend_dividend(&backend->encoder, size);
+        else xe_alu(&backend->encoder, XE_XOR, 4, R_RDX, R_RDX);
+        xe_divide(&backend->encoder, is_signed, size, divisor);
+    } else if (is_signed) {
         line(backend, "%s", size == 8 ? "cqo" : "cdq");
         line(backend, "idiv %s", reg_name(divisor, size));
     } else {
         line(backend, "xor %s, %s", reg_name(R_RDX, 4), reg_name(R_RDX, 4));
         line(backend, "div %s", reg_name(divisor, size));
     }
-    line(backend, "mov %s, %s", reg_name(destination, size),
-         reg_name(wants_remainder ? R_RDX : R_RAX, size));
+    emit_move(backend, loc_reg(destination), loc_reg(wants_remainder ? R_RDX : R_RAX), size, 0);
     finish_define(backend, id, destination);
 }
 
@@ -1087,6 +1380,23 @@ static void emit_float_compare(Backend *backend, int id) {
     int right = operand(backend, inst->arg1, SCRATCH_XMM1);
     const char *compare = size == 4 ? "ucomiss" : "ucomisd";
 
+    if (backend->object != NULL) {
+        int condition;
+        if (inst->op == IR_FEQ || inst->op == IR_FNE) {
+            xe_sse_compare(&backend->encoder, size, left - R_XMM0, right - R_XMM0);
+            xe_set_condition(&backend->encoder, inst->op == IR_FEQ ? XE_EQUAL : XE_NOT_EQUAL, destination);
+            xe_set_condition(&backend->encoder, inst->op == IR_FEQ ? XE_NOT_PARITY : XE_PARITY, SCRATCH_INT1);
+            xe_alu(&backend->encoder, inst->op == IR_FEQ ? XE_AND : XE_OR, 1, destination, SCRATCH_INT1);
+        } else {
+            xe_sse_compare(&backend->encoder, size, right - R_XMM0, left - R_XMM0);
+            condition = inst->op == IR_FLT ? (XE_BELOW_EQUAL ^ 1) : (XE_BELOW ^ 1);
+            xe_set_condition(&backend->encoder, condition, destination);
+        }
+        xe_extend(&backend->encoder, 0, 1, 4, destination, destination);
+        finish_define(backend, id, destination);
+        return;
+    }
+
     switch (inst->op) {
     case IR_FEQ:
         line(backend, "%s %s, %s", compare, reg_name(left, size), reg_name(right, size));
@@ -1113,6 +1423,9 @@ static void emit_float_compare(Backend *backend, int id) {
     finish_define(backend, id, destination);
 }
 
+static void object_relocation(Backend *backend, int section, unsigned int offset,
+                              int symbol, int type);
+
 static void emit_call(Backend *backend, int id) {
     IrFunc *function = backend->func;
     IrInst *inst = &function->insts[id];
@@ -1128,6 +1441,11 @@ static void emit_call(Backend *backend, int id) {
         int size = value_size(function, value);
         int is_float = ir_type_is_float((IrType)function->insts[value].type);
         int scratch = is_float ? SCRATCH_XMM0 : SCRATCH_INT0;
+        if (backend->object != NULL) {
+            emit_move(backend, loc_stack(index * 8 - backend->frame_size),
+                      value_location(backend, value), size, is_float);
+            continue;
+        }
         if (backend->folded[value]) {
             line(backend, "mov QWORD PTR [rsp+%d], %lld", index * 8, function->insts[value].imm);
             continue;
@@ -1147,7 +1465,8 @@ static void emit_call(Backend *backend, int id) {
     if (inst->symbol == NULL && inst->arg0 != IR_NONE) {
         int reg = operand(backend, inst->arg0, SCRATCH_INT0);
         if (reg != SCRATCH_INT0) {
-            line(backend, "mov %s, %s", reg_name(SCRATCH_INT0, 8), reg_name(reg, 8));
+            if (backend->object != NULL) xe_mov(&backend->encoder, 8, SCRATCH_INT0, reg);
+            else line(backend, "mov %s, %s", reg_name(SCRATCH_INT0, 8), reg_name(reg, 8));
         }
         callee_reg = SCRATCH_INT0;
     }
@@ -1159,7 +1478,7 @@ static void emit_call(Backend *backend, int id) {
         copies[copy_count].destination =
             loc_reg(is_float ? xmm_arg_regs[index] : int_arg_regs[index]);
         copies[copy_count].source = value_location(backend, value);
-        copies[copy_count].size = is_float ? size : 8;
+        copies[copy_count].size = is_float || backend->object != NULL ? size : 8;
         copies[copy_count].is_float = (unsigned char)is_float;
         copies[copy_count].done = 0;
         copy_count += 1;
@@ -1171,12 +1490,24 @@ static void emit_call(Backend *backend, int id) {
         for (index = 0; index < argument_count && index < 4; index += 1) {
             int value = function->extra.data[inst->extra_start + index];
             if (!ir_type_is_float((IrType)function->insts[value].type)) continue;
-            line(backend, "movq %s, %s", reg_name(int_arg_regs[index], 8),
-                 reg_name(xmm_arg_regs[index], 8));
+            if (backend->object != NULL) {
+                xe_xmm_to_gpr(&backend->encoder, 8, int_arg_regs[index], xmm_arg_regs[index] - R_XMM0);
+            } else {
+                line(backend, "movq %s, %s", reg_name(int_arg_regs[index], 8),
+                     reg_name(xmm_arg_regs[index], 8));
+            }
         }
     }
 
-    if (inst->symbol != NULL) {
+    if (backend->object != NULL) {
+        if (inst->symbol != NULL) {
+            xe_call_relative(&backend->encoder, 0);
+            object_relocation(backend, COFF_TEXT, (unsigned int)backend->encoder.bytes->count - 4,
+                              coff_symbol(backend->object, inst->symbol), COFF_REL32);
+        } else {
+            xe_call_register(&backend->encoder, callee_reg);
+        }
+    } else if (inst->symbol != NULL) {
         line(backend, "call %s", masm_symbol(inst->symbol));
     } else {
         line(backend, "call %s", reg_name(callee_reg >= 0 ? callee_reg : SCRATCH_INT0, 8));
@@ -1188,7 +1519,9 @@ static void emit_call(Backend *backend, int id) {
         int destination = define_target(backend, id, is_float ? SCRATCH_XMM0 : SCRATCH_INT0);
         int source = is_float ? R_XMM0 : R_RAX;
         if (destination != source) {
-            if (is_float) {
+            if (backend->object != NULL) {
+                emit_move(backend, loc_reg(destination), loc_reg(source), size, is_float);
+            } else if (is_float) {
                 line(backend, "movaps %s, %s", reg_name(destination, size), reg_name(source, size));
             } else {
                 line(backend, "mov %s, %s", reg_name(destination, size < 4 ? 4 : size),
@@ -1199,16 +1532,153 @@ static void emit_call(Backend *backend, int id) {
     }
 }
 
-static void emit_memcpy(Backend *backend, int id) {
+static void emit_memory_operation(Backend *backend, int id) {
     IrFunc *function = backend->func;
     IrInst *inst = &function->insts[id];
-    int destination = operand(backend, inst->arg0, SCRATCH_INT0);
-    int source;
-    line(backend, "mov rdi, %s", reg_name(destination, 8));
-    source = operand(backend, inst->arg1, SCRATCH_INT1);
-    line(backend, "mov rsi, %s", reg_name(source, 8));
-    line(backend, "mov rcx, %lld", inst->imm);
-    line(backend, "rep movsb");
+    int copying = inst->op == IR_MEMCPY;
+    Copy copies[2];
+    if (inst->imm < 0) {
+        diag_error(backend->diagnostics, "ddc.internal.negative-memory-size", inst->source_offset,
+                   "negative memory operation size");
+        return;
+    }
+    copies[0].destination = loc_reg(R_RDI);
+    copies[0].source = value_location(backend, inst->arg0);
+    copies[0].size = 8;
+    copies[0].is_float = 0;
+    copies[0].done = 0;
+    copies[1].destination = loc_reg(copying ? R_RSI : R_RAX);
+    copies[1].source = value_location(backend, inst->arg1);
+    copies[1].size = copying ? 8 : 1;
+    copies[1].is_float = 0;
+    copies[1].done = 0;
+    emit_parallel_copy(backend, copies, 2);
+    if (backend->object != NULL) {
+        xe_immediate(&backend->encoder, 8, R_RCX, (unsigned long long)inst->imm);
+        if (copying) xe_copy_bytes(&backend->encoder);
+        else xe_fill_bytes(&backend->encoder);
+    } else {
+        line(backend, "mov rcx, %lld", inst->imm);
+        line(backend, copying ? "rep movsb" : "rep stosb");
+    }
+}
+
+static void emit_float_bits(Backend *backend, int destination, long long bits, int size) {
+    if (backend->object != NULL) {
+        xe_immediate(&backend->encoder, size, SCRATCH_INT0, (unsigned long long)bits);
+        xe_gpr_to_xmm(&backend->encoder, size, destination - R_XMM0, SCRATCH_INT0);
+    } else {
+        int label = float_constant_label(backend, bits, size);
+        line(backend, "%s %s, %s __ddc_fc%d", size == 4 ? "movss" : "movsd",
+             reg_name(destination, size), size_word(size), label);
+    }
+}
+
+static void emit_sse_binary(Backend *backend, int operation, int size, int destination, int source) {
+    if (backend->object != NULL) {
+        xe_sse_binary(&backend->encoder, operation, size, destination - R_XMM0, source - R_XMM0);
+    } else {
+        const char *mnemonic = operation == XE_FADD ? "add" : operation == XE_FSUB ? "sub" :
+                               operation == XE_FMUL ? "mul" : operation == XE_FDIV ? "div" : "xor";
+        const char *suffix = operation == XE_FXOR ? (size == 4 ? "ps" : "pd") : (size == 4 ? "ss" : "sd");
+        line(backend, "%s%s %s, %s", mnemonic, suffix, reg_name(destination, size), reg_name(source, size));
+    }
+}
+
+static void emit_int_float(Backend *backend, int to_float, int float_size, int int_size,
+                           int destination, int source) {
+    if (backend->object != NULL) {
+        if (to_float) xe_int_to_float(&backend->encoder, float_size, int_size, destination - R_XMM0, source);
+        else xe_float_to_int(&backend->encoder, int_size, float_size, destination, source - R_XMM0);
+    } else {
+        const char *mnemonic = to_float ? (float_size == 4 ? "cvtsi2ss" : "cvtsi2sd") :
+                                         (float_size == 4 ? "cvttss2si" : "cvttsd2si");
+        line(backend, "%s %s, %s", mnemonic,
+             reg_name(destination, to_float ? float_size : int_size),
+             reg_name(source, to_float ? int_size : float_size));
+    }
+}
+
+static size_t emit_local_jump(Backend *backend, int condition, int label) {
+    const char *mnemonic;
+    switch (condition) {
+    case -1: mnemonic = "jmp"; break;
+    case XE_EQUAL: mnemonic = "je"; break;
+    case XE_BELOW: mnemonic = "jb"; break;
+    case XE_LESS ^ 1: mnemonic = "jge"; break;
+    default:
+        diag_error(backend->diagnostics, "ddc.internal.unsupported-branch-condition", 0,
+                   "unsupported local branch condition");
+        return 0;
+    }
+    if (backend->object != NULL) {
+        if (condition < 0) xe_jump(&backend->encoder, 0);
+        else xe_jump_condition(&backend->encoder, condition, 0);
+        return backend->encoder.bytes->count - 4;
+    }
+    line(backend, "%s __ddc_local%d", mnemonic, label);
+    return 0;
+}
+
+static void emit_local_label(Backend *backend, int label, size_t fixup) {
+    if (backend->object != NULL) xe_patch_rel32(&backend->encoder, fixup, backend->encoder.bytes->count);
+    else sb_addf(backend->out, "__ddc_local%d:\n", label);
+}
+
+static void emit_unsigned_to_float(Backend *backend, int size, int destination, int source) {
+    int low_label = backend->label_counter++;
+    int end_label = backend->label_counter++;
+    size_t low;
+    size_t end;
+    if (backend->object != NULL) xe_alu_immediate(&backend->encoder, XE_CMP, 8, source, 0);
+    else line(backend, "cmp %s, 0", reg_name(source, 8));
+    low = emit_local_jump(backend, XE_LESS ^ 1, low_label);
+    /* Round the halved value with a sticky low bit, then double it exactly. */
+    emit_move(backend, loc_reg(SCRATCH_INT0), loc_reg(source), 8, 0);
+    emit_move(backend, loc_reg(SCRATCH_INT1), loc_reg(source), 8, 0);
+    if (backend->object != NULL) {
+        xe_shift(&backend->encoder, XE_SHR, 8, SCRATCH_INT0, 1);
+        xe_alu_immediate(&backend->encoder, XE_AND, 8, SCRATCH_INT1, 1);
+        xe_alu(&backend->encoder, XE_OR, 8, SCRATCH_INT0, SCRATCH_INT1);
+    } else {
+        line(backend, "shr r10, 1");
+        line(backend, "and r11, 1");
+        line(backend, "or r10, r11");
+    }
+    emit_int_float(backend, 1, size, 8, destination, SCRATCH_INT0);
+    emit_sse_binary(backend, XE_FADD, size, destination, destination);
+    end = emit_local_jump(backend, -1, end_label);
+    emit_local_label(backend, low_label, low);
+    emit_int_float(backend, 1, size, 8, destination, source);
+    emit_local_label(backend, end_label, end);
+}
+
+static void emit_float_to_unsigned(Backend *backend, int size, int destination, int source) {
+    int low_label = backend->label_counter++;
+    int end_label = backend->label_counter++;
+    size_t low;
+    size_t end;
+    emit_float_bits(backend, SCRATCH_XMM1, size == 4 ? 0x5f000000LL : 0x43e0000000000000LL, size);
+    if (backend->object != NULL) {
+        xe_sse_compare(&backend->encoder, size, source - R_XMM0, SCRATCH_XMM1 - R_XMM0);
+    } else {
+        line(backend, "%s %s, xmm5", size == 4 ? "ucomiss" : "ucomisd", reg_name(source, size));
+    }
+    low = emit_local_jump(backend, XE_BELOW, low_label);
+    emit_move(backend, loc_reg(SCRATCH_XMM0), loc_reg(source), size, 1);
+    emit_sse_binary(backend, XE_FSUB, size, SCRATCH_XMM0, SCRATCH_XMM1);
+    emit_int_float(backend, 0, size, 8, destination, SCRATCH_XMM0);
+    if (backend->object != NULL) {
+        xe_immediate(&backend->encoder, 8, SCRATCH_INT1, 0x8000000000000000ULL);
+        xe_alu(&backend->encoder, XE_XOR, 8, destination, SCRATCH_INT1);
+    } else {
+        line(backend, "mov r11, 08000000000000000H");
+        line(backend, "xor %s, r11", reg_name(destination, 8));
+    }
+    end = emit_local_jump(backend, -1, end_label);
+    emit_local_label(backend, low_label, low);
+    emit_int_float(backend, 0, size, 8, destination, source);
+    emit_local_label(backend, end_label, end);
 }
 
 static void emit_convert(Backend *backend, int id) {
@@ -1251,44 +1721,141 @@ static void emit_convert(Backend *backend, int id) {
     case IR_FPEXT: {
         int source = operand(backend, inst->arg0, SCRATCH_XMM0);
         destination = define_target(backend, id, SCRATCH_XMM0);
-        line(backend, "cvtss2sd %s, %s", reg_name(destination, 8), reg_name(source, 4));
+        if (backend->object != NULL) xe_sse_convert(&backend->encoder, 8, 4, destination - R_XMM0, source - R_XMM0);
+        else line(backend, "cvtss2sd %s, %s", reg_name(destination, 8), reg_name(source, 4));
         break;
     }
     case IR_FPTRUNC: {
         int source = operand(backend, inst->arg0, SCRATCH_XMM0);
         destination = define_target(backend, id, SCRATCH_XMM0);
-        line(backend, "cvtsd2ss %s, %s", reg_name(destination, 4), reg_name(source, 8));
+        if (backend->object != NULL) xe_sse_convert(&backend->encoder, 4, 8, destination - R_XMM0, source - R_XMM0);
+        else line(backend, "cvtsd2ss %s, %s", reg_name(destination, 4), reg_name(source, 8));
         break;
     }
     case IR_FPTOSI:
     case IR_FPTOUI: {
         int source = operand(backend, inst->arg0, SCRATCH_XMM0);
         destination = define_target(backend, id, SCRATCH_INT0);
-        line(backend, "%s %s, %s", source_size == 4 ? "cvttss2si" : "cvttsd2si",
-             reg_name(destination, result_size < 4 ? 4 : result_size), reg_name(source, source_size));
+        if (inst->op == IR_FPTOUI && result_size == 8) {
+            emit_float_to_unsigned(backend, source_size, destination, source);
+        } else {
+            int width = inst->op == IR_FPTOUI && result_size == 4 ? 8 : result_size < 4 ? 4 : result_size;
+            emit_int_float(backend, 0, source_size, width, destination, source);
+        }
         break;
     }
     case IR_SITOFP:
     case IR_UITOFP: {
         int source = operand(backend, inst->arg0, SCRATCH_INT0);
         destination = define_target(backend, id, SCRATCH_XMM0);
-        line(backend, "%s %s, %s", result_size == 4 ? "cvtsi2ss" : "cvtsi2sd",
-             reg_name(destination, result_size), reg_name(source, source_size < 4 ? 4 : source_size));
+        int width = source_size < 4 ? 4 : source_size;
+        if (inst->op == IR_UITOFP && source_size == 8) {
+            emit_unsigned_to_float(backend, result_size, destination, source);
+            break;
+        }
+        if (source_size < 4) {
+            if (backend->object != NULL) {
+                xe_extend(&backend->encoder, inst->op == IR_SITOFP, source_size, 4, SCRATCH_INT0, source);
+            } else {
+                line(backend, "%s r10d, %s", inst->op == IR_SITOFP ? "movsx" : "movzx", reg_name(source, source_size));
+            }
+            source = SCRATCH_INT0;
+        }
+        if (inst->op == IR_UITOFP) {
+            /* A 32-bit write zero-extends even when the source is already r10. */
+            if (backend->object != NULL) xe_mov(&backend->encoder, 4, SCRATCH_INT0, source);
+            else line(backend, "mov r10d, %s", reg_name(source, 4));
+            source = SCRATCH_INT0;
+            width = 8;
+        }
+        emit_int_float(backend, 1, result_size, width, destination, source);
         break;
     }
     default: {
-        int source = operand(backend, inst->arg0, SCRATCH_INT0);
-        destination = define_target(backend, id, SCRATCH_INT0);
-        line(backend, "mov %s, %s", reg_name(destination, result_size), reg_name(source, result_size));
+        int source_float = ir_type_is_float((IrType)function->insts[inst->arg0].type);
+        int result_float = ir_type_is_float((IrType)inst->type);
+        int source = operand(backend, inst->arg0, source_float ? SCRATCH_XMM0 : SCRATCH_INT0);
+        destination = define_target(backend, id, result_float ? SCRATCH_XMM0 : SCRATCH_INT0);
+        if (source_float == result_float) {
+            emit_move(backend, loc_reg(destination), loc_reg(source), result_size, result_float);
+        } else if (backend->object != NULL) {
+            if (result_float) xe_gpr_to_xmm(&backend->encoder, result_size, destination - R_XMM0, source);
+            else xe_xmm_to_gpr(&backend->encoder, result_size, destination, source - R_XMM0);
+        } else {
+            line(backend, "%s %s, %s", result_size == 4 ? "movd" : "movq",
+                 reg_name(destination, result_size), reg_name(source, result_size));
+        }
         break;
     }
     }
     finish_define(backend, id, destination);
 }
 
+static int select_types_valid(IrFunc *function, IrInst *inst) {
+    if (inst->arg0 < 0 || inst->arg0 >= function->inst_count ||
+        inst->arg1 < 0 || inst->arg1 >= function->inst_count ||
+        inst->arg2 < 0 || inst->arg2 >= function->inst_count) return 0;
+    return inst->type >= IRT_I8 && inst->type < IRT_TYPE_COUNT &&
+           function->insts[inst->arg0].type >= IRT_I8 &&
+           function->insts[inst->arg0].type <= IRT_I64 &&
+           function->insts[inst->arg1].type == inst->type &&
+           function->insts[inst->arg2].type == inst->type;
+}
+
+static void emit_select(Backend *backend, int id) {
+    IrFunc *function = backend->func;
+    IrInst *inst = &function->insts[id];
+    int size = value_size(function, id);
+    int is_float = ir_type_is_float((IrType)inst->type);
+    int scratch = is_float ? SCRATCH_XMM0 : SCRATCH_INT0;
+    int condition;
+    int condition_size;
+    int destination;
+    int source;
+    int false_label = backend->label_counter++;
+    int end_label = backend->label_counter++;
+    size_t not_taken;
+    size_t end;
+    if (!select_types_valid(function, inst)) {
+        diag_error(backend->diagnostics, "ddc.internal.invalid-select", inst->source_offset,
+                   "invalid select operand types");
+        return;
+    }
+    condition_size = value_size(function, inst->arg0);
+    condition = operand(backend, inst->arg0, SCRATCH_INT0);
+    destination = define_target(backend, id, scratch);
+    if (backend->object != NULL) {
+        xe_alu_immediate(&backend->encoder, XE_CMP, condition_size, condition, 0);
+    } else {
+        line(backend, "test %s, %s", reg_name(condition, condition_size),
+             reg_name(condition, condition_size));
+    }
+    not_taken = emit_local_jump(backend, XE_EQUAL, false_label);
+    /* Load only the chosen value so spilled operands cannot overwrite each
+       other in scratch registers. Moves also preserve floating-point bits. */
+    source = operand(backend, inst->arg1, scratch);
+    emit_move(backend, loc_reg(destination), loc_reg(source), size, is_float);
+    end = emit_local_jump(backend, -1, end_label);
+    emit_local_label(backend, false_label, not_taken);
+    source = operand(backend, inst->arg2, scratch);
+    emit_move(backend, loc_reg(destination), loc_reg(source), size, is_float);
+    emit_local_label(backend, end_label, end);
+    finish_define(backend, id, destination);
+}
+
 static void emit_instruction(Backend *backend, int id, int block_index) {
     IrFunc *function = backend->func;
     IrInst *inst = &function->insts[id];
+
+    if (backend->omitted[id]) return;
+    if (inst->op == IR_ADD && backend->addresses[id].selected) {
+        char address[128];
+        int destination = define_target(backend, id, SCRATCH_INT0);
+        emit_address(backend, id, address, sizeof(address));
+        line(backend, "lea %s, %s", reg_name(destination, 8), address);
+        finish_define(backend, id, destination);
+        return;
+    }
 
     switch (inst->op) {
     case IR_NOP:
@@ -1312,9 +1879,7 @@ static void emit_instruction(Backend *backend, int id, int block_index) {
     case IR_FCONST: {
         int size = value_size(function, id);
         int destination = define_target(backend, id, SCRATCH_XMM0);
-        int label = float_constant_label(backend, inst->imm, size);
-        line(backend, "%s %s, %s __ddc_fc%d", size == 4 ? "movss" : "movsd",
-             reg_name(destination, size), size_word(size), label);
+        emit_float_bits(backend, destination, inst->imm, size);
         finish_define(backend, id, destination);
         return;
     }
@@ -1366,11 +1931,10 @@ static void emit_instruction(Backend *backend, int id, int block_index) {
         int left = operand(backend, inst->arg0, SCRATCH_XMM0);
         int right = operand(backend, inst->arg1, SCRATCH_XMM1);
         int destination = define_target(backend, id, SCRATCH_XMM0);
-        if (left != destination) {
-            line(backend, "movaps %s, %s", reg_name(destination, size), reg_name(left, size));
-        }
-        line(backend, "%s%s %s, %s", binary_mnemonic((IrOp)inst->op), size == 4 ? "s" : "d",
-             reg_name(destination, size), reg_name(right, size));
+        int operation = inst->op == IR_FADD ? XE_FADD : inst->op == IR_FSUB ? XE_FSUB :
+                        inst->op == IR_FMUL ? XE_FMUL : XE_FDIV;
+        emit_move(backend, loc_reg(destination), loc_reg(left), size, 1);
+        emit_sse_binary(backend, operation, size, destination, right);
         finish_define(backend, id, destination);
         return;
     }
@@ -1378,10 +1942,13 @@ static void emit_instruction(Backend *backend, int id, int block_index) {
         int size = value_size(function, id);
         int source = operand(backend, inst->arg0, SCRATCH_XMM0);
         int destination = define_target(backend, id, SCRATCH_XMM0);
-        if (source != destination) {
-            line(backend, "movaps %s, %s", reg_name(destination, size), reg_name(source, size));
-        }
-        if (size == 4) {
+        emit_move(backend, loc_reg(destination), loc_reg(source), size, 1);
+        if (backend->object != NULL) {
+            xe_immediate(&backend->encoder, size, SCRATCH_INT0,
+                         size == 4 ? 0x80000000ULL : 0x8000000000000000ULL);
+            xe_gpr_to_xmm(&backend->encoder, size, SCRATCH_XMM1 - R_XMM0, SCRATCH_INT0);
+            emit_sse_binary(backend, XE_FXOR, size, destination, SCRATCH_XMM1);
+        } else if (size == 4) {
             line(backend, "mov %s, 080000000H", reg_name(SCRATCH_INT0, 4));
             line(backend, "movd %s, %s", reg_name(SCRATCH_XMM1, 4), reg_name(SCRATCH_INT0, 4));
             line(backend, "xorps %s, %s", reg_name(destination, size), reg_name(SCRATCH_XMM1, size));
@@ -1397,29 +1964,18 @@ static void emit_instruction(Backend *backend, int id, int block_index) {
     case IR_FPTOSI: case IR_FPTOUI: case IR_SITOFP: case IR_UITOFP: case IR_BITCAST:
         emit_convert(backend, id);
         return;
-    case IR_SELECT: {
-        int size = value_size(function, id);
-        int condition = operand(backend, inst->arg0, SCRATCH_INT0);
-        int if_true = operand(backend, inst->arg1, SCRATCH_INT1);
-        int destination = define_target(backend, id, SCRATCH_INT0);
-        int if_false = operand(backend, inst->arg2, SCRATCH_INT1);
-        line(backend, "test %s, %s", reg_name(condition, 4), reg_name(condition, 4));
-        if (destination != if_false) line(backend, "mov %s, %s", reg_name(destination, size), reg_name(if_false, size));
-        line(backend, "cmovne %s, %s", reg_name(destination, size < 4 ? 4 : size), reg_name(if_true, size < 4 ? 4 : size));
-        finish_define(backend, id, destination);
-        return;
-    }
+    case IR_SELECT: emit_select(backend, id); return;
     case IR_LOAD: {
         int size = value_size(function, id);
         int is_float = ir_type_is_float((IrType)inst->type);
-        int address = operand(backend, inst->arg0, SCRATCH_INT0);
+        char address[128];
         int destination = define_target(backend, id, is_float ? SCRATCH_XMM0 : SCRATCH_INT0);
+        emit_address(backend, id, address, sizeof(address));
         if (is_float) {
-            line(backend, "%s %s, %s [%s%+lld]", size == 4 ? "movss" : "movsd",
-                 reg_name(destination, size), size_word(size), reg_name(address, 8), inst->imm);
+            line(backend, "%s %s, %s %s", size == 4 ? "movss" : "movsd",
+                 reg_name(destination, size), size_word(size), address);
         } else {
-            line(backend, "mov %s, %s [%s%+lld]", reg_name(destination, size), size_word(size),
-                 reg_name(address, 8), inst->imm);
+            line(backend, "mov %s, %s %s", reg_name(destination, size), size_word(size), address);
         }
         finish_define(backend, id, destination);
         return;
@@ -1427,27 +1983,28 @@ static void emit_instruction(Backend *backend, int id, int block_index) {
     case IR_STORE: {
         int size = ir_type_size((IrType)inst->type);
         int is_float = ir_type_is_float((IrType)inst->type);
-        int address = operand(backend, inst->arg0, SCRATCH_INT0);
+        char address[128];
+        emit_address(backend, id, address, sizeof(address));
         if (size <= 0) size = 8;
         if (backend->folded[inst->arg1]) {
-            line(backend, "mov %s [%s%+lld], %lld", size_word(size), reg_name(address, 8), inst->imm,
+            line(backend, "mov %s %s, %lld", size_word(size), address,
                  function->insts[inst->arg1].imm);
             return;
         }
         {
             int value = operand(backend, inst->arg1, is_float ? SCRATCH_XMM1 : SCRATCH_INT1);
             if (is_float) {
-                line(backend, "%s %s [%s%+lld], %s", size == 4 ? "movss" : "movsd", size_word(size),
-                     reg_name(address, 8), inst->imm, reg_name(value, size));
+                line(backend, "%s %s %s, %s", size == 4 ? "movss" : "movsd", size_word(size),
+                     address, reg_name(value, size));
             } else {
-                line(backend, "mov %s [%s%+lld], %s", size_word(size), reg_name(address, 8), inst->imm,
+                line(backend, "mov %s %s, %s", size_word(size), address,
                      reg_name(value, size));
             }
         }
         return;
     }
     case IR_CALL: emit_call(backend, id); return;
-    case IR_MEMCPY: emit_memcpy(backend, id); return;
+    case IR_MEMCPY: case IR_MEMSET: emit_memory_operation(backend, id); return;
     case IR_JUMP: {
         int target = inst->target0;
         emit_phi_copies(backend, function->insts[id].block, target);
@@ -1517,41 +2074,55 @@ static void emit_instruction(Backend *backend, int id, int block_index) {
         line(backend, "int 3");
         return;
     default:
-        diag_error(backend->diagnostics, inst->source_offset, "internal: cannot emit '%s'",
-                   ir_op_name((IrOp)inst->op));
+        diag_error(backend->diagnostics, "ddc.internal.cannot-emit", inst->source_offset,
+                   "internal: cannot emit '%s'", ir_op_name((IrOp)inst->op));
         return;
     }
 }
 
 /* ------------------------------------------------------------- frame layout */
 
-static void assign_frame(Backend *backend) {
+static int next_save_offset(int cursor, int reg) {
+    return is_xmm(reg) ? ((cursor + 15) / 16) * 16 + 16 : cursor + 8;
+}
+
+static int assign_frame(Backend *backend) {
     IrFunc *function = backend->func;
     int index;
-    int cursor = backend->spill_cursor;
+    long long cursor = backend->spill_cursor;
+    long long outgoing = function->calls_others ? 32 : 0;
 
     backend->slot_offset = (int *)xcalloc((size_t)(function->slot_count > 0 ? function->slot_count : 1), sizeof(int));
+    if (cursor < 0 || cursor > INT_MAX - 512) goto too_large;
     for (index = 0; index < function->slot_count; index += 1) {
         int align = function->slots[index].align > 0 ? function->slots[index].align : 1;
+        if (function->slots[index].size < 0) goto too_large;
         cursor += function->slots[index].size;
         cursor = (cursor + align - 1) / align * align;
-        backend->slot_offset[index] = -cursor;
+        if (cursor > INT_MAX - 512) goto too_large;
+        backend->slot_offset[index] = -(int)cursor;
     }
 
     /* Space for the callee-saved registers we actually used. */
     cursor = (cursor + 15) / 16 * 16;
-    backend->saves_base = cursor;
+    backend->saves_base = (int)cursor;
     for (index = 0; index < R_COUNT; index += 1) {
         if (!backend->used_reg[index] || !is_callee_saved(index) || index == R_RBP) continue;
-        cursor += is_xmm(index) ? 16 : 8;
+        cursor = next_save_offset((int)cursor, index);
     }
 
-    backend->outgoing_size = 32;
-    if (function->max_call_args > 4) backend->outgoing_size = function->max_call_args * 8;
-    if (!function->calls_others) backend->outgoing_size = 0;
+    if (function->calls_others && function->max_call_args > 4) outgoing = (long long)function->max_call_args * 8;
+    if (cursor + outgoing > INT_MAX - 15) goto too_large;
 
-    backend->locals_size = cursor;
-    backend->frame_size = ((cursor + backend->outgoing_size + 15) / 16) * 16;
+    backend->outgoing_size = (int)outgoing;
+    backend->locals_size = (int)cursor;
+    backend->frame_size = (int)(((cursor + outgoing + 15) / 16) * 16);
+    return 1;
+
+too_large:
+    diag_error(backend->diagnostics, "ddc.backend.stack-frame-too-large", 0,
+               "stack frame in '%s' exceeds supported signed 32-bit offsets", function->name);
+    return 0;
 }
 
 static void emit_prologue(Backend *backend) {
@@ -1563,11 +2134,16 @@ static void emit_prologue(Backend *backend) {
 
     line(backend, "push rbp");
     line(backend, "mov rbp, rsp");
+    if (backend->frame_size >= 4096) {
+        backend->needs_stack_probe = 1;
+        line(backend, "mov eax, %d", backend->frame_size);
+        line(backend, "call __chkstk");
+    }
     if (backend->frame_size > 0) line(backend, "sub rsp, %d", backend->frame_size);
 
     for (index = 0; index < R_COUNT; index += 1) {
         if (!backend->used_reg[index] || !is_callee_saved(index) || index == R_RBP) continue;
-        save_cursor += is_xmm(index) ? 16 : 8;
+        save_cursor = next_save_offset(save_cursor, index);
         if (is_xmm(index)) {
             line(backend, "movups XMMWORD PTR [rbp-%d], %s", save_cursor, reg_name(index, 8));
         } else {
@@ -1630,7 +2206,7 @@ static void emit_epilogue(Backend *backend) {
     sb_addf(backend->out, "__ddc_epi_%s:\n", backend->label_prefix);
     for (index = 0; index < R_COUNT; index += 1) {
         if (!backend->used_reg[index] || !is_callee_saved(index) || index == R_RBP) continue;
-        save_cursor += is_xmm(index) ? 16 : 8;
+        save_cursor = next_save_offset(save_cursor, index);
         if (is_xmm(index)) {
             line(backend, "movups %s, XMMWORD PTR [rbp-%d]", reg_name(index, 8), save_cursor);
         } else {
@@ -1667,6 +2243,458 @@ static void build_layout(Backend *backend) {
     }
 }
 
+/* ----------------------------------------------------- direct object output */
+
+static void object_integer(StrBuf *bytes, unsigned long long value, int size) {
+    int index;
+    for (index = 0; index < size; index += 1) {
+        sb_addch(bytes, (char)(unsigned char)(value & 255));
+        value >>= 8;
+    }
+}
+
+static void object_align(StrBuf *bytes, int alignment) {
+    while (bytes->count % (size_t)alignment != 0) sb_addch(bytes, 0);
+}
+
+static int object_symbol(Backend *backend, const char *name, int section,
+                         unsigned int offset, int external, int function) {
+    int id = coff_symbol(backend->object, name);
+    if (!coff_define_symbol(backend->object, id, section, offset, external, function)) {
+        diag_error(backend->diagnostics, "ddc.coff.duplicate-symbol", 0,
+                   "direct COFF: cannot define symbol '%s'", name);
+    }
+    return id;
+}
+
+static void object_relocation(Backend *backend, int section, unsigned int offset,
+                              int symbol, int type) {
+    if (!coff_add_relocation(backend->object, section, offset, symbol, type)) {
+        diag_error(backend->diagnostics, "ddc.coff.invalid-relocation", 0,
+                   "direct COFF: invalid relocation");
+    }
+}
+
+static int direct_supported(Backend *backend) {
+    IrFunc *function = backend->func;
+    int cursor;
+    if (backend->layout.count == 0 || function->is_variadic) {
+        diag_error(backend->diagnostics, "ddc.coff.unsupported-signature", 0,
+                   "direct COFF: '%s' requires an unsupported signature or has no entry block",
+                   function->name);
+        return 0;
+    }
+    for (cursor = 0; cursor < backend->order.count; cursor += 1) {
+        int id = backend->order.data[cursor];
+        IrInst *inst = &function->insts[id];
+        int supported = 1;
+        if (backend->omitted[id]) continue;
+        switch (inst->op) {
+        case IR_NOP: case IR_ARG: case IR_CONST: case IR_FCONST: case IR_FRAME_ADDR:
+        case IR_ADD: case IR_SUB: case IR_MUL: case IR_AND: case IR_OR: case IR_XOR:
+        case IR_SDIV: case IR_UDIV: case IR_SREM: case IR_UREM:
+        case IR_SHL: case IR_SHR: case IR_SAR:
+        case IR_NEG: case IR_NOT: case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
+        case IR_EQ: case IR_NE: case IR_SLT: case IR_SLE: case IR_ULT: case IR_ULE:
+        case IR_PHI: case IR_JUMP: case IR_BRANCH: case IR_RETURN: case IR_UNREACHABLE:
+        case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FNEG:
+        case IR_FEQ: case IR_FNE: case IR_FLT: case IR_FLE: case IR_FPEXT: case IR_FPTRUNC:
+        case IR_SITOFP: case IR_UITOFP: case IR_FPTOSI: case IR_FPTOUI: case IR_CALL:
+            break;
+        case IR_BITCAST:
+            if (value_size(function, id) != value_size(function, inst->arg0)) supported = 0;
+            break;
+        case IR_SELECT:
+            supported = select_types_valid(function, inst);
+            break;
+        case IR_MEMCPY: case IR_MEMSET:
+            if (inst->imm < 0) supported = 0;
+            break;
+        case IR_GLOBAL_ADDR:
+            if (!fits_int32(inst->imm)) supported = 0;
+            break;
+        case IR_LOAD: case IR_STORE:
+            if (!fits_int32(inst->imm)) supported = 0;
+            break;
+        default: supported = 0; break;
+        }
+        if (!supported) {
+            diag_error(backend->diagnostics, "ddc.coff.unsupported-instruction",
+                       inst->source_offset,
+                       "direct COFF: unsupported '%s' in '%s' (use the default MASM backend)",
+                       ir_op_name((IrOp)inst->op), function->name);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static X64Memory direct_address(Backend *backend, int id) {
+    IrInst *inst = &backend->func->insts[id];
+    Address *address = &backend->addresses[id];
+    int base;
+    int index;
+    if (!address->selected) {
+        return encoded_memory(operand(backend, inst->arg0, SCRATCH_INT0), -1, 1, (int)inst->imm);
+    }
+    base = address->base == IR_NONE ? -1 : operand(backend, address->base, SCRATCH_INT0);
+    index = address->index == IR_NONE ? -1 : operand(backend, address->index, SCRATCH_INT1);
+    return encoded_memory(base, index, address->scale, (int)address->displacement);
+}
+
+typedef struct {
+    size_t offset;
+    int target;
+} DirectFixup;
+
+typedef struct {
+    size_t *offsets;
+    DirectFixup *fixups;
+    int count;
+    int capacity;
+    int epilogue;
+} DirectLabels;
+
+static void direct_jump(Backend *backend, DirectLabels *labels, int target) {
+    if (target < 0 || target > labels->epilogue) {
+        diag_error(backend->diagnostics, "ddc.coff.invalid-branch-target", 0,
+                   "direct COFF: invalid branch target");
+        return;
+    }
+    if (labels->count == labels->capacity) {
+        labels->capacity = labels->capacity == 0 ? 16 : labels->capacity * 2;
+        labels->fixups = (DirectFixup *)xrealloc(labels->fixups,
+                                               (size_t)labels->capacity * sizeof(DirectFixup));
+    }
+    xe_jump(&backend->encoder, 0);
+    labels->fixups[labels->count].offset = backend->encoder.bytes->count - 4;
+    labels->fixups[labels->count].target = target;
+    labels->count += 1;
+}
+
+static int direct_condition(IrOp op) {
+    switch (op) {
+    case IR_EQ: return XE_EQUAL;
+    case IR_NE: return XE_NOT_EQUAL;
+    case IR_SLT: return XE_LESS;
+    case IR_SLE: return XE_LESS_EQUAL;
+    case IR_ULT: return XE_BELOW;
+    case IR_ULE: return XE_BELOW_EQUAL;
+    default: return -1;
+    }
+}
+
+static void direct_instruction(Backend *backend, DirectLabels *labels, int id) {
+    IrFunc *function = backend->func;
+    IrInst *inst = &function->insts[id];
+    X64Encoder *encoder = &backend->encoder;
+    int size = value_size(function, id);
+    int is_float = ir_type_is_float((IrType)inst->type);
+    int destination = define_target(backend, id, is_float ? SCRATCH_XMM0 : SCRATCH_INT0);
+    int left;
+    int right;
+    if (backend->omitted[id] || backend->folded[id]) return;
+    if (inst->op == IR_ADD && backend->addresses[id].selected) {
+        xe_lea(encoder, destination, direct_address(backend, id));
+        finish_define(backend, id, destination);
+        return;
+    }
+    switch (inst->op) {
+    case IR_NOP: case IR_ARG: case IR_PHI: return;
+    case IR_FCONST: case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FNEG:
+    case IR_FEQ: case IR_FNE: case IR_FLT: case IR_FLE: case IR_FPEXT: case IR_FPTRUNC:
+    case IR_SITOFP: case IR_UITOFP: case IR_FPTOSI: case IR_FPTOUI: case IR_BITCAST:
+        emit_instruction(backend, id, 0);
+        return;
+    case IR_SELECT:
+        emit_select(backend, id);
+        return;
+    case IR_CONST:
+        xe_immediate(encoder, size < 4 ? 4 : size, destination, (unsigned long long)inst->imm);
+        break;
+    case IR_GLOBAL_ADDR: {
+        unsigned int offset;
+        xe_lea(encoder, destination, encoded_memory(-2, -1, 1, (int)inst->imm));
+        offset = (unsigned int)encoder->bytes->count - 4;
+        object_relocation(backend, COFF_TEXT, offset, coff_symbol(backend->object, inst->symbol), COFF_REL32);
+        break;
+    }
+    case IR_FRAME_ADDR:
+        xe_lea(encoder, destination, encoded_memory(R_RBP, -1, 1, backend->slot_offset[(int)inst->imm]));
+        break;
+    case IR_ADD: case IR_SUB: case IR_AND: case IR_OR: case IR_XOR: case IR_MUL: {
+        int operation = inst->op == IR_ADD ? XE_ADD : inst->op == IR_SUB ? XE_SUB :
+                        inst->op == IR_AND ? XE_AND : inst->op == IR_OR ? XE_OR : XE_XOR;
+        int immediate = backend->folded[inst->arg1];
+        if (size < 4) size = 4;
+        left = operand(backend, inst->arg0, SCRATCH_INT0);
+        right = immediate ? SCRATCH_INT1 : operand(backend, inst->arg1, SCRATCH_INT1);
+        if (!immediate && right == destination && left != right) {
+            if (ir_is_commutative((IrOp)inst->op)) {
+                right = left;
+                left = destination;
+            } else {
+                xe_mov(encoder, size, SCRATCH_INT1, right);
+                right = SCRATCH_INT1;
+            }
+        }
+        if (left != destination) xe_mov(encoder, size, destination, left);
+        if (inst->op == IR_MUL) {
+            if (immediate) {
+                xe_immediate(encoder, size, right, (unsigned long long)function->insts[inst->arg1].imm);
+            }
+            xe_multiply(encoder, size, destination, right);
+        } else if (immediate) {
+            xe_alu_immediate(encoder, operation, size, destination, (int)function->insts[inst->arg1].imm);
+        } else {
+            xe_alu(encoder, operation, size, destination, right);
+        }
+        break;
+    }
+    case IR_NEG: case IR_NOT:
+        left = operand(backend, inst->arg0, SCRATCH_INT0);
+        if (left != destination) xe_mov(encoder, size, destination, left);
+        xe_unary(encoder, inst->op == IR_NEG, size, destination);
+        break;
+    case IR_EQ: case IR_NE: case IR_SLT: case IR_SLE: case IR_ULT: case IR_ULE:
+        size = value_size(function, inst->arg0);
+        left = operand(backend, inst->arg0, SCRATCH_INT0);
+        if (backend->folded[inst->arg1]) {
+            xe_alu_immediate(encoder, XE_CMP, size, left, (int)function->insts[inst->arg1].imm);
+        } else {
+            right = operand(backend, inst->arg1, SCRATCH_INT1);
+            xe_alu(encoder, XE_CMP, size, left, right);
+        }
+        xe_set_condition(encoder, direct_condition((IrOp)inst->op), destination);
+        xe_extend(encoder, 0, 1, 4, destination, destination);
+        break;
+    case IR_SHL: case IR_SHR: case IR_SAR:
+        emit_shift(backend, id);
+        return;
+    case IR_SDIV: case IR_UDIV: case IR_SREM: case IR_UREM:
+        emit_divide(backend, id);
+        return;
+    case IR_SEXT: case IR_ZEXT:
+        left = operand(backend, inst->arg0, SCRATCH_INT0);
+        xe_extend(encoder, inst->op == IR_SEXT, value_size(function, inst->arg0),
+                  size < 4 ? 4 : size, destination, left);
+        break;
+    case IR_TRUNC:
+        left = operand(backend, inst->arg0, SCRATCH_INT0);
+        xe_mov(encoder, size < 4 ? size : 4, destination, left);
+        break;
+    case IR_LOAD:
+        encoded_load(backend, size, destination, direct_address(backend, id));
+        break;
+    case IR_STORE: {
+        X64Memory memory = direct_address(backend, id);
+        /* Complete the address before a spilled/immediate value reuses r11. */
+        if (memory.index == SCRATCH_INT1 && !is_float) {
+            xe_lea(encoder, SCRATCH_INT0, memory);
+            memory = encoded_memory(SCRATCH_INT0, -1, 1, 0);
+        }
+        if (backend->folded[inst->arg1]) {
+            right = SCRATCH_INT1;
+            xe_immediate(encoder, size, right, (unsigned long long)function->insts[inst->arg1].imm);
+        } else {
+            right = operand(backend, inst->arg1, is_float ? SCRATCH_XMM1 : SCRATCH_INT1);
+        }
+        encoded_store(backend, size, memory, right);
+        return;
+    }
+    case IR_CALL:
+        emit_call(backend, id);
+        return;
+    case IR_MEMCPY: case IR_MEMSET:
+        emit_memory_operation(backend, id);
+        return;
+    case IR_JUMP:
+        emit_phi_copies(backend, inst->block, inst->target0);
+        direct_jump(backend, labels, inst->target0);
+        return;
+    case IR_BRANCH: {
+        size_t not_taken;
+        left = operand(backend, inst->arg0, SCRATCH_INT0);
+        xe_alu_immediate(encoder, XE_CMP, value_size(function, inst->arg0), left, 0);
+        xe_jump_condition(encoder, XE_EQUAL, 0);
+        not_taken = encoder->bytes->count - 4;
+        /* Copies belong to the selected edge, never to both successors. */
+        emit_phi_copies(backend, inst->block, inst->target0);
+        direct_jump(backend, labels, inst->target0);
+        xe_patch_rel32(encoder, not_taken, encoder->bytes->count);
+        emit_phi_copies(backend, inst->block, inst->target1);
+        direct_jump(backend, labels, inst->target1);
+        return;
+    }
+    case IR_RETURN:
+        if (inst->arg0 != IR_NONE) {
+            int floating_result = ir_type_is_float((IrType)function->insts[inst->arg0].type);
+            left = operand(backend, inst->arg0, floating_result ? SCRATCH_XMM0 : SCRATCH_INT0);
+            size = value_size(function, inst->arg0);
+            emit_move(backend, loc_reg(floating_result ? R_XMM0 : R_RAX), loc_reg(left),
+                      size < 4 ? 4 : size, floating_result);
+        }
+        direct_jump(backend, labels, labels->epilogue);
+        return;
+    case IR_UNREACHABLE:
+        xe_trap(encoder);
+        return;
+    default:
+        diag_error(backend->diagnostics, "ddc.coff.unsupported-instruction", inst->source_offset,
+                   "direct COFF: unsupported instruction");
+        return;
+    }
+    finish_define(backend, id, destination);
+}
+
+static void direct_function(Backend *backend) {
+    IrFunc *function = backend->func;
+    X64Encoder *encoder = &backend->encoder;
+    StrBuf *text = encoder->bytes;
+    StrBuf *unwind = &backend->object->sections[COFF_XDATA - 1];
+    StrBuf *pdata = &backend->object->sections[COFF_PDATA - 1];
+    Copy copies[4];
+    int copy_count = 0;
+    int save_offsets[R_COUNT];
+    int save_slots[R_COUNT];
+    int save_cursor = backend->saves_base;
+    int index;
+    unsigned int begin;
+    int begin_symbol;
+    int end_symbol;
+    int unwind_symbol;
+    int allocation_end;
+    int prologue_size;
+    int unwind_count;
+    DirectLabels labels;
+    char name[64];
+    if (!direct_supported(backend)) return;
+    memset(&labels, 0, sizeof(labels));
+    labels.epilogue = function->block_count;
+    labels.offsets = (size_t *)xmalloc(((size_t)function->block_count + 1) * sizeof(size_t));
+    for (index = 0; index <= function->block_count; index += 1) labels.offsets[index] = (size_t)-1;
+    object_align(text, 16);
+    begin = (unsigned int)text->count;
+    begin_symbol = object_symbol(backend, function->name, COFF_TEXT, begin, !function->is_static, 1);
+    memset(save_offsets, 0, sizeof(save_offsets));
+    xe_push(encoder, R_RBP);
+    xe_mov(encoder, 8, R_RBP, R_RSP);
+    if (backend->frame_size >= 4096) {
+        /* __chkstk preserves argument registers and RAX, clobbering only r10/r11 and flags. */
+        xe_immediate(encoder, 4, R_RAX, (unsigned int)backend->frame_size);
+        xe_call_relative(encoder, 0);
+        object_relocation(backend, COFF_TEXT, (unsigned int)text->count - 4,
+                          coff_symbol(backend->object, "__chkstk"), COFF_REL32);
+    }
+    if (backend->frame_size != 0) xe_alu_immediate(encoder, XE_SUB, 8, R_RSP, backend->frame_size);
+    allocation_end = (int)(text->count - begin);
+    unwind_count = 1 + (backend->frame_size == 0 ? 0 : backend->frame_size <= 128 ? 1 :
+                        backend->frame_size <= 65535 * 8 ? 2 : 3);
+    for (index = 0; index < R_COUNT; index += 1) {
+        if (!backend->used_reg[index] || !is_callee_saved(index) || index == R_RBP) continue;
+        save_cursor = next_save_offset(save_cursor, index);
+        encoded_store(backend, is_xmm(index) ? 16 : 8, encoded_memory(R_RBP, -1, 1, -save_cursor), index);
+        save_offsets[index] = (int)(text->count - begin);
+        save_slots[index] = save_cursor;
+        unwind_count += (backend->frame_size - save_cursor) / (is_xmm(index) ? 16 : 8) <= 65535 ? 2 : 3;
+    }
+    prologue_size = (int)(text->count - begin);
+    for (index = 0; index < backend->order.count; index += 1) {
+        int id = backend->order.data[index];
+        IrInst *inst = &function->insts[id];
+        if (inst->op != IR_ARG) break;
+        if (inst->imm >= 4 || backend->omitted[id]) continue;
+        copies[copy_count].destination = value_location(backend, id);
+        copies[copy_count].source = loc_reg(ir_type_is_float((IrType)inst->type) ?
+                                             xmm_arg_regs[(int)inst->imm] : int_arg_regs[(int)inst->imm]);
+        copies[copy_count].size = value_size(function, id);
+        copies[copy_count].is_float = (unsigned char)ir_type_is_float((IrType)inst->type);
+        copies[copy_count].done = 0;
+        copy_count += 1;
+    }
+    emit_parallel_copy(backend, copies, copy_count);
+    for (index = 0; index < backend->order.count; index += 1) {
+        int id = backend->order.data[index];
+        IrInst *inst = &function->insts[id];
+        if (inst->op != IR_ARG) break;
+        if (inst->imm < 4 || backend->omitted[id]) continue;
+        emit_move(backend, value_location(backend, id), loc_stack(16 + (int)inst->imm * 8),
+                  value_size(function, id), ir_type_is_float((IrType)inst->type));
+    }
+    for (index = 0; index < backend->layout.count; index += 1) {
+        int block = backend->layout.data[index];
+        int cursor;
+        labels.offsets[block] = text->count;
+        for (cursor = 0; cursor < function->blocks[block].instructions.count; cursor += 1) {
+            direct_instruction(backend, &labels, function->blocks[block].instructions.data[cursor]);
+        }
+    }
+    labels.offsets[labels.epilogue] = text->count;
+    for (index = 0; index < R_COUNT; index += 1) {
+        if (save_offsets[index] == 0) continue;
+        encoded_load(backend, is_xmm(index) ? 16 : 8, index,
+                     encoded_memory(R_RBP, -1, 1, -save_slots[index]));
+    }
+    if (backend->frame_size != 0) xe_alu_immediate(encoder, XE_ADD, 8, R_RSP, backend->frame_size);
+    xe_pop(encoder, R_RBP);
+    xe_return(encoder);
+    for (index = 0; index < labels.count; index += 1) {
+        size_t target = labels.offsets[labels.fixups[index].target];
+        if (target == (size_t)-1) {
+            diag_error(backend->diagnostics, "ddc.coff.missing-branch-target", 0,
+                       "direct COFF: branch target was not emitted");
+        } else {
+            xe_patch_rel32(encoder, labels.fixups[index].offset, target);
+        }
+    }
+    free(labels.offsets);
+    free(labels.fixups);
+    snprintf(name, sizeof(name), ".ddc.end.%u", begin);
+    end_symbol = object_symbol(backend, name, COFF_TEXT, (unsigned int)text->count, 0, 0);
+    object_align(unwind, 4);
+    snprintf(name, sizeof(name), ".ddc.unwind.%u", begin);
+    unwind_symbol = object_symbol(backend, name, COFF_XDATA, (unsigned int)unwind->count, 0, 0);
+    object_integer(unwind, 1, 1);
+    object_integer(unwind, (unsigned int)prologue_size, 1);
+    object_integer(unwind, (unsigned int)unwind_count, 1);
+    object_integer(unwind, 0, 1);
+    /* UNWIND_CODE entries are stored in reverse prologue order. rbp is saved,
+       but RSP remains the unwind base; the epilogue adds back the allocation. */
+    for (index = R_COUNT - 1; index >= 0; index -= 1) {
+        int reg = is_xmm(index) ? index - R_XMM0 : index;
+        int scale = is_xmm(index) ? 16 : 8;
+        unsigned int offset;
+        int far_offset;
+        if (save_offsets[index] == 0) continue;
+        offset = (unsigned int)(backend->frame_size - save_slots[index]);
+        far_offset = offset / scale > 65535;
+        object_integer(unwind, (unsigned int)save_offsets[index], 1);
+        object_integer(unwind, (unsigned int)((reg << 4) | ((is_xmm(index) ? 8 : 4) + far_offset)), 1);
+        object_integer(unwind, far_offset ? offset : offset / scale, far_offset ? 4 : 2);
+    }
+    if (backend->frame_size != 0) {
+        object_integer(unwind, (unsigned int)allocation_end, 1);
+        if (backend->frame_size <= 128) {
+            object_integer(unwind, (unsigned int)(((backend->frame_size / 8 - 1) << 4) | 2), 1);
+        } else if (backend->frame_size <= 65535 * 8) {
+            object_integer(unwind, 1, 1);
+            object_integer(unwind, (unsigned int)backend->frame_size / 8, 2);
+        } else {
+            object_integer(unwind, 0x11, 1);
+            object_integer(unwind, (unsigned int)backend->frame_size, 4);
+        }
+    }
+    object_integer(unwind, 1, 1);
+    object_integer(unwind, 0x50, 1);
+    object_align(unwind, 4);
+    index = (int)pdata->count;
+    object_integer(pdata, 0, 8);
+    object_integer(pdata, 0, 4);
+    object_relocation(backend, COFF_PDATA, (unsigned int)index, begin_symbol, COFF_ADDR32NB);
+    object_relocation(backend, COFF_PDATA, (unsigned int)index + 4, end_symbol, COFF_ADDR32NB);
+    object_relocation(backend, COFF_PDATA, (unsigned int)index + 8, unwind_symbol, COFF_ADDR32NB);
+}
+
 static void generate_function(Backend *backend, IrFunc *function) {
     int index;
 
@@ -1679,6 +2707,8 @@ static void generate_function(Backend *backend, IrFunc *function) {
     backend->reg_of = (int *)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), sizeof(int));
     backend->spill_of = (int *)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), sizeof(int));
     backend->folded = (unsigned char *)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), 1);
+    backend->omitted = (unsigned char *)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), 1);
+    backend->addresses = (Address *)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), sizeof(Address));
     for (index = 0; index < function->inst_count; index += 1) backend->reg_of[index] = -1;
     backend->clobbers = (IntVec *)xcalloc(R_COUNT, sizeof(IntVec));
     for (index = 0; index < R_COUNT; index += 1) intvec_init(&backend->clobbers[index]);
@@ -1686,10 +2716,16 @@ static void generate_function(Backend *backend, IrFunc *function) {
     backend->spill_cursor = 0;
 
     build_layout(backend);
+    select_addresses(backend);
     mark_folded_constants(backend);
     collect_clobbers(backend);
     allocate_registers(backend);
-    assign_frame(backend);
+    if (!assign_frame(backend)) goto cleanup;
+
+    if (backend->object != NULL) {
+        direct_function(backend);
+        goto cleanup;
+    }
 
     sb_addf(backend->out, "%s PROC\n", masm_symbol(function->name));
     backend->label_prefix = function->name;
@@ -1705,16 +2741,82 @@ static void generate_function(Backend *backend, IrFunc *function) {
     emit_epilogue(backend);
     sb_addf(backend->out, "%s ENDP\n\n", masm_symbol(function->name));
 
+cleanup:
     for (index = 0; index < R_COUNT; index += 1) intvec_free(&backend->clobbers[index]);
     free(backend->clobbers);
     free(backend->reg_of);
     free(backend->spill_of);
     free(backend->folded);
+    free(backend->omitted);
+    free(backend->addresses);
     free(backend->block_start);
     free(backend->block_end);
     free(backend->slot_offset);
     intvec_free(&backend->order);
     intvec_free(&backend->layout);
+}
+
+int x64_generate_object(IrModule *module, TranslationUnit *unit, Diagnostics *diagnostics, StrBuf *out) {
+    CoffObject object;
+    Backend backend;
+    IrFunc *function;
+    Obj *global;
+    StrBuf error;
+    int ok;
+    coff_init(&object);
+    memset(&backend, 0, sizeof(backend));
+    backend.object = &object;
+    backend.unit = unit;
+    backend.diagnostics = diagnostics;
+    xe_init(&backend.encoder, &object.sections[COFF_TEXT - 1]);
+    for (function = module->functions; function != NULL; function = function->next) {
+        generate_function(&backend, function);
+        if (diagnostics->error_count != 0) break;
+    }
+    for (global = unit->globals; global != NULL && diagnostics->error_count == 0; global = global->next) {
+        StrBuf *data = &object.sections[COFF_DATA - 1];
+        Relocation *relocation;
+        unsigned int start;
+        int alignment;
+        if (global->kind != OBJ_GLOBAL || !global->is_definition) continue;
+        alignment = global->align > 0 ? global->align : global->type->align;
+        if (alignment < 1 || alignment > 16) {
+            diag_error(diagnostics, "ddc.coff.unsupported-alignment", 0,
+                       "direct COFF: unsupported global alignment");
+            break;
+        }
+        object_align(data, alignment);
+        start = (unsigned int)data->count;
+        object_symbol(&backend, global->name, COFF_DATA, start, !global->is_static, 0);
+        if (global->init_size > 0) sb_addn(data, global->init_bytes, (size_t)global->init_size);
+        else sb_addch(data, 0);
+        for (relocation = global->relocations; relocation != NULL; relocation = relocation->next) {
+            int byte_index;
+            unsigned long long addend = (unsigned long long)relocation->addend;
+            if (relocation->offset < 0 || relocation->offset > global->init_size - 8) {
+                diag_error(diagnostics, "ddc.coff.invalid-initializer-relocation", 0,
+                           "direct COFF: invalid initializer relocation");
+                break;
+            }
+            for (byte_index = 0; byte_index < 8; byte_index += 1) {
+                data->data[start + relocation->offset + byte_index] = (char)(unsigned char)(addend & 255);
+                addend >>= 8;
+            }
+            object_relocation(&backend, COFF_DATA, start + (unsigned int)relocation->offset,
+                              coff_symbol(&object, relocation->symbol), COFF_ADDR64);
+        }
+    }
+    if (backend.encoder.failed) diag_error(diagnostics, "ddc.coff.encoding-failed", 0,
+                                           "direct COFF: instruction encoding failed");
+    sb_init(&error);
+    ok = diagnostics->error_count == 0;
+    if (ok && !coff_serialize(&object, out, &error)) {
+        diag_error(diagnostics, "ddc.coff.object-write-failed", 0, "direct COFF: %s", error.data);
+        ok = 0;
+    }
+    sb_free(&error);
+    coff_free(&object);
+    return ok;
 }
 
 static int symbol_is_defined(TranslationUnit *unit, const char *name) {
@@ -1732,12 +2834,21 @@ static void emit_data(Backend *backend, TranslationUnit *unit) {
         Relocation *relocation;
         int offset = 0;
         if (object->kind != OBJ_GLOBAL || !object->is_definition) continue;
-        if (!object->is_static) sb_addf(backend->out, "PUBLIC %s\n", masm_symbol(object->name));
-        sb_addf(backend->out, "ALIGN %d\n", object->type->align > 16 ? 16 : object->type->align);
+        if (!object->is_static) {
+            sb_addf(backend->out, "PUBLIC %s\n", masm_symbol(object->name));
+        }
+        {
+            int alignment = object->align > 0 ? object->align : object->type->align;
+            sb_addf(backend->out, "ALIGN %d\n", alignment > 16 ? 16 : alignment);
+        }
         sb_addf(backend->out, "%s LABEL BYTE\n", masm_symbol(object->name));
         while (offset < object->init_size) {
             int is_relocation = 0;
+            int data_end = object->init_size;
             for (relocation = object->relocations; relocation != NULL; relocation = relocation->next) {
+                if (relocation->offset > offset && relocation->offset < data_end) {
+                    data_end = relocation->offset;
+                }
                 if (relocation->offset != offset) continue;
                 if (relocation->addend != 0) {
                     sb_addf(backend->out, "    DQ %s + %lld\n", masm_symbol(relocation->symbol), relocation->addend);
@@ -1752,7 +2863,7 @@ static void emit_data(Backend *backend, TranslationUnit *unit) {
             {
                 int run = 0;
                 sb_add(backend->out, "    DB ");
-                while (offset < object->init_size && run < 16) {
+                while (offset < data_end && run < 16) {
                     sb_addf(backend->out, "%s0%02XH", run != 0 ? ", " : "",
                             (unsigned int)(unsigned char)object->init_bytes[offset]);
                     offset += 1;
@@ -1770,12 +2881,14 @@ int x64_generate(IrModule *module, TranslationUnit *unit, Diagnostics *diagnosti
     IrFunc *function;
     Obj *object;
     StrBuf body;
+    StrBuf aliases;
 
     memset(&backend, 0, sizeof(backend));
     backend.unit = unit;
     backend.diagnostics = diagnostics;
 
     sb_init(&body);
+    sb_init(&aliases);
     backend.out = &body;
     for (function = module->functions; function != NULL; function = function->next) {
         generate_function(&backend, function);
@@ -1783,12 +2896,24 @@ int x64_generate(IrModule *module, TranslationUnit *unit, Diagnostics *diagnosti
 
     sb_add(out, "; generated by ddc\n");
     sb_add(out, "OPTION DOTNAME\n");
-    sb_add(out, "OPTION CASEMAP:NONE\n\n");
+    sb_add(out, "OPTION CASEMAP:NONE\n");
+    /* Only the explicit PUBLIC declarations below export C functions. */
+    sb_add(out, "OPTION PROC:PRIVATE\n\n");
+    if (backend.needs_stack_probe && !symbol_is_defined(unit, "__chkstk")) {
+        sb_add(out, "EXTERN __chkstk:PROC\n");
+    }
 
+    for (function = module->functions; function != NULL; function = function->next) {
+        if (!function->is_static) emit_masm_alias(&aliases, function->name, 1);
+    }
     for (object = unit->globals; object != NULL; object = object->next) {
         Obj *earlier;
         int already = 0;
+        if (object->kind == OBJ_GLOBAL && object->is_definition && !object->is_static) {
+            emit_masm_alias(&aliases, object->name, 1);
+        }
         if (object->name == NULL || object->is_definition) continue;
+        if (backend.needs_stack_probe && strcmp(object->name, "__chkstk") == 0) continue;
         if (symbol_is_defined(unit, object->name)) continue;
         for (earlier = unit->globals; earlier != object; earlier = earlier->next) {
             if (earlier->name != NULL && strcmp(earlier->name, object->name) == 0) already = 1;
@@ -1796,11 +2921,19 @@ int x64_generate(IrModule *module, TranslationUnit *unit, Diagnostics *diagnosti
         if (already) continue;
         if (object->kind == OBJ_FUNCTION) {
             sb_addf(out, "EXTERN %s:PROC\n", masm_symbol(object->name));
+            emit_masm_alias(&aliases, object->name, 0);
         } else if (object->kind == OBJ_GLOBAL) {
             sb_addf(out, "EXTERN %s:BYTE\n", masm_symbol(object->name));
+            emit_masm_alias(&aliases, object->name, 0);
         }
     }
     sb_add(out, "\n");
+    if (aliases.count != 0) {
+        sb_add(out, ".drectve SEGMENT INFO\n");
+        sb_addn(out, aliases.data, aliases.count);
+        sb_add(out, ".drectve ENDS\n\n");
+    }
+    sb_free(&aliases);
 
     backend.out = out;
     emit_data(&backend, unit);
@@ -1819,7 +2952,9 @@ int x64_generate(IrModule *module, TranslationUnit *unit, Diagnostics *diagnosti
 
     sb_add(out, "_TEXT SEGMENT\n");
     for (function = module->functions; function != NULL; function = function->next) {
-        if (!function->is_static) sb_addf(out, "PUBLIC %s\n", masm_symbol(function->name));
+        if (!function->is_static) {
+            sb_addf(out, "PUBLIC %s\n", masm_symbol(function->name));
+        }
     }
     sb_addn(out, body.data != NULL ? body.data : "", body.count);
     sb_add(out, "_TEXT ENDS\n\nEND\n");

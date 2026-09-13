@@ -1,9 +1,11 @@
 /* x86-64 backend for the Windows x64 ABI.
 
    The backend works directly on the SSA IR: phis are resolved into parallel
-   copies on split edges, live intervals are built over a linear block layout,
-   registers are assigned with a clobber-aware linear scan, and MASM compatible
-   Intel assembly is emitted for ml64. */
+   copies on split edges, address expressions are selected into memory operands
+   and LEAs, and live intervals track the selected operands over a linear block
+   layout. Registers are assigned with a clobber-aware linear scan that coalesces
+   dying two-address operands, and MASM compatible Intel assembly is emitted
+   for ml64. */
 #ifndef DDC_X64_H
 #define DDC_X64_H
 
@@ -18,5 +20,7 @@ typedef struct {
 
 /* Generates assembly for the module and appends it to `out`. */
 int x64_generate(IrModule *module, TranslationUnit *unit, Diagnostics *diagnostics, StrBuf *out);
+/* Experimental direct COFF path. Unsupported IR is diagnosed, never routed to MASM. */
+int x64_generate_object(IrModule *module, TranslationUnit *unit, Diagnostics *diagnostics, StrBuf *out);
 
 #endif

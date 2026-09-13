@@ -5,14 +5,23 @@
 #include "lower.h"
 #include "opt.h"
 #include "parse.h"
+#include "pp.h"
 #include "type.h"
 #include "util.h"
+#include "x64.h"
 
 #include <stdio.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int checks_run = 0;
 static int checks_failed = 0;
+
+int run_coff_tests(void);
+int run_x64_encode_tests(void);
+int run_pp_directive_tests(void);
+int run_conformance_tests(void);
 
 static void check(int condition, const char *what, const char *file, int line) {
     checks_run += 1;
@@ -30,21 +39,30 @@ typedef struct {
     Diagnostics diagnostics;
     TokenStream tokens;
     TranslationUnit unit;
+    LangOptions options;
 } Fixture;
 
-static void fixture_init(Fixture *fixture, const char *source) {
+static void fixture_init_std(Fixture *fixture, const char *source, LangStandard standard) {
     size_t length = strlen(source);
     char *copy = (char *)xmalloc(length + 1);
     memcpy(copy, source, length + 1);
     arena_init(&fixture->arena);
+    lang_options_defaults(&fixture->options);
+    fixture->options.standard = standard;
     source_file_init(&fixture->file, "test.c", copy, length);
     diag_init(&fixture->diagnostics, &fixture->file);
     memset(&fixture->unit, 0, sizeof(fixture->unit));
-    lex_file(&fixture->file, &fixture->diagnostics, &fixture->arena, &fixture->tokens);
+    lex_file(&fixture->file, &fixture->diagnostics, &fixture->arena, &fixture->options,
+             &fixture->tokens);
+}
+
+static void fixture_init(Fixture *fixture, const char *source) {
+    fixture_init_std(fixture, source, LANG_C23);
 }
 
 static void fixture_free(Fixture *fixture) {
     free(fixture->tokens.tokens);
+    diag_free(&fixture->diagnostics);
     source_file_free(&fixture->file);
     arena_free(&fixture->arena);
 }
@@ -109,7 +127,7 @@ static void test_parse_function(void) {
     Fixture fixture;
     Obj *function;
     fixture_init(&fixture, "int add(int a, int b) { return a + b; }");
-    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.unit);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options, &fixture.unit);
     CHECK(fixture.diagnostics.error_count == 0);
     function = find_object(&fixture.unit, "add");
     CHECK(function != NULL);
@@ -132,7 +150,7 @@ static void test_type_layout(void) {
                  "struct Point origin;\n"
                  "union Small { int a; char b[7]; };\n"
                  "union Small small;\n");
-    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.unit);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options, &fixture.unit);
     CHECK(fixture.diagnostics.error_count == 0);
     object = find_object(&fixture.unit, "origin");
     CHECK(object != NULL);
@@ -156,7 +174,7 @@ static void test_pointer_arithmetic_scaling(void) {
     Obj *function;
     Node *statement;
     fixture_init(&fixture, "int at(int *p, int i) { return p[i]; }");
-    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.unit);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options, &fixture.unit);
     CHECK(fixture.diagnostics.error_count == 0);
     function = find_object(&fixture.unit, "at");
     CHECK(function != NULL);
@@ -177,7 +195,7 @@ static void test_global_initialiser_image(void) {
     Fixture fixture;
     Obj *object;
     fixture_init(&fixture, "int table[4] = {1, 2, 3, 4};\nchar text[8] = \"hi\";\n");
-    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.unit);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options, &fixture.unit);
     CHECK(fixture.diagnostics.error_count == 0);
     object = find_object(&fixture.unit, "table");
     CHECK(object != NULL);
@@ -207,7 +225,7 @@ static void test_typedef_and_enum(void) {
                  "enum Colour { Red, Green = 4, Blue };\n"
                  "u64 mask;\n"
                  "int blue = Blue;\n");
-    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.unit);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options, &fixture.unit);
     CHECK(fixture.diagnostics.error_count == 0);
     object = find_object(&fixture.unit, "mask");
     CHECK(object != NULL && object->type->kind == TY_ULLONG);
@@ -223,7 +241,7 @@ static void test_declarator_shapes(void) {
                  "int (*callback)(int, char *);\n"
                  "char *names[3];\n"
                  "int matrix[2][3];\n");
-    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.unit);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options, &fixture.unit);
     CHECK(fixture.diagnostics.error_count == 0);
     object = find_object(&fixture.unit, "callback");
     CHECK(object != NULL);
@@ -306,7 +324,8 @@ static IrFunc *pipeline_run(Pipeline *pipeline, const char *source, int level) {
     OptOptions options;
     fixture_init(&pipeline->fixture, source);
     parse_translation_unit(&pipeline->fixture.tokens, &pipeline->fixture.diagnostics,
-                           &pipeline->fixture.arena, &pipeline->fixture.unit);
+                           &pipeline->fixture.arena, &pipeline->fixture.options,
+                           &pipeline->fixture.unit);
     lower_translation_unit(&pipeline->fixture.unit, &pipeline->fixture.diagnostics,
                            &pipeline->fixture.arena, &pipeline->module);
     opt_defaults(&options, level);
@@ -407,6 +426,2289 @@ static void test_optimiser_reduces_cost(void) {
     fixture_free(&pipeline.fixture);
 }
 
+static void check_assembly(const char *source, int level, const char *required,
+                           const char *forbidden) {
+    Pipeline pipeline;
+    StrBuf assembly;
+    pipeline_run(&pipeline, source, level);
+    sb_init(&assembly);
+    CHECK(pipeline.fixture.diagnostics.error_count == 0);
+    CHECK(x64_generate(&pipeline.module, &pipeline.fixture.unit,
+                       &pipeline.fixture.diagnostics, &assembly));
+    check(strstr(assembly.data, required) != NULL, required, __FILE__, __LINE__);
+    if (forbidden != NULL) {
+        check(strstr(assembly.data, forbidden) == NULL, forbidden, __FILE__, __LINE__);
+    }
+    sb_free(&assembly);
+    fixture_free(&pipeline.fixture);
+}
+
+static void test_address_selection(void) {
+    int level;
+    for (level = 0; level <= 2; level += 2) {
+        check_assembly("int f(int *p, long long i) { return p[i]; }",
+                               level, "*4", "    shl ");
+        check_assembly("short f(short *p, long long i) { return p[i]; }",
+                               level, "*2", "    imul ");
+        check_assembly("double f(double *p, long long i) { return p[i]; }",
+                               level, "*8", "    shl ");
+        check_assembly("void f(float *p, long long i, float v) { p[i] = v; }",
+                               level, "*4", "    imul ");
+        check_assembly("void f(int *p, long long i) { p[i] = 123; }",
+                               level, "], 123", "    shl ");
+        check_assembly("int f(int *p, int i) { return p[i]; }",
+                               level, "    movsxd ", "    shl ");
+        check_assembly("long long f(long long x, long long y) { return x + y * 8; }",
+                               level, "    lea ", "    shl ");
+        check_assembly("int f(int *p, unsigned int i) { return p[i * 4u]; }",
+                               level, "*4", NULL);
+    }
+}
+
+static void test_global_relocation_emission(void) {
+    int level;
+    for (level = 0; level <= 2; level += 2) {
+        check_assembly("int table[4] = {1, 2, 3, 4};"
+                       "struct R { int tag; int *first; int *second; char tail; };"
+                       "struct R r = {23, table + 1, table + 2, 7};",
+                       level,
+                       "r LABEL BYTE\n"
+                       "    DB 017H, 000H, 000H, 000H, 000H, 000H, 000H, 000H\n"
+                       "    DQ table + 4\n"
+                       "    DQ table + 8\n"
+                       "    DB 007H, 000H, 000H, 000H, 000H, 000H, 000H, 000H\n",
+                       NULL);
+    }
+}
+
+static void test_address_displacements(void) {
+    Fixture fixture;
+    IrModule module;
+    IrFunc *function;
+    StrBuf assembly;
+    int block;
+    int base;
+    int index;
+    int scale;
+    int scaled;
+    int address;
+    int load;
+    fixture_init(&fixture, "");
+    ir_module_init(&module, &fixture.arena);
+    function = ir_func_new(&module, "address_test", IRT_I32, 2);
+    block = ir_block_new(function, "entry");
+    base = ir_emit(function, block, IR_ARG, IRT_I64, IR_NONE, IR_NONE, IR_NONE);
+    index = ir_emit(function, block, IR_ARG, IRT_I64, IR_NONE, IR_NONE, IR_NONE);
+    function->insts[index].imm = 1;
+    scale = ir_emit_const(function, block, IRT_I64, 4);
+    scaled = ir_emit(function, block, IR_MUL, IRT_I64, index, scale, IR_NONE);
+    address = ir_emit(function, block, IR_ADD, IRT_I64, base, scaled, IR_NONE);
+    load = ir_emit_load(function, block, IRT_I32, address, -24);
+    ir_emit_return(function, block, load);
+    sb_init(&assembly);
+    CHECK(x64_generate(&module, &fixture.unit, &fixture.diagnostics, &assembly));
+    CHECK(strstr(assembly.data, "*4-24]") != NULL);
+    CHECK(strstr(assembly.data, "    imul ") == NULL);
+    CHECK(strstr(assembly.data, "    add ") == NULL);
+    sb_free(&assembly);
+    fixture_free(&fixture);
+
+    check_assembly("long long f(long long x) { return x + 2147483648LL; }",
+                           0, "2147483648", "+2147483648]");
+    check_assembly("long long f(long long x) { return x - 2147483648LL; }",
+                           0, "2147483648", NULL);
+    check_assembly("unsigned long long f(unsigned int x) { return x * 4u; }",
+                           0, "    imul ", "    lea ");
+    check_assembly("unsigned long long f(unsigned int x) { return x * 4u; }",
+                           2, "    shl ", "    lea ");
+    check_assembly("char f(char *p) { return p[2147483647LL]; }",
+                           2, "+2147483647]", NULL);
+    check_assembly("char f(char *p) { return p[-2147483648LL]; }",
+                           2, "-2147483648]", NULL);
+    check_assembly("char f(char *p) { return p[2147483648LL]; }",
+                           2, "2147483648", "+2147483648]");
+    check_assembly("int f(int *p, long long i) { return (p + i)[6]; }",
+                           2, "*4+24]", "    shl ");
+    check_assembly("int f(int *p, long long i) { return (p + i)[-6]; }",
+                           2, "*4-24]", "    shl ");
+    check_assembly("char f(char *p, long long i) { return p[i * 16]; }",
+                           2, "    shl ", "*16");
+    check_assembly("char f(char *p, long long i) { return p[i * 12]; }",
+                           0, "    imul ", "*12");
+}
+
+static void test_address_spills(void) {
+    const char *source =
+        "long long f(int *p, long long i, int v,"
+        " long long a, long long b, long long c, long long d,"
+        " long long e, long long f, long long g, long long h,"
+        " long long j, long long k, long long l, long long m) {"
+        " long long total = a + b + c + d + e + f + g + h + j + k + l + m;"
+        " p[i] = v; p[i + 1] = v + 1; return p[i] + p[i + 1] + total; }";
+    /* At O0 the sum stays before the stores, forcing all three operands to
+       spill. O2 can sink the sum and avoid this particular pressure pattern. */
+    check_assembly(source, 0, "lea r10, [r10+r11*4", NULL);
+    check_assembly(source, 0, "mov DWORD PTR [r10], r11d", NULL);
+}
+
+static void test_register_coalescing(void) {
+    check_assembly("int f(int x, int y) { return x + y; }", 0,
+                           "add eax, ecx", "mov edx, eax");
+    check_assembly("int f(int x, int y) { int t = x + y; return t - x; }", 0,
+                           "add ecx, eax", "mov edx, eax");
+    check_assembly("int f(int x, int y) { int t = x - y; return t + x; }", 0,
+                           "mov edx, eax\n    sub edx, ecx", "sub ecx, eax");
+    check_assembly("int f(int x, int y) { return (x + y) * 7; }", 0,
+                           "imul eax, eax, 7", "mov edx, eax");
+    check_assembly("int f(int x, int y) { return x * y; }", 0,
+                           "imul eax, ecx", "mov edx, eax");
+    check_assembly("int f(int x, int y) { int t = x * y; return t - x; }", 0,
+                           "imul ecx, eax", "mov edx, eax");
+    check_assembly("int f(int x) { return -x; }", 0, "neg eax", "mov ecx, eax");
+    check_assembly("int f(int x) { return ~x; }", 0, "not eax", "mov ecx, eax");
+    check_assembly("int f(int x) { return x << 3; }", 0, "shl eax, 3", "mov ecx, eax");
+    check_assembly("int f(int x, int n) { return x >> n; }", 0,
+                           "sar eax, cl", "mov edx, eax");
+    check_assembly("double f(double x, double y) { return (x - y) / y; }", 0,
+                           "subsd xmm0, xmm1\n    divsd xmm0, xmm1", "movaps");
+    check_assembly("float f(float x, float y) { return (x + y) * y; }", 0,
+                           "addss xmm0, xmm1\n    mulss xmm0, xmm1", "movaps");
+    check_assembly("double f(double x, double y) { double t = x - y; return t + x; }", 0,
+                           "movaps xmm2, xmm0\n    subsd xmm2, xmm1", NULL);
+    check_assembly("double f(double x) { return -x; }", 0,
+                           "xorpd xmm0, xmm5", "movaps");
+    check_assembly("int f(int x) { return x * x; }", 0,
+                   "imul eax, eax", "mov ecx, eax");
+    check_assembly("int f(int x, int y) { return y << x; }", 0,
+                   "shl r10d, cl\n    mov ecx, r10d", NULL);
+    check_assembly("int f(int x, int y, int z) { int t = x + y; return t + z / y + z % y; }", 0,
+                   "add r9d, ecx", "add eax, ecx");
+    check_assembly("int f(int x, int y, int z) { int t = y + z; return t + (x << (z & 7)); }", 0,
+                   "add r8d, edx", "add ecx, edx");
+    check_assembly("int identity(int x); int f(int x, int y) { int t = x + y; return t + identity(y); }", 0,
+                   "add ebx, ecx", "add eax, ecx");
+    check_assembly("int identity(int x); double f(double x, double y) {"
+                   " double t = x + y; int v = identity(5); return t * v; }", 0,
+                   "addsd xmm6, xmm1", "addsd xmm0, xmm1");
+}
+
+static void test_direct_coff_scope(void) {
+    const char *sources[] = {
+        "struct P { int x; }; void f(struct P *p, struct P *q) { *p = *q; }",
+        "struct P { double x; }; void f(struct P *p, struct P *q) { *p = *q; }",
+        "double f(int x, ...) { return 1.0; }",
+        "double f(int x) { double a[1024]; a[x] = 3.0; return a[x]; }",
+        "int f(int x, ...) { return x; }",
+        "int f(int x) { int a[2048]; a[x] = 3; return a[x]; }"
+    };
+    const int accepted[] = {1, 1, 0, 1, 0, 1};
+    int index;
+    for (index = 0; index < 6; index += 1) {
+        Pipeline pipeline;
+        StrBuf object;
+        pipeline_run(&pipeline, sources[index], 0);
+        sb_init(&object);
+        CHECK(x64_generate_object(&pipeline.module, &pipeline.fixture.unit,
+                                  &pipeline.fixture.diagnostics, &object) == accepted[index]);
+        CHECK((pipeline.fixture.diagnostics.error_count == 0) == accepted[index]);
+        CHECK((object.count != 0) == accepted[index]);
+        sb_free(&object);
+        fixture_free(&pipeline.fixture);
+    }
+}
+
+static IrFunc *select_fixture(Pipeline *pipeline, IrType condition_type, IrType value_type) {
+    IrFunc *function;
+    int block;
+    int arguments[3];
+    int index;
+    int result;
+    fixture_init(&pipeline->fixture, "");
+    ir_module_init(&pipeline->module, &pipeline->fixture.arena);
+    function = ir_func_new(&pipeline->module, "select_test", value_type, 3);
+    block = ir_block_new(function, "entry");
+    for (index = 0; index < 3; index += 1) {
+        IrType type = index == 0 ? condition_type : value_type;
+        function->param_types[index] = type;
+        arguments[index] = ir_emit(function, block, IR_ARG, type, IR_NONE, IR_NONE, IR_NONE);
+        function->insts[arguments[index]].imm = index;
+    }
+    result = ir_emit(function, block, IR_SELECT, value_type,
+                     arguments[0], arguments[1], arguments[2]);
+    ir_emit_return(function, block, result);
+    return function;
+}
+
+static void test_select_types(void) {
+    int condition_type;
+    int value_type;
+    int direct;
+    for (condition_type = IRT_I8; condition_type <= IRT_I64; condition_type += 1) {
+        for (value_type = IRT_I8; value_type < IRT_TYPE_COUNT; value_type += 1) {
+            for (direct = 0; direct <= 1; direct += 1) {
+                Pipeline pipeline;
+                StrBuf output;
+                const char *message = NULL;
+                IrFunc *function = select_fixture(&pipeline, (IrType)condition_type, (IrType)value_type);
+                ir_analyze(function);
+                CHECK(ir_verify(function, &message));
+                sb_init(&output);
+                CHECK(direct ? x64_generate_object(&pipeline.module, &pipeline.fixture.unit,
+                                                   &pipeline.fixture.diagnostics, &output)
+                             : x64_generate(&pipeline.module, &pipeline.fixture.unit,
+                                            &pipeline.fixture.diagnostics, &output));
+                CHECK(pipeline.fixture.diagnostics.error_count == 0);
+                CHECK(output.count != 0);
+                CHECK(count_op(function, IR_SELECT) == 1);
+                if (!direct) {
+                    CHECK(strstr(output.data, "je __ddc_local") != NULL);
+                    CHECK(strstr(output.data, "cmovne") == NULL);
+                }
+                sb_free(&output);
+                fixture_free(&pipeline.fixture);
+            }
+        }
+    }
+}
+
+static void test_select_optimisation(void) {
+    int condition;
+    for (condition = 0; condition < 3; condition += 1) {
+        Pipeline pipeline;
+        OptOptions options;
+        OptStats stats;
+        const char *message = NULL;
+        IrFunc *function = select_fixture(&pipeline, IRT_I64, IRT_F64);
+        int chosen = condition == 0 ? 2 : 1;
+        function->insts[0].op = IR_CONST;
+        function->insts[0].imm = condition == 2 ? 0x100000000LL : condition;
+        opt_defaults(&options, 2);
+        memset(&stats, 0, sizeof(stats));
+        opt_function(function, &options, &stats);
+        CHECK(ir_verify(function, &message));
+        CHECK(count_op(function, IR_SELECT) == 0);
+        CHECK(function->insts[4].arg0 == chosen);
+        fixture_free(&pipeline.fixture);
+    }
+}
+
+static void test_direct_ir_rejections(void) {
+    int scenario;
+    for (scenario = 0; scenario < 8; scenario += 1) {
+        Pipeline pipeline;
+        StrBuf output;
+        IrFunc *function = select_fixture(&pipeline, IRT_I32, IRT_I64);
+        IrInst *select = &function->insts[3];
+        switch (scenario) {
+        case 0: select->type = IRT_VOID; break;
+        case 1: function->insts[0].type = IRT_F32; break;
+        case 2: function->insts[1].type = IRT_I32; break;
+        case 3: function->insts[2].type = IRT_F64; break;
+        case 4: select->arg0 = IR_NONE; break;
+        case 5: select->arg2 = IR_NONE; break;
+        case 6:
+            select->op = IR_BITCAST;
+            select->arg1 = IR_NONE;
+            select->arg2 = IR_NONE;
+            break;
+        case 7: select->op = IR_OP_COUNT; break;
+        }
+        sb_init(&output);
+        CHECK(!x64_generate_object(&pipeline.module, &pipeline.fixture.unit,
+                                   &pipeline.fixture.diagnostics, &output));
+        CHECK(pipeline.fixture.diagnostics.error_count > 0);
+        CHECK(output.count == 0);
+        sb_free(&output);
+        fixture_free(&pipeline.fixture);
+    }
+}
+
+static void test_memory_and_frames(void) {
+    Pipeline pipeline;
+    StrBuf output;
+    IrFunc *function;
+    int id;
+    int size;
+    check_assembly("int f(int x) { volatile char a[4096]; a[0] = x; return a[0]; }", 0,
+                   "call __chkstk", NULL);
+    check_assembly("int f(int x) { volatile char a[4080]; a[0] = x; return a[0]; }", 0,
+                   "sub rsp, 4080", "__chkstk");
+    function = pipeline_run(&pipeline, "int f(int x) { int a[8] = {x}; return a[7]; }", 0);
+    CHECK(count_op(function, IR_MEMSET) == 1);
+    fixture_free(&pipeline.fixture);
+    for (size = 0; size <= 37; size += 37) {
+        function = pipeline_run(&pipeline, "int f(char *p, int c) { p[0] = c; return c; }", 0);
+        for (id = 0; id < function->inst_count; id++) {
+            if (function->insts[id].op != IR_STORE) continue;
+            function->insts[id].op = IR_MEMSET;
+            function->insts[id].type = IRT_VOID;
+            function->insts[id].imm = size;
+        }
+        sb_init(&output);
+        CHECK(x64_generate_object(&pipeline.module, &pipeline.fixture.unit, &pipeline.fixture.diagnostics, &output));
+        CHECK(output.count != 0);
+        sb_free(&output);
+        fixture_free(&pipeline.fixture);
+    }
+    function = pipeline_run(&pipeline, "int f(void) { return 1; }", 0);
+    ir_slot_new(function, INT_MAX, 16, "oversized");
+    sb_init(&output);
+    CHECK(!x64_generate_object(&pipeline.module, &pipeline.fixture.unit, &pipeline.fixture.diagnostics, &output));
+    CHECK(pipeline.fixture.diagnostics.error_count > 0);
+    CHECK(output.count == 0);
+    sb_free(&output);
+    fixture_free(&pipeline.fixture);
+}
+
+static void test_float_boolean_conversion(void) {
+    Pipeline pipeline;
+    IrFunc *function = pipeline_run(&pipeline, "_Bool f(double x) { return (_Bool)x; }", 0);
+    CHECK(pipeline.fixture.diagnostics.error_count == 0);
+    CHECK(count_op(function, IR_FNE) == 1);
+    CHECK(count_op(function, IR_FPTOUI) == 0);
+    fixture_free(&pipeline.fixture);
+}
+
+static void test_diagnostic_accumulation(void) {
+    Fixture fixture;
+    fixture_init(&fixture, "int a;\nint b;\nint c;\n");
+    /* Reported out of order to prove the flush sorts rather than the caller. */
+    diag_error(&fixture.diagnostics, "ddc.test.third", 14, "third");
+    diag_error(&fixture.diagnostics, "ddc.test.first", 0, "first");
+    diag_warning(&fixture.diagnostics, "ddc.test.second", "testing", 7, "second");
+    CHECK(fixture.diagnostics.error_count == 2);
+    CHECK(fixture.diagnostics.warning_count == 1);
+    CHECK(fixture.diagnostics.count == 3);
+    /* Nothing renders until the flush, so the list is still intact. */
+    CHECK(fixture.diagnostics.first != NULL);
+    CHECK(strcmp(fixture.diagnostics.first->message, "third") == 0);
+    CHECK(fixture.diagnostics.first->severity == DIAG_ERROR);
+    CHECK(strcmp(fixture.diagnostics.first->code, "ddc.test.third") == 0);
+    fixture_free(&fixture);
+}
+
+static void test_diagnostic_ordering(void) {
+    Fixture fixture;
+    Diagnostic *ordered[4];
+    Diagnostic *walk;
+    int index = 0;
+    fixture_init(&fixture, "int a;\nint b;\nint c;\n");
+    diag_error(&fixture.diagnostics, "ddc.test.c", 14, "c");
+    diag_error(&fixture.diagnostics, "ddc.test.no-location", -1, "no location");
+    diag_error(&fixture.diagnostics, "ddc.test.a", 0, "a");
+    diag_error(&fixture.diagnostics, "ddc.test.b", 7, "b");
+    CHECK(fixture.diagnostics.count == 4);
+    for (walk = fixture.diagnostics.first; walk != NULL && index < 4; walk = walk->next) {
+        ordered[index] = walk;
+        index += 1;
+    }
+    /* Emission order is preserved in the list; sorting happens at render time. */
+    CHECK(index == 4);
+    CHECK(ordered[0]->sequence < ordered[1]->sequence);
+    CHECK(ordered[1]->span.start < 0);
+    fixture_free(&fixture);
+}
+
+static void test_diagnostic_spans_and_labels(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    fixture_init(&fixture, "int shift = 1 << 34;\n");
+    diagnostic = diag_report(&fixture.diagnostics, DIAG_ERROR, "ddc.ub.shift-width", "ub",
+                             diag_span(12, 19), "shift count %d is not less than the width", 34);
+    CHECK(diagnostic != NULL);
+    if (diagnostic != NULL) {
+        diag_label(&fixture.diagnostics, diagnostic, diag_span(17, 19), "always %d here", 34);
+        diag_attach_note(&fixture.diagnostics, diagnostic, diag_span(-1, -1),
+                         "shifting by more than the operand width is undefined");
+        CHECK(diagnostic->span.start == 12 && diagnostic->span.end == 19);
+        CHECK(strcmp(diagnostic->code, "ddc.ub.shift-width") == 0);
+        CHECK(diagnostic->group != NULL && strcmp(diagnostic->group, "ub") == 0);
+        CHECK(diagnostic->labels != NULL);
+        CHECK(strcmp(diagnostic->labels->message, "always 34 here") == 0);
+        CHECK(diagnostic->labels->next == NULL);
+        CHECK(diagnostic->notes != NULL);
+        CHECK(diagnostic->notes->severity == DIAG_NOTE);
+    }
+    /* A label must not be counted as a separate diagnostic. */
+    CHECK(fixture.diagnostics.count == 1);
+    CHECK(fixture.diagnostics.error_count == 1);
+    fixture_free(&fixture);
+}
+
+/* Renders the accumulated diagnostics through a temporary file so both output
+   formats can be checked against the schema in docs/diagnostics.md. */
+static char *render_diagnostics(Diagnostics *diagnostics, DiagFormat format) {
+    const char *path = "unit_diag_render.tmp";
+    FILE *stream = fopen(path, "wb");
+    char *buffer;
+    long size;
+    if (stream == NULL) return NULL;
+    diag_set_format(diagnostics, format);
+    diag_flush(diagnostics, stream);
+    fclose(stream);
+    stream = fopen(path, "rb");
+    if (stream == NULL) return NULL;
+    fseek(stream, 0, SEEK_END);
+    size = ftell(stream);
+    fseek(stream, 0, SEEK_SET);
+    if (size < 0) size = 0;
+    buffer = (char *)xmalloc((size_t)size + 1);
+    buffer[fread(buffer, 1, (size_t)size, stream)] = '\0';
+    fclose(stream);
+    remove(path);
+    return buffer;
+}
+
+static Diagnostic *find_diagnostic(Diagnostics *diagnostics, const char *code) {
+    Diagnostic *walk;
+    for (walk = diagnostics->first; walk != NULL; walk = walk->next) {
+        if (strcmp(walk->code, code) == 0) return walk;
+    }
+    return NULL;
+}
+
+static void test_diagnostic_fixes(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    DiagFix *fix;
+    fixture_init(&fixture, "int a = 1\n");
+    diagnostic = diag_report(&fixture.diagnostics, DIAG_ERROR, "ddc.parse.expected-token", NULL,
+                             diag_point(8), "expected ';'");
+    fix = diag_fix(&fixture.diagnostics, diagnostic, "insert the missing '%s'", ";");
+    CHECK(fix != NULL);
+    diag_fix_insert(&fixture.diagnostics, fix, 9, ";");
+    /* An edit with no location could not be applied, so it is dropped. */
+    diag_fix_insert(&fixture.diagnostics, fix, -1, ";");
+    if (fix != NULL) {
+        CHECK(strcmp(fix->description, "insert the missing ';'") == 0);
+        CHECK(fix->edits != NULL && fix->edits->next == NULL);
+        if (fix->edits != NULL) {
+            CHECK(fix->edits->span.start == 9 && fix->edits->span.end == 9);
+            CHECK(strcmp(fix->edits->replacement, ";") == 0);
+        }
+    }
+
+    /* Several fixes on one diagnostic are alternatives, and a removal is an
+       edit with an empty replacement. */
+    fix = diag_fix(&fixture.diagnostics, diagnostic, "remove the initialiser");
+    diag_fix_remove(&fixture.diagnostics, fix, diag_span(6, 9));
+    CHECK(diagnostic != NULL && diagnostic->fixes != NULL && diagnostic->fixes->next == fix);
+    if (fix != NULL && fix->edits != NULL) {
+        CHECK(fix->edits->span.start == 6 && fix->edits->span.end == 9);
+        CHECK(fix->edits->replacement[0] == '\0');
+    }
+
+    /* A fix is not a diagnostic of its own. */
+    CHECK(fixture.diagnostics.count == 1);
+
+    /* A suppressed diagnostic yields no fix, and the edit calls stay safe. */
+    diag_set_group(&fixture.diagnostics, "alpha", DIAG_GROUP_IGNORED);
+    diagnostic = diag_report(&fixture.diagnostics, DIAG_WARNING, "ddc.test.w", "alpha",
+                             diag_point(0), "suppressed");
+    CHECK(diagnostic == NULL);
+    fix = diag_fix(&fixture.diagnostics, diagnostic, "never offered");
+    CHECK(fix == NULL);
+    diag_fix_insert(&fixture.diagnostics, fix, 0, ";");
+    diag_fix_replace(&fixture.diagnostics, fix, diag_span(0, 1), "x");
+    diag_fix_remove(&fixture.diagnostics, fix, diag_span(0, 1));
+    CHECK(fixture.diagnostics.count == 1);
+    fixture_free(&fixture);
+}
+
+static void test_diagnostic_fix_rendering(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    char *rendered;
+    fixture_init(&fixture, "int a = 1\n");
+
+    diagnostic = diag_report(&fixture.diagnostics, DIAG_ERROR, "ddc.parse.expected-token", NULL,
+                             diag_point(8), "expected ';' but found 'end of file'");
+    diag_fix_insert(&fixture.diagnostics,
+                    diag_fix(&fixture.diagnostics, diagnostic, "insert the missing ';'"), 9, ";");
+    rendered = render_diagnostics(&fixture.diagnostics, DIAG_FORMAT_TEXT);
+    CHECK(rendered != NULL);
+    if (rendered != NULL) {
+        CHECK(strstr(rendered, "help: insert the missing ';'") != NULL);
+        CHECK(strstr(rendered, "test.c(1,10): insert \";\"") != NULL);
+        free(rendered);
+    }
+
+    /* The flush emptied the list, so the JSON form is raised again. */
+    diagnostic = diag_report(&fixture.diagnostics, DIAG_ERROR, "ddc.parse.expected-token", NULL,
+                             diag_point(8), "expected ';' but found 'end of file'");
+    diag_fix_insert(&fixture.diagnostics,
+                    diag_fix(&fixture.diagnostics, diagnostic, "insert the missing ';'"), 9, ";");
+    rendered = render_diagnostics(&fixture.diagnostics, DIAG_FORMAT_JSON);
+    CHECK(rendered != NULL);
+    if (rendered != NULL) {
+        CHECK(strstr(rendered, "\"fixes\":[{\"description\":\"insert the missing ';'\"") != NULL);
+        CHECK(strstr(rendered, "\"start\":{\"line\":1,\"column\":10,\"offset\":9}") != NULL);
+        CHECK(strstr(rendered, "\"replacement\":\";\"") != NULL);
+        free(rendered);
+    }
+
+    /* A diagnostic without a fix still publishes the field. */
+    diag_error(&fixture.diagnostics, "ddc.test.plain", 0, "plain");
+    rendered = render_diagnostics(&fixture.diagnostics, DIAG_FORMAT_JSON);
+    CHECK(rendered != NULL);
+    if (rendered != NULL) {
+        CHECK(strstr(rendered, "\"fixes\":[]") != NULL);
+        free(rendered);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_parse_suggests_missing_semicolon(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    fixture_init(&fixture, "int f(void) { int a = 1\n    return a; }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.parse.expected-token");
+    CHECK(diagnostic != NULL);
+    if (diagnostic != NULL && diagnostic->fixes != NULL) {
+        DiagEdit *edit = diagnostic->fixes->edits;
+        CHECK(edit != NULL);
+        if (edit != NULL) {
+            /* The ';' belongs after the '1', not in front of the 'return'. */
+            CHECK(edit->span.start == 23 && edit->span.end == 23);
+            CHECK(strcmp(edit->replacement, ";") == 0);
+        }
+    } else {
+        CHECK(0);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_parse_suggests_the_other_member_operator(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    fixture_init(&fixture,
+                 "struct P { int x; };\nint f(struct P *p, struct P q) { return p.x + q->x; }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.type.member-on-non-record");
+    CHECK(diagnostic != NULL && diagnostic->fixes != NULL);
+    if (diagnostic != NULL && diagnostic->fixes != NULL && diagnostic->fixes->edits != NULL) {
+        DiagEdit *edit = diagnostic->fixes->edits;
+        CHECK(strcmp(edit->replacement, "->") == 0);
+        CHECK(edit->span.end - edit->span.start == 1);
+    }
+
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.type.arrow-on-non-pointer");
+    CHECK(diagnostic != NULL && diagnostic->fixes != NULL);
+    if (diagnostic != NULL && diagnostic->fixes != NULL && diagnostic->fixes->edits != NULL) {
+        DiagEdit *edit = diagnostic->fixes->edits;
+        CHECK(strcmp(edit->replacement, ".") == 0);
+        CHECK(edit->span.end - edit->span.start == 2);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_parse_offers_no_fix_for_an_unknown_member(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    /* Swapping the operator would not help: the member does not exist. */
+    fixture_init(&fixture, "struct P { int x; };\nint f(struct P *p) { return p.y; }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.type.member-on-non-record");
+    CHECK(diagnostic != NULL);
+    if (diagnostic != NULL) CHECK(diagnostic->fixes == NULL);
+    fixture_free(&fixture);
+}
+
+static void test_diagnostic_error_limit(void) {
+    Fixture fixture;
+    Diagnostic *walk;
+    Diagnostic *last = NULL;
+    int index;
+    fixture_init(&fixture, "int a;\n");
+    for (index = 0; index < fixture.diagnostics.max_errors + 5; index += 1) {
+        diag_error(&fixture.diagnostics, "ddc.test.limit", 0, "error %d", index);
+    }
+    /* The limit is reported once and then further errors are dropped. */
+    CHECK(fixture.diagnostics.error_count == fixture.diagnostics.max_errors + 1);
+    CHECK(fixture.diagnostics.count == fixture.diagnostics.max_errors + 1);
+    for (walk = fixture.diagnostics.first; walk != NULL; walk = walk->next) last = walk;
+    CHECK(last != NULL);
+    if (last != NULL) {
+        CHECK(strcmp(last->message, "too many errors, stopping") == 0);
+        CHECK(last->span.start < 0);
+        CHECK(strcmp(last->code, "ddc.too-many-errors") == 0);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_diagnostic_flush_clears(void) {
+    Fixture fixture;
+    FILE *sink = fopen("NUL", "w");
+    fixture_init(&fixture, "int a;\n");
+    diag_error(&fixture.diagnostics, "ddc.test.escape", 0,
+               "quoted \"text\" and a backslash \\");
+    CHECK(fixture.diagnostics.count == 1);
+    if (sink != NULL) {
+        diag_set_format(&fixture.diagnostics, DIAG_FORMAT_JSON);
+        diag_flush(&fixture.diagnostics, sink);
+        fclose(sink);
+        /* Flushing empties the list so a second flush is a no-op. */
+        CHECK(fixture.diagnostics.count == 0);
+        CHECK(fixture.diagnostics.first == NULL);
+        /* Counts survive the flush; the driver reports them as the exit status. */
+        CHECK(fixture.diagnostics.error_count == 1);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_diagnostic_warning_groups(void) {
+    Fixture fixture;
+    fixture_init(&fixture, "int a;\n");
+
+    /* An unconfigured group keeps the severity it was raised with. */
+    diag_warning(&fixture.diagnostics, "ddc.test.w", "alpha", 0, "plain");
+    CHECK(fixture.diagnostics.warning_count == 1);
+    CHECK(fixture.diagnostics.error_count == 0);
+
+    /* -Wno-alpha drops the diagnostic entirely. */
+    diag_set_group(&fixture.diagnostics, "alpha", DIAG_GROUP_IGNORED);
+    diag_warning(&fixture.diagnostics, "ddc.test.w", "alpha", 0, "suppressed");
+    CHECK(fixture.diagnostics.warning_count == 1);
+    CHECK(fixture.diagnostics.count == 1);
+
+    /* -Werror=alpha promotes it, and the promotion counts as an error. */
+    diag_set_group(&fixture.diagnostics, "alpha", DIAG_GROUP_ERROR);
+    diag_warning(&fixture.diagnostics, "ddc.test.w", "alpha", 0, "promoted");
+    CHECK(fixture.diagnostics.error_count == 1);
+    CHECK(fixture.diagnostics.warning_count == 1);
+    CHECK(fixture.diagnostics.last != NULL);
+    if (fixture.diagnostics.last != NULL) {
+        CHECK(fixture.diagnostics.last->severity == DIAG_ERROR);
+    }
+
+    /* A group left at its default is unaffected by another group's setting. */
+    diag_warning(&fixture.diagnostics, "ddc.test.w", "beta", 0, "other group");
+    CHECK(fixture.diagnostics.warning_count == 2);
+    fixture_free(&fixture);
+}
+
+static void test_diagnostic_warning_options(void) {
+    Fixture fixture;
+    fixture_init(&fixture, "int a;\n");
+
+    CHECK(diag_apply_warning_option(&fixture.diagnostics, "error") == 1);
+    CHECK(fixture.diagnostics.warnings_are_errors == 1);
+    CHECK(diag_apply_warning_option(&fixture.diagnostics, "all") == 1);
+    CHECK(diag_apply_warning_option(&fixture.diagnostics, "no-alpha") == 1);
+    CHECK(diag_apply_warning_option(&fixture.diagnostics, "error=beta") == 1);
+    CHECK(diag_apply_warning_option(&fixture.diagnostics, "no-error=gamma") == 1);
+    /* A bare -W, -Wno- or -Werror= is not a group name. */
+    CHECK(diag_apply_warning_option(&fixture.diagnostics, "") == 0);
+    CHECK(diag_apply_warning_option(&fixture.diagnostics, "no-") == 0);
+    CHECK(diag_apply_warning_option(&fixture.diagnostics, "error=") == 0);
+
+    /* -Werror promotes ungrouped warnings, but -Wno-error=gamma exempts gamma. */
+    diag_warning(&fixture.diagnostics, "ddc.test.w", NULL, 0, "ungrouped");
+    CHECK(fixture.diagnostics.error_count == 1);
+    diag_warning(&fixture.diagnostics, "ddc.test.w", "gamma", 0, "exempt");
+    CHECK(fixture.diagnostics.warning_count == 1);
+    /* -Wno-alpha still wins over -Werror. */
+    diag_warning(&fixture.diagnostics, "ddc.test.w", "alpha", 0, "ignored");
+    CHECK(fixture.diagnostics.warning_count == 1);
+    CHECK(fixture.diagnostics.error_count == 1);
+    fixture_free(&fixture);
+}
+
+static void test_diagnostic_suppress_all(void) {
+    Fixture fixture;
+    fixture_init(&fixture, "int a;\n");
+    fixture.diagnostics.suppress_all_warnings = 1;
+    diag_warning(&fixture.diagnostics, "ddc.test.w", "alpha", 0, "quiet");
+    CHECK(fixture.diagnostics.warning_count == 0);
+    CHECK(fixture.diagnostics.count == 0);
+    /* -w does not silence a group that was explicitly promoted to an error. */
+    diag_set_group(&fixture.diagnostics, "alpha", DIAG_GROUP_ERROR);
+    diag_warning(&fixture.diagnostics, "ddc.test.w", "alpha", 0, "still fatal");
+    CHECK(fixture.diagnostics.error_count == 1);
+    /* Errors are never suppressed by -w. */
+    diag_error(&fixture.diagnostics, "ddc.test.e", 0, "hard error");
+    CHECK(fixture.diagnostics.error_count == 2);
+    fixture_free(&fixture);
+}
+
+/* Parses `source` with the given -W options applied first, so a group that is
+   off by default can be switched on before anything is reported. */
+static void parse_with_warnings(Fixture *fixture, const char *source, const char **options,
+                                int option_count) {
+    int index;
+    fixture_init(fixture, source);
+    for (index = 0; index < option_count; index += 1) {
+        CHECK(diag_apply_warning_option(&fixture->diagnostics, options[index]) == 1);
+    }
+    parse_translation_unit(&fixture->tokens, &fixture->diagnostics, &fixture->arena,
+                           &fixture->options, &fixture->unit);
+}
+
+static void test_unused_variable_is_off_until_asked_for(void) {
+    Fixture fixture;
+    const char *source = "int f(int a) { int unused_one; return a; }\n";
+    const char *all = "all";
+
+    /* Silent by default: an unused local is legal C. */
+    parse_with_warnings(&fixture, source, NULL, 0);
+    CHECK(fixture.diagnostics.count == 0);
+    fixture_free(&fixture);
+
+    parse_with_warnings(&fixture, source, &all, 1);
+    CHECK(fixture.diagnostics.warning_count == 1);
+    CHECK(find_diagnostic(&fixture.diagnostics, "ddc.sema.unused-variable") != NULL);
+    if (fixture.diagnostics.first != NULL) {
+        CHECK(fixture.diagnostics.first->span.start ==
+              (int)(strstr(source, "unused_one") - source));
+    }
+    fixture_free(&fixture);
+}
+
+static void test_unused_parameter_belongs_to_extra(void) {
+    Fixture fixture;
+    const char *source = "int f(int ignored) { return 1; }\n";
+    const char *options[2];
+    options[0] = "all";
+    options[1] = "extra";
+
+    /* -Wall does not imply -Wextra, so the parameter stays quiet. */
+    parse_with_warnings(&fixture, source, options, 1);
+    CHECK(fixture.diagnostics.count == 0);
+    fixture_free(&fixture);
+
+    parse_with_warnings(&fixture, source, options, 2);
+    CHECK(find_diagnostic(&fixture.diagnostics, "ddc.sema.unused-parameter") != NULL);
+    if (fixture.diagnostics.first != NULL) {
+        /* Reported at the parameter, not at the function name. */
+        CHECK(fixture.diagnostics.first->span.start == (int)(strstr(source, "ignored") - source));
+    }
+    fixture_free(&fixture);
+}
+
+static void test_maybe_unused_silences_the_unused_groups(void) {
+    Fixture fixture;
+    const char *options[2];
+    options[0] = "all";
+    options[1] = "extra";
+    parse_with_warnings(
+        &fixture,
+        "int f(int a, [[maybe_unused]] int spare) { [[maybe_unused]] int scratch; return a; }\n",
+        options, 2);
+    CHECK(fixture.diagnostics.count == 0);
+    fixture_free(&fixture);
+}
+
+static void test_auto_local_is_reported_once(void) {
+    Fixture fixture;
+    const char *all = "all";
+    /* The declaration must leave one scope entry, not two. */
+    parse_with_warnings(&fixture, "int f(void) { auto spare = 1; return 0; }\n", &all, 1);
+    CHECK(fixture.diagnostics.warning_count == 1);
+    CHECK(fixture.diagnostics.count == 1);
+    fixture_free(&fixture);
+}
+
+static void test_shadow_is_opt_in(void) {
+    Fixture fixture;
+    const char *source = "int value;\nint f(int a) { int value = a; return value; }\n";
+    const char *options[2];
+    options[0] = "all";
+    options[1] = "extra";
+
+    /* Neither -Wall nor -Wextra asks for shadowing: it is legal and often
+       deliberate. */
+    parse_with_warnings(&fixture, source, options, 2);
+    CHECK(find_diagnostic(&fixture.diagnostics, "ddc.sema.shadowed-declaration") == NULL);
+    fixture_free(&fixture);
+
+    options[0] = "shadow";
+    parse_with_warnings(&fixture, source, options, 1);
+    {
+        Diagnostic *diagnostic =
+            find_diagnostic(&fixture.diagnostics, "ddc.sema.shadowed-declaration");
+        CHECK(diagnostic != NULL);
+        if (diagnostic != NULL) {
+            CHECK(diagnostic->severity == DIAG_WARNING);
+            /* The note points at what is being hidden. */
+            CHECK(diagnostic->notes != NULL);
+            if (diagnostic->notes != NULL) CHECK(diagnostic->notes->span.start == 4);
+        }
+    }
+    fixture_free(&fixture);
+}
+
+static void test_explicitly_enabled_group_still_obeys_werror(void) {
+    Fixture fixture;
+    const char *source = "int f(int a) { int unused_one; return a; }\n";
+    const char *options[3];
+    options[0] = "unused";
+    options[1] = "error";
+    options[2] = "no-error=unused";
+
+    /* -W<group> enables without pinning the severity, so -Werror promotes it. */
+    parse_with_warnings(&fixture, source, options, 2);
+    CHECK(fixture.diagnostics.error_count == 1);
+    CHECK(fixture.diagnostics.warning_count == 0);
+    fixture_free(&fixture);
+
+    /* -Wno-error=<group> is what pins it back to a warning. */
+    parse_with_warnings(&fixture, source, options, 3);
+    CHECK(fixture.diagnostics.warning_count == 1);
+    CHECK(fixture.diagnostics.error_count == 0);
+    fixture_free(&fixture);
+}
+
+static void test_alignas_sets_the_declared_alignment(void) {
+    Fixture fixture;
+    Obj *object;
+    fixture_init(&fixture, "alignas(16) int over;\nalignas(double) int by_type;\nint plain;\n"
+                           "struct S { char c; alignas(8) int m; };\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    object = find_object(&fixture.unit, "over");
+    CHECK(object != NULL);
+    if (object != NULL) {
+        /* Alignment belongs to the declaration: the shared type is untouched,
+           and alignas never changes a size. */
+        CHECK(object->align == 16);
+        CHECK(object->type->align == 4);
+        CHECK(object->type->size == 4);
+    }
+    object = find_object(&fixture.unit, "by_type");
+    CHECK(object != NULL && object->align == 8);
+    /* A declaration without alignas asks for nothing. */
+    object = find_object(&fixture.unit, "plain");
+    CHECK(object != NULL && object->align == 0);
+    CHECK(type_int()->align == 4);
+    fixture_free(&fixture);
+}
+
+static void test_alignas_constraints_are_reported(void) {
+    Fixture fixture;
+    const char *codes[5];
+    int index;
+    const char *sources[5];
+    sources[0] = "alignas(3) int bad;\n";
+    sources[1] = "alignas(1) int weak;\n";
+    sources[2] = "alignas(32) int huge;\n";
+    sources[3] = "typedef alignas(8) int aligned_int;\n";
+    sources[4] = "alignas(8) void f(void);\n";
+    codes[0] = "ddc.sema.invalid-alignment";
+    codes[1] = "ddc.sema.alignment-too-weak";
+    codes[2] = "ddc.limit.over-alignment";
+    codes[3] = "ddc.sema.unexpected-alignas";
+    codes[4] = "ddc.sema.unexpected-alignas";
+    for (index = 0; index < 5; index += 1) {
+        fixture_init(&fixture, sources[index]);
+        parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                               &fixture.options, &fixture.unit);
+        CHECK(fixture.diagnostics.error_count > 0);
+        CHECK(find_diagnostic(&fixture.diagnostics, codes[index]) != NULL);
+        fixture_free(&fixture);
+    }
+}
+
+static void test_alignas_survives_a_redeclaration(void) {
+    Fixture fixture;
+    Obj *object;
+    /* A later declaration completes the type but must not drop the alignment
+       an earlier one asked for, and an aligned record declaration must not be
+       read as a conflicting one. */
+    fixture_init(&fixture, "alignas(16) char tab[8] = { 1 };\nextern char tab[8];\n"
+                           "alignas(16) int y;\nint y;\n"
+                           "struct S { int a; };\nstruct S rec;\nalignas(16) struct S rec;\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    object = find_object(&fixture.unit, "tab");
+    CHECK(object != NULL && object->align == 16);
+    object = find_object(&fixture.unit, "y");
+    CHECK(object != NULL && object->align == 16);
+    object = find_object(&fixture.unit, "rec");
+    CHECK(object != NULL && object->align == 16);
+    fixture_free(&fixture);
+}
+
+static void test_literal_prefixes_are_lexed(void) {
+    Fixture fixture;
+    /* u8 str, u str, U str, L str, u8 char, u char, U char, L char, plain. */
+    fixture_init(&fixture, "u8\"hi\" u\"hi\" U\"hi\" L\"hi\" u8'A' u'A' U'A' L'A' 'A' u8x u\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    CHECK(fixture.tokens.tokens[0].kind == T_STR_LIT);
+    CHECK(fixture.tokens.tokens[0].prefix == LIT_PREFIX_U8);
+    CHECK(fixture.tokens.tokens[0].string_length == 2);
+    CHECK(fixture.tokens.tokens[1].prefix == LIT_PREFIX_U16);
+    CHECK(fixture.tokens.tokens[1].string_length == 4);
+    CHECK(fixture.tokens.tokens[2].prefix == LIT_PREFIX_U32);
+    CHECK(fixture.tokens.tokens[2].string_length == 8);
+    CHECK(fixture.tokens.tokens[3].prefix == LIT_PREFIX_WIDE);
+    CHECK(fixture.tokens.tokens[3].string_length == 4);
+    CHECK(fixture.tokens.tokens[4].kind == T_CHAR_LIT);
+    CHECK(fixture.tokens.tokens[4].prefix == LIT_PREFIX_U8);
+    CHECK(fixture.tokens.tokens[4].value == 65);
+    CHECK(fixture.tokens.tokens[5].prefix == LIT_PREFIX_U16);
+    CHECK(fixture.tokens.tokens[6].prefix == LIT_PREFIX_U32);
+    CHECK(fixture.tokens.tokens[7].prefix == LIT_PREFIX_WIDE);
+    CHECK(fixture.tokens.tokens[8].prefix == LIT_PREFIX_NONE);
+    /* A prefix is only a prefix when a quote follows it. */
+    CHECK(fixture.tokens.tokens[9].kind == T_IDENT);
+    CHECK(strcmp(fixture.tokens.tokens[9].text, "u8x") == 0);
+    CHECK(fixture.tokens.tokens[10].kind == T_IDENT);
+    CHECK(strcmp(fixture.tokens.tokens[10].text, "u") == 0);
+    fixture_free(&fixture);
+}
+
+static void test_universal_character_names(void) {
+    Fixture fixture;
+    fixture_init(&fixture, "u8\"\\u00e9\" u\"\\U0001f600\" U'\\u00e9' \"\\u00e9\"\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    /* UTF-8 renders U+00E9 as two bytes, UTF-16 renders U+1F600 as a surrogate
+       pair, and a plain string is UTF-8 too. */
+    CHECK(fixture.tokens.tokens[0].string_length == 2);
+    CHECK((unsigned char)fixture.tokens.tokens[0].string_data[0] == 0xc3);
+    CHECK((unsigned char)fixture.tokens.tokens[0].string_data[1] == 0xa9);
+    CHECK(fixture.tokens.tokens[1].string_length == 4);
+    CHECK((unsigned char)fixture.tokens.tokens[1].string_data[0] == 0x3d);
+    CHECK((unsigned char)fixture.tokens.tokens[1].string_data[1] == 0xd8);
+    CHECK(fixture.tokens.tokens[2].value == 0xe9);
+    CHECK(fixture.tokens.tokens[3].string_length == 2);
+    fixture_free(&fixture);
+}
+
+static void test_literal_prefix_errors(void) {
+    Fixture c11;
+    Fixture fixture;
+
+    /* u8 character constants arrived in C23; the string form is C11. */
+    fixture_init_std(&c11, "int a = u8'A';\n", LANG_C11);
+    CHECK(find_diagnostic(&c11.diagnostics, "ddc.lex.u8-char-requires-c23") != NULL);
+    fixture_free(&c11);
+
+    fixture_init(&fixture, "int a = u'\\U0001f600';\n");
+    CHECK(find_diagnostic(&fixture.diagnostics, "ddc.lex.multi-unit-char") != NULL);
+    fixture_free(&fixture);
+
+    /* A numeric escape names a unit value rather than a character, so it is
+       bounded by the unit and not by Unicode. */
+    fixture_init(&fixture, "int a = u8'\\xff'; int b = U'\\xffffffff';\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    CHECK(fixture.tokens.tokens[3].value == 255);
+    fixture_free(&fixture);
+
+    fixture_init(&fixture, "int a = U'\\ud800';\n");
+    CHECK(find_diagnostic(&fixture.diagnostics, "ddc.lex.invalid-universal-character") != NULL);
+    fixture_free(&fixture);
+
+    fixture_init(&fixture, "const unsigned short *s = u\"a\" U\"b\";\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    CHECK(find_diagnostic(&fixture.diagnostics, "ddc.sema.mismatched-string-prefix") != NULL);
+    fixture_free(&fixture);
+}
+
+static void test_c23_keywords_are_standard_gated(void) {    Fixture c23;
+    Fixture c11;
+    fixture_init_std(&c23, "bool b; true; false;", LANG_C23);
+    CHECK(c23.tokens.tokens[0].kind == T_KW_BOOL);
+    CHECK(c23.tokens.tokens[3].kind == T_KW_TRUE);
+    CHECK(c23.tokens.tokens[5].kind == T_KW_FALSE);
+    fixture_free(&c23);
+
+    /* In C11 these spellings are ordinary identifiers, so existing sources
+       that use them as names keep working. */
+    fixture_init_std(&c11, "bool b; true; false;", LANG_C11);
+    CHECK(c11.tokens.tokens[0].kind == T_IDENT);
+    CHECK(c11.tokens.tokens[3].kind == T_IDENT);
+    CHECK(c11.tokens.tokens[5].kind == T_IDENT);
+    fixture_free(&c11);
+}
+
+static void test_underscore_spellings_work_in_c11(void) {
+    Fixture fixture;
+    fixture_init_std(&fixture, "_Bool b; _Static_assert(1, \"x\"); _Alignof(int);", LANG_C11);
+    CHECK(fixture.tokens.tokens[0].kind == T_KW_BOOL);
+    CHECK(fixture.tokens.tokens[3].kind == T_KW_STATIC_ASSERT);
+    CHECK(fixture.tokens.tokens[10].kind == T_KW_ALIGNOF);
+    fixture_free(&fixture);
+}
+
+static void test_standard_from_name(void) {
+    LangStandard standard = LANG_C11;
+    CHECK(lex_standard_from_name("c23", &standard) == 1 && standard == LANG_C23);
+    CHECK(lex_standard_from_name("c2x", &standard) == 1 && standard == LANG_C23);
+    CHECK(lex_standard_from_name("c17", &standard) == 1 && standard == LANG_C17);
+    CHECK(lex_standard_from_name("c18", &standard) == 1 && standard == LANG_C17);
+    CHECK(lex_standard_from_name("c11", &standard) == 1 && standard == LANG_C11);
+    CHECK(lex_standard_from_name("c99", &standard) == 0);
+    CHECK(lex_standard_from_name("", &standard) == 0);
+}
+
+static void test_digit_separators(void) {
+    Fixture fixture;
+    Fixture c11;
+    fixture_init(&fixture, "1'000'000 0b1010'1010 0xFF'FF 1'234.5 0'7'7");
+    CHECK(fixture.diagnostics.error_count == 0);
+    CHECK(fixture.tokens.tokens[0].value == 1000000);
+    CHECK(fixture.tokens.tokens[1].value == 170);
+    CHECK(fixture.tokens.tokens[2].value == 65535);
+    CHECK(fixture.tokens.tokens[3].kind == T_FLOAT_LIT);
+    CHECK(fixture.tokens.tokens[3].real > 1234.4 && fixture.tokens.tokens[3].real < 1234.6);
+    /* Separators are permitted in octal too; 077 is 63. */
+    CHECK(fixture.tokens.tokens[4].value == 63);
+    fixture_free(&fixture);
+
+    /* A separator is a C23 feature: in C11 the quote starts a character
+       literal instead, so the number ends early. */
+    fixture_init_std(&c11, "1'0'", LANG_C11);
+    CHECK(c11.tokens.tokens[0].value == 1);
+    fixture_free(&c11);
+}
+
+static void test_binary_literals(void) {
+    Fixture fixture;
+    fixture_init(&fixture, "0b0 0b1 0B1111 0b100000000000000000000000000000000");
+    CHECK(fixture.diagnostics.error_count == 0);
+    CHECK(fixture.tokens.tokens[0].value == 0);
+    CHECK(fixture.tokens.tokens[1].value == 1);
+    CHECK(fixture.tokens.tokens[2].value == 15);
+    CHECK(fixture.tokens.tokens[3].value == 4294967296ull);
+    fixture_free(&fixture);
+}
+
+static void test_static_assert_reports_failure(void) {
+    Fixture pass;
+    Fixture fail;
+    fixture_init(&pass, "static_assert(sizeof(int) == 4, \"ok\");\n");
+    parse_translation_unit(&pass.tokens, &pass.diagnostics, &pass.arena, &pass.options, &pass.unit);
+    CHECK(pass.diagnostics.error_count == 0);
+    fixture_free(&pass);
+
+    fixture_init(&fail, "static_assert(sizeof(int) == 99, \"int is not 99 bytes\");\n");
+    parse_translation_unit(&fail.tokens, &fail.diagnostics, &fail.arena, &fail.options, &fail.unit);
+    CHECK(fail.diagnostics.error_count == 1);
+    CHECK(fail.diagnostics.first != NULL);
+    if (fail.diagnostics.first != NULL) {
+        CHECK(strcmp(fail.diagnostics.first->code, "ddc.sema.static-assert-failed") == 0);
+    }
+    fixture_free(&fail);
+}
+
+static void test_true_false_are_bool(void) {
+    Fixture fixture;
+    Obj *object;
+    fixture_init(&fixture, "bool flag = true;\nbool other = false;\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    object = find_object(&fixture.unit, "flag");
+    CHECK(object != NULL && object->type->kind == TY_BOOL);
+    CHECK(object != NULL && object->init_bytes != NULL && object->init_bytes[0] == 1);
+    object = find_object(&fixture.unit, "other");
+    CHECK(object != NULL && object->init_bytes != NULL && object->init_bytes[0] == 0);
+    fixture_free(&fixture);
+}
+
+static void test_empty_initializer_zeroes(void) {
+    Fixture fixture;
+    Obj *object;
+    fixture_init(&fixture, "int table[4] = {};\nstruct P { int a; int b; };\n"
+                           "struct P pair = {};\nint scalar = {};\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    object = find_object(&fixture.unit, "table");
+    CHECK(object != NULL && object->init_size == 16);
+    if (object != NULL) {
+        int index;
+        int nonzero = 0;
+        for (index = 0; index < object->init_size; index += 1) {
+            if (object->init_bytes[index] != 0) nonzero += 1;
+        }
+        CHECK(nonzero == 0);
+    }
+    object = find_object(&fixture.unit, "pair");
+    CHECK(object != NULL && object->init_size == 8);
+    object = find_object(&fixture.unit, "scalar");
+    CHECK(object != NULL && object->init_size == 4);
+    fixture_free(&fixture);
+}
+
+static void test_label_at_end_of_block(void) {
+    Fixture fixture;
+    fixture_init(&fixture, "int f(void) { goto done; done: }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    fixture_free(&fixture);
+}
+
+static void fixture_init_defer(Fixture *fixture, const char *source) {
+    size_t length = strlen(source);
+    char *copy = (char *)xmalloc(length + 1);
+    memcpy(copy, source, length + 1);
+    arena_init(&fixture->arena);
+    lang_options_defaults(&fixture->options);
+    fixture->options.enable_defer = 1;
+    source_file_init(&fixture->file, "test.c", copy, length);
+    diag_init(&fixture->diagnostics, &fixture->file);
+    memset(&fixture->unit, 0, sizeof(fixture->unit));
+    lex_file(&fixture->file, &fixture->diagnostics, &fixture->arena,
+             &fixture->options, &fixture->tokens);
+}
+
+static void check_defer_error(const char *source, const char *code) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    int found = 0;
+    fixture_init_defer(&fixture, source);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    for (diagnostic = fixture.diagnostics.first; diagnostic != NULL; diagnostic = diagnostic->next) {
+        if (strcmp(diagnostic->code, code) == 0) found = 1;
+    }
+    CHECK(fixture.diagnostics.error_count > 0);
+    CHECK(found);
+    fixture_free(&fixture);
+}
+
+static void test_defer_requires_the_extension(void) {
+    Fixture on;
+    Fixture off;
+    LangOptions options;
+    lang_options_defaults(&options);
+    options.enable_defer = 1;
+    CHECK(lex_keyword_lookup("defer", 5, &options) == T_KW_DEFER);
+    options.enable_defer = 0;
+    /* Without -fdefer the spelling stays an identifier, so existing code that
+       uses 'defer' as a name keeps compiling. */
+    CHECK(lex_keyword_lookup("defer", 5, &options) == T_IDENT);
+
+    fixture_init_defer(&on, "int f(void) { defer f(); return 0; }");
+    parse_translation_unit(&on.tokens, &on.diagnostics, &on.arena, &on.options, &on.unit);
+    CHECK(on.diagnostics.error_count == 0);
+    fixture_free(&on);
+
+    fixture_init(&off, "int defer = 1;");
+    parse_translation_unit(&off.tokens, &off.diagnostics, &off.arena, &off.options, &off.unit);
+    CHECK(off.diagnostics.error_count == 0);
+    CHECK(find_object(&off.unit, "defer") != NULL);
+    fixture_free(&off);
+}
+
+static void test_defer_rejects_jumps_out(void) {
+    static const char *sources[] = {
+        "int f(void) { defer { return 1; } return 0; }",
+        "int f(void) { defer { goto out; } out: return 0; }",
+        "int f(void) { while (1) { defer { break; } } return 0; }",
+        "int f(void) { while (1) { defer { continue; } } return 0; }",
+        "int f(void) { defer { here: return 1; } return 0; }",
+        "int f(void) { defer { goto here; here: return 1; } return 0; }",
+        "int f(void) { defer { while (1) { defer break; break; } } return 0; }",
+        "int f(void) { defer { while (1) { defer continue; break; } } return 0; }",
+        "int f(void) { defer { outer:; defer { goto outer; } } return 0; }",
+        "int f(void) { defer { if (0) { return 1; } } return 0; }",
+        "int f(void) { defer { switch (1) { case 1: return 1; } } return 0; }"};
+    int index;
+    for (index = 0; index < (int)(sizeof(sources) / sizeof(sources[0])); index += 1) {
+        check_defer_error(sources[index], "ddc.sema.defer-jump");
+    }
+}
+
+static void test_defer_rejects_jumps_into_body(void) {
+    static const char *sources[] = {
+        "int f(void) { goto inside; defer { inside:; } return 0; }",
+        "int f(void) { defer { inside:; } goto inside; return 0; }",
+        "int f(void) { defer { goto inner; defer { inner:; } } return 0; }",
+        "int f(void) { defer { goto other; } defer { other:; } return 0; }",
+        "int f(void) { switch (1) { defer { case 1:; } } return 0; }",
+        "int f(void) { switch (1) { defer { default:; } } return 0; }"};
+    int index;
+    for (index = 0; index < (int)(sizeof(sources) / sizeof(sources[0])); index += 1) {
+        check_defer_error(sources[index], "ddc.sema.defer-jump");
+    }
+}
+
+static void test_defer_rejects_bypassed_registration(void) {
+    static const char *sources[] = {
+        "int f(void) { goto done; defer f(); done: return 0; }",
+        "int f(void) { goto done; { defer f(); done:; } return 0; }",
+        "int f(void) { { goto done; } defer f(); done: return 0; }",
+        "int f(void) { { defer f(); goto done; } { defer f(); done:; } return 0; }",
+        "int f(void) { goto done; { defer f(); { done:; } } return 0; }",
+        "int f(void) { switch (1) { defer f(); case 1:; } return 0; }",
+        "int f(void) { switch (1) { case 1: defer f(); break; default:; } return 0; }",
+        "int f(void) { switch (1) { if (1) { defer f(); case 1:; } } return 0; }",
+        "int f(void) { defer { goto done; defer f(); done:; } return 0; }",
+        "int f(void) { return 0; goto done; defer f(); done:; }"};
+    int index;
+    for (index = 0; index < (int)(sizeof(sources) / sizeof(sources[0])); index += 1) {
+        check_defer_error(sources[index], "ddc.sema.defer-bypass");
+    }
+}
+
+static void test_defer_validates_label_targets(void) {
+    check_defer_error("int f(void) { defer { goto missing; } return 0; }",
+                      "ddc.sema.undefined-label");
+    check_defer_error("int f(void) { goto missing; return 0; }",
+                      "ddc.sema.undefined-label");
+    check_defer_error("int f(void) { defer { same:; } defer { same:; } return 0; }",
+                      "ddc.sema.duplicate-label");
+    check_defer_error("int f(void) { same:; defer { same:; } return 0; }",
+                      "ddc.sema.duplicate-label");
+}
+
+static void test_defer_lowers_labels_and_gotos(void) {
+    static const char *sources[] = {
+        "int f(int x) { defer { again: x++; if (x < 3) goto again; } if (x) return 1; return 2; }",
+        "int f(int x) { top: if (x) return x; defer f(1); x = 1; goto top; }",
+        "int f(void) { int x = 0; top: defer x++; if (++x < 3) goto top; return x; }",
+        "int f(void) { goto begin; { begin: defer f(); } return 0; }",
+        "int f(void) { goto done; { defer f(); } done: return 0; }",
+        "int f(void) { { defer f(); goto begin; } { begin: defer f(); } return 0; }",
+        "int f(void) { defer { { defer f(); goto end; } end:; } return 0; }",
+        "int f(void) { defer { defer { inner:; } outer:; } return 0; }",
+        "int f(void) { defer defer f(); return 0; }",
+        "int f(int x) { if (x) defer f(0); else defer f(1); return 0; }",
+        "int f(void) { switch (1) { case 1: defer f(); break; } return 0; }",
+        "int f(void) { defer { switch (1) { case 1: break; } } return 0; }"};
+    int index;
+    for (index = 0; index < (int)(sizeof(sources) / sizeof(sources[0])); index += 1) {
+        Fixture fixture;
+        IrModule module;
+        IrFunc *function;
+        fixture_init_defer(&fixture, sources[index]);
+        CHECK(parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                                     &fixture.options, &fixture.unit));
+        if (fixture.diagnostics.error_count == 0) {
+            CHECK(lower_translation_unit(&fixture.unit, &fixture.diagnostics, &fixture.arena,
+                                         &module));
+            for (function = module.functions; function != NULL; function = function->next) {
+                const char *message = NULL;
+                CHECK(ir_verify(function, &message));
+            }
+        }
+        fixture_free(&fixture);
+    }
+}
+
+static void test_defer_allows_loops_inside_the_body(void) {
+    Fixture fixture;
+    size_t length;
+    char *copy;
+    const char *source = "int f(void) { defer { int i; for (i = 0; i < 2; i += 1) "
+                         "{ if (i) break; else continue; } } return 0; }";
+    length = strlen(source);
+    copy = (char *)xmalloc(length + 1);
+    memcpy(copy, source, length + 1);
+    arena_init(&fixture.arena);
+    lang_options_defaults(&fixture.options);
+    fixture.options.enable_defer = 1;
+    source_file_init(&fixture.file, "test.c", copy, length);
+    diag_init(&fixture.diagnostics, &fixture.file);
+    memset(&fixture.unit, 0, sizeof(fixture.unit));
+    lex_file(&fixture.file, &fixture.diagnostics, &fixture.arena, &fixture.options,
+             &fixture.tokens);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    /* break and continue bound by a loop inside the defer body are fine. */
+    CHECK(fixture.diagnostics.error_count == 0);
+    fixture_free(&fixture);
+}
+
+static void test_noreturn_declarations(void) {
+    Fixture fixture;
+    static const char *marked[] = {
+        "early", "late", "legacy", "old_attribute", "underscored_old", "named",
+        "first", "second", "typed", "block", "definition"};
+    static const char *ordinary[] = {"unmarked", "vendor", "argument", "same_type"};
+    int index;
+    fixture_init(&fixture,
+        "[[noreturn]] void early(void); void early(void);\n"
+        "void late(void); [[__noreturn__]] void late(void);\n"
+        "_Noreturn void legacy(void); void legacy(void);\n"
+        "[[_Noreturn]] void old_attribute(void);\n"
+        "[[___Noreturn__]] void underscored_old(void);\n"
+        "void named [[noreturn]] (void), unmarked(void);\n"
+        "[[noreturn]] void first(void), second(void);\n"
+        "[[vendor::noreturn]] void vendor(void);\n"
+        "[[vendor::tag(noreturn)]] void argument(void);\n"
+        "typedef void Function(void); [[noreturn]] Function typed;\n"
+        "int caller(void) { { [[noreturn]] void block(void); } return 0; }\n"
+        "void block(void);\n"
+        "[[noreturn]] void definition(void) { while (1) {} }\n"
+        "typeof(early) same_type;\n");
+    CHECK(parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                                 &fixture.options, &fixture.unit));
+    for (index = 0; index < (int)(sizeof(marked) / sizeof(marked[0])); index++) {
+        Obj *function = find_object(&fixture.unit, marked[index]);
+        CHECK(function != NULL);
+        if (function != NULL) CHECK(function->is_noreturn);
+    }
+    for (index = 0; index < (int)(sizeof(ordinary) / sizeof(ordinary[0])); index++) {
+        Obj *function = find_object(&fixture.unit, ordinary[index]);
+        CHECK(function != NULL);
+        if (function != NULL) CHECK(!function->is_noreturn);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_noreturn_rejects_invalid_attributes(void) {
+    static const char *sources[] = {
+        "[[noreturn]] int object;",
+        "[[noreturn]] void (*pointer)(void);",
+        "void (*pointer [[noreturn]])(void);",
+        "[[noreturn]] typedef void Function(void);",
+        "void function(void) [[noreturn]];",
+        "void * [[noreturn]] pointer;",
+        "int [[noreturn]] function(void);",
+        "[[noreturn()]] void function(void);",
+        "[[noreturn(1)]] void function(void);",
+        "void function([[noreturn]] int parameter);",
+        "void function([[noreturn]] void callback(void));",
+        "struct S { [[noreturn]] int field; };",
+        "struct S { [[noreturn]]; };",
+        "int function(void) { return sizeof([[noreturn]] int); }",
+        "[[noreturn]];",
+        "_Noreturn int object;",
+        "int function(void) { [[noreturn]]; return 0; }"};
+    int index;
+    for (index = 0; index < (int)(sizeof(sources) / sizeof(sources[0])); index++) {
+        check_defer_error(sources[index], "ddc.sema.invalid-noreturn");
+    }
+}
+
+static int count_noreturn_calls(IrFunc *function) {
+    int count = 0;
+    int index;
+    for (index = 0; index < function->rpo.count; index++) {
+        IrBlock *block = &function->blocks[function->rpo.data[index]];
+        int cursor;
+        for (cursor = 0; cursor < block->instructions.count; cursor++) {
+            IrInst *call = &function->insts[block->instructions.data[cursor]];
+            if (call->op != IR_CALL || !(call->flags & IR_FLAG_NORETURN)) continue;
+            count++;
+            CHECK(cursor + 1 < block->instructions.count);
+            if (cursor + 1 < block->instructions.count) {
+                CHECK(function->insts[block->instructions.data[cursor + 1]].op == IR_UNREACHABLE);
+            }
+            CHECK(cursor + 2 == block->instructions.count);
+        }
+    }
+    return count;
+}
+
+static void test_noreturn_expression_control_flow(void) {
+    static const char *bodies[] = {
+        "return die();",
+        "return -die();",
+        "return ~die();",
+        "return !die();",
+        "return (short)die();",
+        "return 5 + die();",
+        "return die() * 0;",
+        "return die() == 0;",
+        "return (die(), ordinary());",
+        "observe(die()); return 1;",
+        "int value = die(); return value;",
+        "int values[2] = {die(), ordinary()}; return values[0];",
+        "int value = 1; value += die(); return value;",
+        "int value = 1; value = die(); return value;",
+        "int values[2]; values[die()] = 5; return 1;",
+        "if (die()) observe(1); return 1;",
+        "while (die()) observe(1); return 1;",
+        "switch (die()) { case 1: observe(1); break; default: observe(2); } return 1;",
+        "return die() && ordinary();",
+        "return die() || ordinary();",
+        "return die() ? ordinary() : ordinary();"};
+    int level;
+    for (level = 0; level <= 2; level += 2) {
+        int index;
+        for (index = 0; index < (int)(sizeof(bodies) / sizeof(bodies[0])); index++) {
+            Pipeline pipeline;
+            StrBuf source;
+            IrFunc *function;
+            const char *message = NULL;
+            sb_init(&source);
+            sb_add(&source, "[[noreturn]] int die(void); int ordinary(void); void observe(int);"
+                            "int f(void) { ");
+            sb_add(&source, bodies[index]);
+            sb_add(&source, " }");
+            function = pipeline_run(&pipeline, source.data, level);
+            CHECK(pipeline.fixture.diagnostics.error_count == 0);
+            CHECK(function != NULL);
+            if (function != NULL) {
+                CHECK(ir_verify(function, &message));
+                CHECK(count_noreturn_calls(function) == 1);
+                CHECK(count_op(function, IR_CALL) == 1);
+                CHECK(count_op(function, IR_RETURN) == 0);
+            }
+            fixture_free(&pipeline.fixture);
+            sb_free(&source);
+        }
+    }
+}
+
+static void test_noreturn_reachable_alternatives(void) {
+    static const char *bodies[] = {
+        "return value ? die() : 23;",
+        "return value ? 23 : die();",
+        "return value && die();",
+        "return value || die();",
+        "if (value) die(); return 23;",
+        "return (value ? die() : 3) + 20;",
+        "observe(value ? die() : 23); return 23;",
+        "if (value) goto done; die(); done: return 23;"};
+    int level;
+    for (level = 0; level <= 2; level += 2) {
+        int index;
+        for (index = 0; index < (int)(sizeof(bodies) / sizeof(bodies[0])); index++) {
+            Pipeline pipeline;
+            StrBuf source;
+            IrFunc *function;
+            const char *message = NULL;
+            sb_init(&source);
+            sb_add(&source, "[[noreturn]] int die(void); void observe(int); int f(int value) {");
+            sb_add(&source, bodies[index]);
+            sb_add(&source, "}");
+            function = pipeline_run(&pipeline, source.data, level);
+            CHECK(pipeline.fixture.diagnostics.error_count == 0);
+            if (function != NULL) {
+                CHECK(ir_verify(function, &message));
+                CHECK(count_noreturn_calls(function) == 1);
+                CHECK(count_op(function, IR_RETURN) == 1);
+            }
+            fixture_free(&pipeline.fixture);
+            sb_free(&source);
+        }
+    }
+}
+
+static void test_noreturn_redeclarations_and_pointers(void) {
+    Pipeline pipeline;
+    IrFunc *function;
+    int level;
+    const char *source =
+        "int die(void); int ordinary(void);"
+        "int direct(void) { return die(); }"
+        "[[noreturn]] int die(void); int die(void);"
+        "int address(void) { return (&die)(); }"
+        "int dereference(void) { return (*die)(); }"
+        "int block(void) { _Noreturn int stop(void); return stop(); }"
+        "int stop(void);"
+        "typedef int (*Pointer)(void);"
+        "int indirect(Pointer pointer) { return pointer(); }"
+        "int reassigned(void) { Pointer pointer = die; pointer = ordinary; return pointer(); }"
+        "int both(int value) { return value ? die() : die(); }"
+        "int unevaluated(void) { return sizeof(die()); }"
+        "[[noreturn]] Pointer make(void);"
+        "int callable(void) { return make()(); }";
+    for (level = 0; level <= 2; level += 2) {
+        function = pipeline_run(&pipeline, source, level);
+        CHECK(pipeline.fixture.diagnostics.error_count == 0);
+        for (; function != NULL; function = function->next) {
+            const char *message = NULL;
+            int indirect = strcmp(function->name, "indirect") == 0 ||
+                           strcmp(function->name, "reassigned") == 0;
+            int unevaluated = strcmp(function->name, "unevaluated") == 0;
+            int calls = unevaluated ? 0 : (strcmp(function->name, "both") == 0 ? 2 : 1);
+            CHECK(ir_verify(function, &message));
+            CHECK(count_op(function, IR_CALL) == calls);
+            CHECK(count_noreturn_calls(function) == (indirect ? 0 : calls));
+            CHECK(count_op(function, IR_RETURN) == (indirect || unevaluated ? 1 : 0));
+        }
+        fixture_free(&pipeline.fixture);
+    }
+}
+
+static void test_noreturn_preserves_effects_and_skips_cleanup(void) {
+    static const char *sources[] = {
+        "[[noreturn]] int die(void); void observe(int); int state;int f(void) { defer observe(1); state = 5; return die() * 0; }",
+        "[[noreturn]] void die(void); void observe(int); int state;void f(void) { defer observe(1); state = 5; die(); observe(2); }"};
+    int level;
+    CHECK(!ir_is_pure(IR_CALL));
+    for (level = 0; level <= 2; level += 2) {
+        int index;
+        for (index = 0; index < (int)(sizeof(sources) / sizeof(sources[0])); index++) {
+            Fixture fixture;
+            IrModule module;
+            IrFunc *function;
+            OptOptions options;
+            OptStats stats;
+            fixture_init_defer(&fixture, sources[index]);
+            CHECK(parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                                         &fixture.options, &fixture.unit));
+            CHECK(lower_translation_unit(&fixture.unit, &fixture.diagnostics, &fixture.arena,
+                                         &module));
+            opt_defaults(&options, level);
+            memset(&stats, 0, sizeof(stats));
+            opt_module(&module, &options, &stats);
+            for (function = module.functions; function != NULL; function = function->next) {
+                const char *message = NULL;
+                CHECK(ir_verify(function, &message));
+                CHECK(count_noreturn_calls(function) == 1);
+                CHECK(count_op(function, IR_CALL) == 1);
+                CHECK(count_op(function, IR_STORE) == 1);
+                CHECK(count_op(function, IR_RETURN) == 0);
+            }
+            fixture_free(&fixture);
+        }
+    }
+}
+
+static void test_typeof_resolves_types(void) {
+    Fixture fixture;
+    Obj *object;
+    fixture_init(&fixture, "int values[4];\nconst int locked = 1;\n"
+                           "typeof(values) copy;\ntypeof(int) plain;\n"
+                           "typeof(locked) still_const;\ntypeof_unqual(locked) writable;\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    /* typeof preserves array type: it does not decay to a pointer. */
+    object = find_object(&fixture.unit, "copy");
+    CHECK(object != NULL && object->type->kind == TY_ARRAY);
+    CHECK(object != NULL && object->type->size == 16);
+    object = find_object(&fixture.unit, "plain");
+    CHECK(object != NULL && object->type->kind == TY_INT);
+    object = find_object(&fixture.unit, "still_const");
+    CHECK(object != NULL && object->type->is_const == 1);
+    /* typeof_unqual strips the qualifiers. */
+    object = find_object(&fixture.unit, "writable");
+    CHECK(object != NULL && object->type->is_const == 0);
+    fixture_free(&fixture);
+}
+
+static void test_auto_infers_from_initialiser(void) {
+    Fixture fixture;
+    Obj *function;
+    Obj *local;
+    fixture_init(&fixture, "int table[4];\n"
+                           "int f(void) { auto a = 1; auto b = 2.5; auto c = table; "
+                           "auto d = 3u; return a; }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    function = find_object(&fixture.unit, "f");
+    CHECK(function != NULL);
+    if (function != NULL) {
+        int seen = 0;
+        for (local = function->locals; local != NULL; local = local->next) {
+            if (local->name == NULL) continue;
+            if (strcmp(local->name, "a") == 0) {
+                CHECK(local->type->kind == TY_INT);
+                seen += 1;
+            } else if (strcmp(local->name, "b") == 0) {
+                CHECK(local->type->kind == TY_DOUBLE);
+                seen += 1;
+            } else if (strcmp(local->name, "c") == 0) {
+                /* auto decays an array, unlike typeof. */
+                CHECK(local->type->kind == TY_PTR);
+                seen += 1;
+            } else if (strcmp(local->name, "d") == 0) {
+                CHECK(local->type->kind == TY_UINT);
+                seen += 1;
+            }
+        }
+        CHECK(seen == 4);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_auto_requires_an_initialiser(void) {
+    Fixture fixture;
+    fixture_init(&fixture, "int f(void) { auto a; return 0; }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 1);
+    CHECK(fixture.diagnostics.first != NULL);
+    if (fixture.diagnostics.first != NULL) {
+        CHECK(strcmp(fixture.diagnostics.first->code, "ddc.sema.auto-needs-initialiser") == 0);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_auto_is_a_storage_class_in_c11(void) {
+    Fixture fixture;
+    Obj *function;
+    Obj *local;
+    /* Before C23 `auto x = 1;` declares an int, not an inferred type. */
+    fixture_init_std(&fixture, "int f(void) { auto x = 1; return x; }\n", LANG_C11);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    function = find_object(&fixture.unit, "f");
+    CHECK(function != NULL);
+    if (function != NULL) {
+        for (local = function->locals; local != NULL; local = local->next) {
+            if (local->name != NULL && strcmp(local->name, "x") == 0) {
+                CHECK(local->type->kind == TY_INT);
+            }
+        }
+    }
+    fixture_free(&fixture);
+}
+
+static void test_nullptr_is_a_null_pointer_constant(void) {
+    Fixture fixture;
+    Obj *object;
+    fixture_init(&fixture, "int *p = nullptr;\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    object = find_object(&fixture.unit, "p");
+    CHECK(object != NULL && object->type->kind == TY_PTR);
+    if (object != NULL && object->init_bytes != NULL) {
+        int index;
+        int nonzero = 0;
+        for (index = 0; index < object->init_size; index += 1) {
+            if (object->init_bytes[index] != 0) nonzero += 1;
+        }
+        CHECK(nonzero == 0);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_attributes_are_accepted_and_unknown_ones_warn(void) {
+    Fixture known;
+    Fixture unknown;
+    fixture_init(&known, "[[maybe_unused]] int a;\n[[deprecated]] int b;\n"
+                         "[[nodiscard]] int f(void);\n[[vendor::thing]] int c;\n");
+    parse_translation_unit(&known.tokens, &known.diagnostics, &known.arena, &known.options,
+                           &known.unit);
+    CHECK(known.diagnostics.error_count == 0);
+    CHECK(known.diagnostics.warning_count == 0);
+    CHECK(find_object(&known.unit, "a") != NULL);
+    CHECK(find_object(&known.unit, "c") != NULL);
+    fixture_free(&known);
+
+    /* C23 requires an unrecognised attribute to be ignored, so this is a
+       warning in an opt-out group rather than an error. */
+    fixture_init(&unknown, "[[frobnicate]] int a;\n");
+    parse_translation_unit(&unknown.tokens, &unknown.diagnostics, &unknown.arena,
+                           &unknown.options, &unknown.unit);
+    CHECK(unknown.diagnostics.error_count == 0);
+    CHECK(unknown.diagnostics.warning_count == 1);
+    CHECK(unknown.diagnostics.first != NULL);
+    if (unknown.diagnostics.first != NULL) {
+        CHECK(strcmp(unknown.diagnostics.first->code, "ddc.sema.unknown-attribute") == 0);
+        CHECK(unknown.diagnostics.first->group != NULL &&
+              strcmp(unknown.diagnostics.first->group, "attributes") == 0);
+    }
+    fixture_free(&unknown);
+}
+
+static void test_designated_initialisers(void) {
+    Fixture fixture;
+    Obj *object;
+    fixture_init(&fixture, "struct P { int x; int y; int z; };\n"
+                           "int sparse[8] = {[2] = 22, [5] = 55, [0] = 1};\n"
+                           "int inferred[] = {[4] = 9};\n"
+                           "struct P named = {.y = 20, .x = 10};\n"
+                           "int overridden[2] = {[0] = 1, [0] = 7};\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+
+    object = find_object(&fixture.unit, "sparse");
+    CHECK(object != NULL && object->init_size == 32);
+    if (object != NULL) {
+        CHECK(object->init_bytes[0] == 1);
+        CHECK(object->init_bytes[8] == 22);
+        CHECK(object->init_bytes[20] == 55);
+        CHECK(object->init_bytes[4] == 0);
+    }
+    /* A designator past the end extends an array of unspecified length. */
+    object = find_object(&fixture.unit, "inferred");
+    CHECK(object != NULL && object->type->length == 5);
+    object = find_object(&fixture.unit, "named");
+    CHECK(object != NULL && object->init_bytes[0] == 10 && object->init_bytes[4] == 20);
+    /* A later designator for the same position wins. */
+    object = find_object(&fixture.unit, "overridden");
+    CHECK(object != NULL && object->init_bytes[0] == 7);
+    fixture_free(&fixture);
+}
+
+static void test_designator_errors(void) {
+    static const char *sources[] = {"int a[3] = {[5] = 1};",
+                                    "struct P { int x; };\nstruct P p = {.nope = 1};",
+                                    "int b[3] = {.x = 1};",
+                                    "struct P { int x; };\nstruct P q = {[0] = 1};",
+                                    "int c[3] = {[-1] = 1};"};
+    int index;
+    for (index = 0; index < 5; index += 1) {
+        Fixture fixture;
+        fixture_init(&fixture, sources[index]);
+        parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                               &fixture.options, &fixture.unit);
+        CHECK(fixture.diagnostics.error_count > 0);
+        fixture_free(&fixture);
+    }
+}
+
+static void test_compound_literals(void) {
+    Fixture fixture;
+    Obj *function;
+    fixture_init(&fixture, "struct P { int x; int y; };\n"
+                           "int *global = (int[]){7, 8, 9};\n"
+                           "int f(void) { return (struct P){1, 2}.y; }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    /* A file-scope compound literal becomes a static object with an image. */
+    CHECK(find_object(&fixture.unit, "global") != NULL);
+    function = find_object(&fixture.unit, "f");
+    CHECK(function != NULL);
+    if (function != NULL) {
+        Obj *local;
+        int literals = 0;
+        for (local = function->locals; local != NULL; local = local->next) {
+            if (local->is_compound_literal) literals += 1;
+        }
+        CHECK(literals == 1);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_generic_selection(void) {
+    Fixture fixture;
+    Obj *object;
+    /* A character constant has type int, so a char association needs a char
+       lvalue to select it. */
+    fixture_init(&fixture, "char letter;\n"
+                           "int a = _Generic(1, int: 10, double: 20, default: 30);\n"
+                           "int b = _Generic(1.0, int: 10, double: 20, default: 30);\n"
+                           "int c = _Generic(letter, int: 10, char: 40, default: 30);\n"
+                           "int d = _Generic('x', int: 10, char: 40, default: 30);\n"
+                           "int e = _Generic(1u, int: 10, default: 30);\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    object = find_object(&fixture.unit, "a");
+    CHECK(object != NULL && object->init_bytes[0] == 10);
+    object = find_object(&fixture.unit, "b");
+    CHECK(object != NULL && object->init_bytes[0] == 20);
+    object = find_object(&fixture.unit, "c");
+    CHECK(object != NULL && object->init_bytes[0] == 40);
+    object = find_object(&fixture.unit, "d");
+    CHECK(object != NULL && object->init_bytes[0] == 10);
+    object = find_object(&fixture.unit, "e");
+    CHECK(object != NULL && object->init_bytes[0] == 30);
+    fixture_free(&fixture);
+}
+
+static void test_generic_errors(void) {
+    static const char *sources[] = {
+        "int f(void) { double d = 1.0; return _Generic(d, int: 1, char: 2); }",
+        "int f(void) { int i = 0; return _Generic(i, int: 1, int: 2, default: 3); }",
+        "int f(void) { int i = 0; return _Generic(i, default: 1, default: 2); }"};
+    static const char *codes[] = {"ddc.sema.generic-no-match", "ddc.sema.generic-duplicate-type",
+                                  "ddc.sema.generic-duplicate-default"};
+    int index;
+    for (index = 0; index < 3; index += 1) {
+        Fixture fixture;
+        fixture_init(&fixture, sources[index]);
+        parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                               &fixture.options, &fixture.unit);
+        CHECK(fixture.diagnostics.error_count > 0);
+        CHECK(fixture.diagnostics.first != NULL);
+        if (fixture.diagnostics.first != NULL) {
+            CHECK(strcmp(fixture.diagnostics.first->code, codes[index]) == 0);
+        }
+        fixture_free(&fixture);
+    }
+}
+
+static void test_constexpr_objects(void) {
+    Fixture fixture;
+    Obj *object;
+    fixture_init(&fixture, "constexpr int limit = 8;\nconstexpr int doubled = limit * 2;\n"
+                           "int table[limit];\nint wide[doubled];\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    /* A constexpr object is usable as an array bound, so it must have been
+       substituted as a constant rather than emitted as an object. */
+    object = find_object(&fixture.unit, "table");
+    CHECK(object != NULL && object->type->length == 8);
+    object = find_object(&fixture.unit, "wide");
+    CHECK(object != NULL && object->type->length == 16);
+    fixture_free(&fixture);
+}
+
+static void test_constexpr_requires_a_constant(void) {
+    Fixture missing;
+    Fixture variable;
+    fixture_init(&missing, "constexpr int a;\n");
+    parse_translation_unit(&missing.tokens, &missing.diagnostics, &missing.arena,
+                           &missing.options, &missing.unit);
+    CHECK(missing.diagnostics.error_count > 0);
+    CHECK(missing.diagnostics.first != NULL);
+    if (missing.diagnostics.first != NULL) {
+        CHECK(strcmp(missing.diagnostics.first->code, "ddc.sema.constexpr-needs-initialiser") == 0);
+    }
+    fixture_free(&missing);
+
+    fixture_init(&variable, "int runtime;\nconstexpr int a = runtime;\n");
+    parse_translation_unit(&variable.tokens, &variable.diagnostics, &variable.arena,
+                           &variable.options, &variable.unit);
+    CHECK(variable.diagnostics.error_count > 0);
+    fixture_free(&variable);
+}
+
+static void test_enum_fixed_underlying_type(void) {
+    Fixture fixture;
+    Type *found;
+    fixture_init(&fixture, "enum Colour : unsigned char { RED, GREEN, BLUE };\n"
+                           "enum Wide : long long { HUGE = 5000000000 };\n"
+                           "enum Plain { A, B };\n"
+                           "enum Colour colour;\nenum Wide wide;\nenum Plain plain;\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    found = find_object(&fixture.unit, "colour") != NULL
+                ? find_object(&fixture.unit, "colour")->type
+                : NULL;
+    CHECK(found != NULL && found->size == 1);
+    CHECK(found != NULL && found->has_fixed_underlying == 1);
+    CHECK(found != NULL && found->is_unsigned == 1);
+    found = find_object(&fixture.unit, "wide") != NULL
+                ? find_object(&fixture.unit, "wide")->type
+                : NULL;
+    CHECK(found != NULL && found->size == 8);
+    /* An enumeration without a fixed underlying type keeps the default. */
+    found = find_object(&fixture.unit, "plain") != NULL
+                ? find_object(&fixture.unit, "plain")->type
+                : NULL;
+    CHECK(found != NULL && found->size == 4);
+    CHECK(found != NULL && found->has_fixed_underlying == 0);
+    fixture_free(&fixture);
+}
+
+static void test_enum_underlying_must_be_integer(void) {
+    Fixture fixture;
+    fixture_init(&fixture, "enum Bad : double { X };\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count > 0);
+    CHECK(fixture.diagnostics.first != NULL);
+    if (fixture.diagnostics.first != NULL) {
+        CHECK(strcmp(fixture.diagnostics.first->code, "ddc.sema.enum-underlying-type") == 0);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_unreachable_terminates_a_block(void) {
+    Pipeline pipeline;
+    IrFunc *function = pipeline_run(&pipeline, "int f(int x) { if (x) return 1; unreachable(); }",
+                                    0);
+    CHECK(pipeline.fixture.diagnostics.error_count == 0);
+    CHECK(count_op(function, IR_UNREACHABLE) == 1);
+    fixture_free(&pipeline.fixture);
+}
+
+/* Runs the lexer and preprocessor over `source`, then returns the token
+   spelling at `index` in the expanded stream. */
+static void pp_fixture(Fixture *fixture, const char *source) {
+    TokenStream expanded;
+    IncludePaths includes;
+    fixture_init(fixture, source);
+    memset(&expanded, 0, sizeof(expanded));
+    includes.paths = NULL;
+    includes.count = 0;
+    pp_run(&fixture->tokens, &fixture->file, &fixture->diagnostics, &fixture->arena,
+           &fixture->options, &includes, &expanded);
+    free(fixture->tokens.tokens);
+    fixture->tokens = expanded;
+}
+
+static void test_preprocessor_object_macros(void) {
+    Fixture fixture;
+    pp_fixture(&fixture, "#define LIMIT 10\n#define NAME LIMIT\nint a = NAME;\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    /* int a = 10 ; EOF */
+    CHECK(fixture.tokens.count == 6);
+    CHECK(fixture.tokens.tokens[3].kind == T_INT_LIT);
+    CHECK(fixture.tokens.tokens[3].value == 10);
+    fixture_free(&fixture);
+}
+
+static void test_preprocessor_function_macros(void) {
+    Fixture fixture;
+    Obj *object;
+    pp_fixture(&fixture, "#define SQUARE(x) ((x) * (x))\nint a = SQUARE(3);\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    object = find_object(&fixture.unit, "a");
+    CHECK(object != NULL && object->init_bytes != NULL && object->init_bytes[0] == 9);
+    fixture_free(&fixture);
+}
+
+/* Walks `count` notes of `diagnostic` and checks each message in turn. */
+static void check_notes(Diagnostic *diagnostic, const char **messages, int count) {
+    Diagnostic *note = diagnostic != NULL ? diagnostic->notes : NULL;
+    int index;
+    for (index = 0; index < count; index += 1) {
+        CHECK(note != NULL);
+        if (note == NULL) return;
+        CHECK(strcmp(note->message, messages[index]) == 0);
+        note = note->next;
+    }
+    CHECK(note == NULL);
+}
+
+static void test_macro_backtrace_records_the_chain(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    const char *expected[2];
+    expected[0] = "in expansion of macro 'BAD_SHIFT'";
+    expected[1] = "'BAD_SHIFT' is defined here";
+    pp_fixture(&fixture,
+               "#define BAD_SHIFT(x) ((x) << \"no\")\nint f(int a) { return BAD_SHIFT(a); }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.type.invalid-shift-operand");
+    CHECK(diagnostic != NULL);
+    check_notes(diagnostic, expected, 2);
+    if (diagnostic != NULL && diagnostic->notes != NULL) {
+        /* The fault is reported where the macro was used, and the backtrace
+           carries the definition. */
+        CHECK(diagnostic->notes->span.start == diagnostic->span.start);
+        CHECK(diagnostic->notes->next->span.start == 8);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_macro_backtrace_reports_nested_expansions(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    const char *expected[4];
+    expected[0] = "in expansion of macro 'INNER'";
+    expected[1] = "'INNER' is defined here";
+    expected[2] = "in expansion of macro 'OUTER'";
+    expected[3] = "'OUTER' is defined here";
+    pp_fixture(&fixture, "#define INNER(x) ((x) << \"no\")\n#define OUTER(x) INNER(x)\n"
+                         "int f(int a) { return OUTER(a); }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.type.invalid-shift-operand");
+    CHECK(diagnostic != NULL);
+    /* The chain reads from the innermost macro outwards. */
+    check_notes(diagnostic, expected, 4);
+    fixture_free(&fixture);
+}
+
+static void test_macro_backtrace_keeps_only_what_is_certain(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    const char *expected[2];
+    expected[0] = "in expansion of macro 'PAIR'";
+    expected[1] = "'PAIR' is defined here";
+    /* Two expansions of BAD share the offset, and PAIR contributes tokens of
+       its own there too, so only the step every token agrees on is reported. */
+    pp_fixture(&fixture, "#define BAD(x) ((x) << \"no\")\n#define PAIR(x) (BAD(x) + BAD(x))\n"
+                         "int f(int a) { return PAIR(a); }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.type.invalid-shift-operand");
+    CHECK(diagnostic != NULL);
+    check_notes(diagnostic, expected, 2);
+    fixture_free(&fixture);
+}
+
+static void test_macro_argument_keeps_its_own_position(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    const char *source = "#define USE(x) ((x) + 1)\nint f(void) { return USE(missing); }\n";
+    /* An argument is text the user wrote at the call, so a fault in it is
+       reported there and carries no backtrace. */
+    pp_fixture(&fixture, source);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.sema.undeclared-identifier");
+    CHECK(diagnostic != NULL);
+    if (diagnostic != NULL) {
+        CHECK(diagnostic->span.start == (int)(strstr(source, "missing") - source));
+        CHECK(diagnostic->notes == NULL);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_macro_defined_at_the_end_of_an_include(void) {
+    Fixture fixture;
+    const char *path = "unit_tail_define.h";
+    FILE *header = fopen(path, "wb");
+    CHECK(header != NULL);
+    if (header == NULL) return;
+    /* The #define is the last thing in the file, so the EOF token follows it
+       directly and must not become part of the macro body. */
+    fputs("#define TAIL 7", header);
+    fclose(header);
+    pp_fixture(&fixture, "#include \"unit_tail_define.h\"\nint a = TAIL;\n");
+    remove(path);
+    CHECK(fixture.diagnostics.error_count == 0);
+    /* int a = 7 ; EOF — using the macro must not end the translation unit. */
+    CHECK(fixture.tokens.count == 6);
+    if (fixture.tokens.count == 6) {
+        CHECK(fixture.tokens.tokens[3].kind == T_INT_LIT);
+        CHECK(fixture.tokens.tokens[3].value == 7);
+        CHECK(fixture.tokens.tokens[4].kind == T_SEMI);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_expansion_table_merges_divergent_chains(void) {
+    Fixture fixture;
+    DiagExpansion outer;
+    DiagExpansion first;
+    DiagExpansion second;
+    fixture_init(&fixture, "int a;\n");
+    outer.outer = NULL;
+    outer.macro = "OUTER";
+    outer.use = 10;
+    outer.definition = 0;
+    first.outer = &outer;
+    first.macro = "FIRST";
+    first.use = 10;
+    first.definition = 2;
+    second = first;
+    second.macro = "SECOND";
+
+    diag_register_expansion(&fixture.diagnostics, 10, &first);
+    CHECK(diag_expansion_at(&fixture.diagnostics, 10) == &first);
+    /* A second, different chain at the same offset falls back to the step they
+       agree on rather than guessing between them. */
+    diag_register_expansion(&fixture.diagnostics, 10, &second);
+    CHECK(diag_expansion_at(&fixture.diagnostics, 10) == &outer);
+    /* An offset with nothing registered has no backtrace. */
+    CHECK(diag_expansion_at(&fixture.diagnostics, 11) == NULL);
+    CHECK(diag_expansion_at(&fixture.diagnostics, -1) == NULL);
+
+    /* Registrations that describe the same step keep their detail, whichever
+       row they landed in. */
+    diag_register_expansion(&fixture.diagnostics, 20, &first);
+    diag_register_expansion(&fixture.diagnostics, 21, &outer);
+    diag_register_expansion(&fixture.diagnostics, 20, &first);
+    CHECK(diag_expansion_at(&fixture.diagnostics, 20) == &first);
+    fixture_free(&fixture);
+}
+
+static void test_no_fix_is_offered_inside_a_macro_expansion(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    /* The ';' is missing after a macro expansion, so the only position ddc
+       could edit lies inside the '#define'. It offers nothing rather than
+       rewriting the macro. */
+    pp_fixture(&fixture, "#define VALUE 1\nint f(void) { int a = VALUE\n    return a; }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.parse.expected-token");
+    CHECK(diagnostic != NULL);
+    if (diagnostic != NULL) CHECK(diagnostic->fixes == NULL);
+    fixture_free(&fixture);
+}
+
+static void test_no_fix_is_offered_inside_a_macro_invocation(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    /* The last token of the expansion is the argument, which keeps its own
+       position — inside the call. An insertion there would produce 'USE(a;)'. */
+    pp_fixture(&fixture, "#define USE(x) (void)x\nvoid g(int);\n"
+                         "void f(int a) { USE(a)\n    g(a); }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.parse.expected-token");
+    CHECK(diagnostic != NULL);
+    if (diagnostic != NULL) CHECK(diagnostic->fixes == NULL);
+    fixture_free(&fixture);
+}
+
+static void test_no_fix_is_offered_after_a_pasted_token(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    /* A pasted token's length describes the concatenation rather than a range
+       of source, so nothing may be positioned relative to it. */
+    pp_fixture(&fixture, "#define CAT(a,b) a##b\nint CAT(foo,bar)\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.parse.expected-token");
+    CHECK(diagnostic != NULL);
+    if (diagnostic != NULL) CHECK(diagnostic->fixes == NULL);
+    fixture_free(&fixture);
+}
+
+static void test_preprocessor_name_without_parens_is_not_expanded(void) {
+    Fixture fixture;
+    /* A function-like macro name not followed by '(' stays an identifier. */
+    pp_fixture(&fixture, "#define F(x) 1\nint F;\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    CHECK(fixture.tokens.tokens[1].kind == T_IDENT);
+    CHECK(strcmp(fixture.tokens.tokens[1].text, "F") == 0);
+    fixture_free(&fixture);
+}
+
+static void test_preprocessor_stringify_and_paste(void) {
+    Fixture fixture;
+    pp_fixture(&fixture, "#define STR(x) #x\n#define XSTR(x) STR(x)\n#define V 7\n"
+                         "#define CAT(a, b) a##b\n"
+                         "char *direct = STR(V);\nchar *indirect = XSTR(V);\nint CAT(my, var);\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    {
+        int index;
+        int found_direct = 0;
+        int found_indirect = 0;
+        int found_pasted = 0;
+        for (index = 0; index < fixture.tokens.count; index += 1) {
+            Token *token = &fixture.tokens.tokens[index];
+            if (token->kind == T_STR_LIT && token->string_data != NULL) {
+                /* # does not expand its operand; an extra level does. */
+                if (strcmp(token->string_data, "V") == 0) found_direct = 1;
+                if (strcmp(token->string_data, "7") == 0) found_indirect = 1;
+            }
+            if (token->kind == T_IDENT && token->text != NULL &&
+                strcmp(token->text, "myvar") == 0) {
+                found_pasted = 1;
+            }
+        }
+        CHECK(found_direct == 1);
+        CHECK(found_indirect == 1);
+        CHECK(found_pasted == 1);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_preprocessor_conditionals(void) {
+    Fixture fixture;
+    Obj *object;
+    pp_fixture(&fixture, "#define V 3\n"
+                         "#if V == 1\nint a = 10;\n#elif V == 2\nint a = 20;\n"
+                         "#elif V == 3\nint a = 30;\n#else\nint a = 40;\n#endif\n"
+                         "#ifdef V\nint b = 1;\n#else\nint b = 2;\n#endif\n"
+                         "#ifndef NOPE\nint c = 1;\n#else\nint c = 2;\n#endif\n"
+                         "#if defined(V) && !defined(NOPE)\nint d = 1;\n#else\nint d = 2;\n#endif\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 0);
+    object = find_object(&fixture.unit, "a");
+    CHECK(object != NULL && object->init_bytes[0] == 30);
+    object = find_object(&fixture.unit, "b");
+    CHECK(object != NULL && object->init_bytes[0] == 1);
+    object = find_object(&fixture.unit, "c");
+    CHECK(object != NULL && object->init_bytes[0] == 1);
+    object = find_object(&fixture.unit, "d");
+    CHECK(object != NULL && object->init_bytes[0] == 1);
+    fixture_free(&fixture);
+}
+
+static void test_preprocessor_nested_conditionals(void) {
+    Fixture fixture;
+    Obj *object;
+    pp_fixture(&fixture, "#define V 3\n#if V > 1\n#  if V > 2\nint a = 2;\n"
+                         "#  else\nint a = 1;\n#  endif\n#else\nint a = 0;\n#endif\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    object = find_object(&fixture.unit, "a");
+    CHECK(object != NULL && object->init_bytes[0] == 2);
+    fixture_free(&fixture);
+}
+
+static void test_preprocessor_undef_and_redefine(void) {
+    Fixture fixture;
+    pp_fixture(&fixture, "#define V 1\n#undef V\n#ifdef V\nint bad;\n#endif\n"
+                         "#define V 2\nint a = V;\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    {
+        int index;
+        int saw_bad = 0;
+        for (index = 0; index < fixture.tokens.count; index += 1) {
+            if (fixture.tokens.tokens[index].text != NULL &&
+                strcmp(fixture.tokens.tokens[index].text, "bad") == 0) {
+                saw_bad = 1;
+            }
+        }
+        CHECK(saw_bad == 0);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_preprocessor_recursion_terminates(void) {
+    Fixture fixture;
+    /* Blue paint: the inner name must not be expanded again. */
+    pp_fixture(&fixture, "#define X X + 1\n#define A B\n#define B A\nint a = X;\nint b = A;\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    CHECK(fixture.tokens.count > 0);
+    fixture_free(&fixture);
+}
+
+static void test_preprocessor_variadic_macros(void) {
+    Fixture fixture;
+    pp_fixture(&fixture, "#define CALL(f, ...) f(__VA_ARGS__)\n"
+                         "#define OPT(f, ...) f(0 __VA_OPT__(,) __VA_ARGS__)\n"
+                         "int a = CALL(g, 1, 2);\nint b = OPT(h);\nint c = OPT(h, 9);\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    {
+        int index;
+        int commas_after_zero = 0;
+        for (index = 0; index + 1 < fixture.tokens.count; index += 1) {
+            if (fixture.tokens.tokens[index].kind == T_INT_LIT &&
+                fixture.tokens.tokens[index].value == 0 &&
+                fixture.tokens.tokens[index + 1].kind == T_COMMA) {
+                commas_after_zero += 1;
+            }
+        }
+        /* __VA_OPT__ contributes the comma only for the call that has a
+           variadic argument. */
+        CHECK(commas_after_zero == 1);
+    }
+    fixture_free(&fixture);
+}
+
+static void test_preprocessor_predefined_macros(void) {
+    Fixture fixture;
+    Obj *object;
+    pp_fixture(&fixture, "int a = __STDC__;\nint b = __STDC_VERSION__ >= 202311L;\n"
+                         "int c = __LINE__;\n");
+    CHECK(fixture.diagnostics.error_count == 0);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+                           &fixture.options, &fixture.unit);
+    object = find_object(&fixture.unit, "a");
+    CHECK(object != NULL && object->init_bytes[0] == 1);
+    object = find_object(&fixture.unit, "b");
+    CHECK(object != NULL && object->init_bytes[0] == 1);
+    object = find_object(&fixture.unit, "c");
+    CHECK(object != NULL && object->init_bytes[0] == 3);
+    fixture_free(&fixture);
+}
+
+static void test_preprocessor_errors(void) {
+    static const char *sources[] = {"#include \"definitely-not-there.h\"\n",
+                                    "#error something went wrong\n", "#endif\n",
+                                    "#frobnicate\n", "#if 1\n"};
+    static const char *codes[] = {"ddc.pp.include-not-found", "ddc.pp.error-directive",
+                                  "ddc.pp.unbalanced-conditional", "ddc.pp.unknown-directive",
+                                  "ddc.pp.unbalanced-conditional"};
+    int index;
+    for (index = 0; index < 5; index += 1) {
+        Fixture fixture;
+        pp_fixture(&fixture, sources[index]);
+        CHECK(fixture.diagnostics.error_count > 0);
+        CHECK(fixture.diagnostics.first != NULL);
+        if (fixture.diagnostics.first != NULL) {
+            CHECK(strcmp(fixture.diagnostics.first->code, codes[index]) == 0);
+        }
+        fixture_free(&fixture);
+    }
+}
+
 int main(void) {
     test_lexer_basics();
     test_lexer_strings_and_comments();
@@ -424,7 +2726,105 @@ int main(void) {
     test_constant_propagation();
     test_loop_invariant_hoisting();
     test_optimiser_reduces_cost();
+    test_address_selection();
+    test_global_relocation_emission();
+    test_address_displacements();
+    test_address_spills();
+    test_register_coalescing();
+    test_direct_coff_scope();
+    test_select_types();
+    test_select_optimisation();
+    test_direct_ir_rejections();
+    test_memory_and_frames();
+    test_float_boolean_conversion();
+    test_diagnostic_accumulation();
+    test_diagnostic_ordering();
+    test_diagnostic_spans_and_labels();
+    test_diagnostic_fixes();
+    test_diagnostic_fix_rendering();
+    test_parse_suggests_missing_semicolon();
+    test_parse_suggests_the_other_member_operator();
+    test_parse_offers_no_fix_for_an_unknown_member();
+    test_macro_backtrace_records_the_chain();
+    test_macro_backtrace_reports_nested_expansions();
+    test_macro_backtrace_keeps_only_what_is_certain();
+    test_macro_argument_keeps_its_own_position();
+    test_macro_defined_at_the_end_of_an_include();
+    test_expansion_table_merges_divergent_chains();
+    test_no_fix_is_offered_inside_a_macro_expansion();
+    test_no_fix_is_offered_inside_a_macro_invocation();
+    test_no_fix_is_offered_after_a_pasted_token();
+    test_diagnostic_error_limit();
+    test_diagnostic_flush_clears();
+    test_diagnostic_warning_groups();
+    test_diagnostic_warning_options();
+    test_diagnostic_suppress_all();
+    test_unused_variable_is_off_until_asked_for();
+    test_unused_parameter_belongs_to_extra();
+    test_maybe_unused_silences_the_unused_groups();
+    test_auto_local_is_reported_once();
+    test_shadow_is_opt_in();
+    test_explicitly_enabled_group_still_obeys_werror();
+    test_alignas_sets_the_declared_alignment();
+    test_alignas_constraints_are_reported();
+    test_alignas_survives_a_redeclaration();
+    test_literal_prefixes_are_lexed();
+    test_universal_character_names();
+    test_literal_prefix_errors();
+    test_c23_keywords_are_standard_gated();
+    test_underscore_spellings_work_in_c11();
+    test_standard_from_name();
+    test_digit_separators();
+    test_binary_literals();
+    test_static_assert_reports_failure();
+    test_true_false_are_bool();
+    test_empty_initializer_zeroes();
+    test_label_at_end_of_block();
+    test_defer_requires_the_extension();
+    test_defer_rejects_jumps_out();
+    test_defer_rejects_jumps_into_body();
+    test_defer_rejects_bypassed_registration();
+    test_defer_validates_label_targets();
+    test_defer_lowers_labels_and_gotos();
+    test_defer_allows_loops_inside_the_body();
+    test_noreturn_declarations();
+    test_noreturn_rejects_invalid_attributes();
+    test_noreturn_expression_control_flow();
+    test_noreturn_reachable_alternatives();
+    test_noreturn_redeclarations_and_pointers();
+    test_noreturn_preserves_effects_and_skips_cleanup();
+    test_typeof_resolves_types();
+    test_auto_infers_from_initialiser();
+    test_auto_requires_an_initialiser();
+    test_auto_is_a_storage_class_in_c11();
+    test_nullptr_is_a_null_pointer_constant();
+    test_attributes_are_accepted_and_unknown_ones_warn();
+    test_designated_initialisers();
+    test_designator_errors();
+    test_compound_literals();
+    test_generic_selection();
+    test_generic_errors();
+    test_constexpr_objects();
+    test_constexpr_requires_a_constant();
+    test_enum_fixed_underlying_type();
+    test_enum_underlying_must_be_integer();
+    test_unreachable_terminates_a_block();
+    test_preprocessor_object_macros();
+    test_preprocessor_function_macros();
+    test_preprocessor_name_without_parens_is_not_expanded();
+    test_preprocessor_stringify_and_paste();
+    test_preprocessor_conditionals();
+    test_preprocessor_nested_conditionals();
+    test_preprocessor_undef_and_redefine();
+    test_preprocessor_recursion_terminates();
+    test_preprocessor_variadic_macros();
+    test_preprocessor_predefined_macros();
+    test_preprocessor_errors();
+    checks_failed += run_coff_tests();
+    checks_failed += run_x64_encode_tests();
+    checks_failed += run_pp_directive_tests();
+    checks_failed += run_conformance_tests();
 
-    printf("%d checks, %d failures\n", checks_run, checks_failed);
+    printf("%d core checks, %d total failures\n", checks_run, checks_failed);
     return checks_failed == 0 ? 0 : 1;
 }

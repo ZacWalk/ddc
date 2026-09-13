@@ -3,11 +3,11 @@
 int printf(const char *format, ...);
 
 unsigned int rotate_left(unsigned int value, int amount) {
-    return (value << amount) | (value >> (32 - amount));
+    return (value << amount) | (value >> ((32 - amount) & 31));
 }
 
 unsigned int rotate_right(unsigned int value, int amount) {
-    return (value >> amount) | (value << (32 - amount));
+    return (value >> amount) | (value << ((32 - amount) & 31));
 }
 
 unsigned int mix(unsigned int value) {
@@ -54,7 +54,7 @@ int main(void) {
         unsigned int accumulator = 1u;
         int step;
         for (step = 0; step < 16; step = step + 1) {
-            accumulator = (accumulator << (step & 7)) | (accumulator >> (8 - (step & 7) + 24));
+            accumulator = (accumulator << (step & 7)) | (accumulator >> ((32 - (step & 7)) & 31));
             accumulator = accumulator + 1u;
         }
         if (accumulator == 0u) return 8;

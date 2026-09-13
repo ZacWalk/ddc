@@ -6,6 +6,26 @@ on:
 permissions:
   contents: read
 jobs:
+  pedantic:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure strict C11 build
+        run: >-
+          cmake -S . -B build/pedantic -G Ninja
+          -DCMAKE_C_COMPILER=${{ matrix.compiler }}
+          -DCMAKE_BUILD_TYPE=Debug -DDDC_PEDANTIC=ON
+      - name: Build compiler and unit tests
+        run: cmake --build build/pedantic
+      - name: Run portable tests
+        run: ctest --test-dir build/pedantic --output-on-failure
+
   build:
     strategy:
       fail-fast: false

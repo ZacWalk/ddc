@@ -7,12 +7,15 @@
 # Every program is additionally compiled at -O0 and at -O2 and the two runs are
 # compared. Differential testing like this is the most effective way to catch an
 # optimiser that changes observable behaviour.
+# -DirectCoff also runs MASM at each level and compares both output streams.
 
 param(
     [Parameter(Mandatory = $true)][string] $Ddc,
     [string] $SourceDir = (Split-Path -Parent $PSScriptRoot),
     [string] $WorkDir = (Join-Path ([System.IO.Path]::GetTempPath()) 'ddc-exec'),
-    [int] $TimeoutSeconds = 20
+    [int] $TimeoutSeconds = 20,
+    [switch] $DirectCoff,
+    [string] $Programs = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,63 +41,96 @@ function Invoke-Program {
         TimedOut = $false
         ExitCode = $process.ExitCode
         Output   = ($stdout.Result -replace "`r`n", "`n")
-        Error    = $stderr.Result
+        Error    = ($stderr.Result -replace "`r`n", "`n")
     }
 }
 
 $passed = 0
 $failed = 0
 $failures = New-Object System.Collections.Generic.List[string]
+$sources = @(Get-ChildItem -Path (Join-Path $SourceDir 'tests\exec\*.c') | Sort-Object Name)
+$backends = @('masm')
+if ($DirectCoff) { $backends += 'direct' }
+if ($Programs) {
+    $names = $Programs.Split(',')
+    foreach ($name in $names) {
+        if ($name -notin $sources.BaseName) { throw "Unknown execution test: $name" }
+    }
+    $sources = @($sources | Where-Object { $_.BaseName -in $names })
+}
 
-foreach ($source in Get-ChildItem -Path (Join-Path $SourceDir 'tests/exec/*.c') | Sort-Object Name) {
+foreach ($source in $sources) {
     $name = $source.BaseName
     $results = @{}
     $broken = $false
+    $expectedFile = Join-Path $SourceDir "tests\exec\$name.expected"
+    $hasExpected = Test-Path $expectedFile
+    $expected = if ($hasExpected) { (Get-Content -Raw $expectedFile) -replace "`r`n", "`n" } else { '' }
+
+    # An optional NAME.flags file supplies extra compiler arguments, one per
+    # line, for programs that need a non-default dialect such as -fdefer.
+    $flagsFile = Join-Path $SourceDir "tests\exec\$name.flags"
+    $extraArgs = @()
+    if (Test-Path $flagsFile) {
+        $extraArgs = @(Get-Content $flagsFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    }
 
     foreach ($level in @('-O0', '-O2')) {
-        $executable = Join-Path $WorkDir "$name$level.exe"
-        if (Test-Path $executable) { Remove-Item $executable -Force }
+        foreach ($backend in $backends) {
+            $key = "$backend$level"
+            $executable = Join-Path $WorkDir "$name-$key.exe"
+            if (Test-Path $executable) { Remove-Item $executable -Force }
+            $compilerArgs = @()
+            if ($backend -eq 'direct') { $compilerArgs += '--direct-coff' }
+            $compilerArgs += $extraArgs
 
-        $compileOutput = & $Ddc $level $source.FullName -o $executable 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            $failed++
-            $failures.Add("${name} ${level}: compilation failed with $LASTEXITCODE`n$($compileOutput -join "`n")")
+            $compileOutput = & $Ddc @compilerArgs $level $source.FullName -o $executable 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                $failures.Add("${name} ${key}: compilation failed with $LASTEXITCODE`n$($compileOutput -join "`n")")
+                $broken = $true
+                break
+            }
+
+            $run = Invoke-Program -Path $executable -Timeout $TimeoutSeconds
+            if ($run.TimedOut) {
+                $failures.Add("${name} ${key}: timed out after $TimeoutSeconds seconds")
+                $broken = $true
+                break
+            }
+            if ($run.ExitCode -ne 0) {
+                $failures.Add("${name} ${key}: exited with $($run.ExitCode)`n$($run.Output)$($run.Error)")
+                $broken = $true
+                break
+            }
+            if ($hasExpected -and $run.Output -ne $expected) {
+                $failures.Add("${name} ${key}: output mismatch`n--- expected ---`n$expected`n--- actual ---`n$($run.Output)")
+                $broken = $true
+                break
+            }
+            $results[$key] = $run
+        }
+        if ($broken) { break }
+
+        if ($DirectCoff -and
+            ($results["masm$level"].Output -ne $results["direct$level"].Output -or
+             $results["masm$level"].Error -ne $results["direct$level"].Error)) {
+            $failures.Add("${name} ${level}: MASM and direct COFF disagree`n--- MASM stdout ---`n$($results["masm$level"].Output)`n--- direct stdout ---`n$($results["direct$level"].Output)`n--- MASM stderr ---`n$($results["masm$level"].Error)`n--- direct stderr ---`n$($results["direct$level"].Error)")
             $broken = $true
             break
         }
+    }
+    if ($broken) { $failed++; continue }
 
-        $run = Invoke-Program -Path $executable -Timeout $TimeoutSeconds
-        if ($run.TimedOut) {
-            $failed++
-            $failures.Add("${name} ${level}: timed out after $TimeoutSeconds seconds")
+    foreach ($backend in $backends) {
+        $unoptimized = $results["$backend-O0"]
+        $optimized = $results["$backend-O2"]
+        if ($unoptimized.Output -ne $optimized.Output -or $unoptimized.Error -ne $optimized.Error) {
+            $failures.Add("${name} ${backend}: -O0 and -O2 disagree`n--- -O0 stdout ---`n$($unoptimized.Output)`n--- -O2 stdout ---`n$($optimized.Output)`n--- -O0 stderr ---`n$($unoptimized.Error)`n--- -O2 stderr ---`n$($optimized.Error)")
             $broken = $true
             break
         }
-        if ($run.ExitCode -ne 0) {
-            $failed++
-            $failures.Add("${name} ${level}: exited with $($run.ExitCode)`n$($run.Output)$($run.Error)")
-            $broken = $true
-            break
-        }
-        $results[$level] = $run
     }
-    if ($broken) { continue }
-
-    if ($results['-O0'].Output -ne $results['-O2'].Output) {
-        $failed++
-        $failures.Add("${name}: -O0 and -O2 disagree`n--- -O0 ---`n$($results['-O0'].Output)`n--- -O2 ---`n$($results['-O2'].Output)")
-        continue
-    }
-
-    $expectedFile = Join-Path $SourceDir "tests/exec/$name.expected"
-    if (Test-Path $expectedFile) {
-        $expected = (Get-Content -Raw $expectedFile) -replace "`r`n", "`n"
-        if ($results['-O2'].Output -ne $expected) {
-            $failed++
-            $failures.Add("${name}: output mismatch`n--- expected ---`n$expected`n--- actual ---`n$($results['-O2'].Output)")
-            continue
-        }
-    }
+    if ($broken) { $failed++; continue }
 
     $passed++
     Write-Host "pass $name"

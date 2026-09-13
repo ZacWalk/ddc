@@ -5,8 +5,37 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
+
 #define ARENA_MIN_BLOCK (256 * 1024)
 #define ARENA_ALIGN 16
+
+int read_file_identity(const char *path, unsigned long long *device,
+                       unsigned long long *number) {
+#ifdef _WIN32
+    BY_HANDLE_FILE_INFORMATION information;
+    HANDLE handle = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    int ok;
+    if (handle == INVALID_HANDLE_VALUE) return 0;
+    ok = GetFileInformationByHandle(handle, &information) != 0;
+    CloseHandle(handle);
+    if (!ok) return 0;
+    *device = information.dwVolumeSerialNumber;
+    *number = ((unsigned long long)information.nFileIndexHigh << 32) |
+              information.nFileIndexLow;
+#else
+    struct stat information;
+    if (stat(path, &information) != 0) return 0;
+    *device = (unsigned long long)information.st_dev;
+    *number = (unsigned long long)information.st_ino;
+#endif
+    return 1;
+}
 
 void arena_init(Arena *arena) { arena->head = NULL; }
 

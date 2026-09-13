@@ -26,7 +26,8 @@ typedef enum {
     TY_FUNC,
     TY_STRUCT,
     TY_UNION,
-    TY_ENUM
+    TY_ENUM,
+    TY_AUTO /* placeholder for C23 `auto`, replaced by the initialiser's type */
 } TypeKind;
 
 typedef struct Type Type;
@@ -39,12 +40,15 @@ struct Member {
     const char *name;
     int offset;
     int index;
+    int align; /* alignas on the member, or 0 for the type's own alignment */
 };
 
 struct Param {
     Param *next;
     Type *type;
     const char *name;
+    int offset;                    /* source location of the parameter's name */
+    unsigned char is_maybe_unused; /* [[maybe_unused]] on the parameter */
 };
 
 struct Type {
@@ -57,6 +61,7 @@ struct Type {
     unsigned char is_complete;
     unsigned char is_variadic;
     unsigned char has_prototype;
+    unsigned char has_fixed_underlying; /* C23 `enum E : T` */
 
     Type *base;       /* pointee, array element, or function return type */
     long long length; /* array element count, -1 when unspecified */
@@ -86,6 +91,7 @@ Type *type_llong(void);
 Type *type_ullong(void);
 Type *type_float(void);
 Type *type_double(void);
+Type *type_auto(void);
 
 Type *type_pointer_to(Arena *arena, Type *base);
 Type *type_array_of(Arena *arena, Type *base, long long length);

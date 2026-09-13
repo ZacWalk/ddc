@@ -64,6 +64,9 @@ typedef enum {
     ND_BREAK,
     ND_CONTINUE,
     ND_VAR_DECL, /* local declaration with optional initialiser list */
+    ND_DEFER,    /* defer statement (N3199); body runs on scope exit */
+    ND_COMPOUND_LITERAL, /* (type){...}; var is the unnamed object */
+    ND_UNREACHABLE,      /* C23 unreachable(); control must not arrive here */
 
     ND_KIND_COUNT
 } NodeKind;
@@ -117,6 +120,7 @@ struct Node {
     Node *default_case;
     long long case_end; /* ND_CASE upper bound for GNU ranges */
     unsigned char is_default;
+    unsigned char has_initializer; /* ND_VAR_DECL had '=', even if `= {}` */
     int label_id;       /* unique id for ND_CASE and ND_LABEL within a function */
 
     InitElem *init_list; /* ND_VAR_DECL */
@@ -135,7 +139,12 @@ struct Obj {
     unsigned char is_extern;
     unsigned char is_definition;
     unsigned char is_referenced;
+    unsigned char is_parameter;
+    unsigned char is_maybe_unused; /* [[maybe_unused]]: silence the unused groups */
+    int align; /* alignas on the declaration, or 0 for the type's own alignment */
     unsigned char is_string_literal;
+    unsigned char is_compound_literal;
+    unsigned char is_constexpr;
 
     long long enum_value; /* OBJ_ENUM_CONST */
 
@@ -155,6 +164,7 @@ struct Obj {
     Node *body;
     unsigned char is_variadic;
     unsigned char is_inline;
+    unsigned char is_noreturn; /* function entity property, not part of its type */
 };
 
 typedef struct {
