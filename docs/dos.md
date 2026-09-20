@@ -62,7 +62,11 @@ The startup:
 Nothing is aligned beyond a word, and a structure's members are packed to the byte, so `struct { char c; int i; }`
 takes three bytes; `alignas` raises a member's alignment up to 2 (`ddc.limit.over-alignment` beyond). The usual
 conversions follow from the sizes: `unsigned short` promotes to `unsigned int`, a decimal constant too big for `int` is
-a `long`, and `0x8000` is an `unsigned int`.
+a `long`, and `0x8000` is an `unsigned int`. Constant operations are checked at these sizes, so `1 << 15` and
+`(int)-32768 / -1` are faults, while `-32768 / -1` is a `long` quotient, and `'RIFF'` is a warning that keeps `0x4646`
+([constant operations](c23-conformance.md#constant-operations), [character constants](c23-conformance.md#character-constants-and-literals)).
+A shift by a count held in a variable is the processor's: an 8086 does not mask `CL`, where a 186 or later masks it to
+5 bits, and ddc relies on neither.
 
 ## Calling convention
 

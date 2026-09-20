@@ -99,6 +99,7 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/ddc_config.h.in"
 add_library(ddc_core STATIC
     src/util.c
     src/diag.c
+    src/constant.c
     src/target.c
     src/lex.c
     src/pp.c

@@ -1,7 +1,9 @@
 #include "parse.h"
 
+#include "constant.h"
 #include "target.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,7 +97,19 @@ static int is_typename(Parser* parser, int lookahead);
 static void parse_initializer(Parser* parser, Type* type, int base_offset, InitElem** head, InitElem** tail);
 static Node* convert_to(Parser* parser, Node* node, Type* target);
 static Node* decay(Parser* parser, Node* node);
-static int eval_const(Parser* parser, Node* node, long long* out);
+
+/* What evaluating a constant expression needs beyond its tree: where a fault is
+   reported, and whether one was found. A query has no report sink, so it reports
+   nothing and learns only whether the expression is constant. A faulted operation
+   evaluates to 0, so evaluation goes on and the fault is reported once. */
+typedef struct
+{
+	Diagnostics* report;
+	int faulted;
+} ConstEval;
+
+static int eval_const(ConstEval* ce, Node* node, long long* out);
+static int query_constant(Node* node, long long* out);
 
 /* ------------------------------------------------------------------ tokens */
 
@@ -395,7 +409,7 @@ static Node* fold_floating_cast(Parser* parser, Node* cast)
 	long long value;
 	if (target_model()->has_floating || cast->lhs == NULL || cast->lhs->type == NULL) return cast;
 	if (!type_is_integer(cast->type) || !type_is_float(cast->lhs->type)) return cast;
-	if (!eval_const(parser, cast, &value)) return cast;
+	if (!query_constant(cast, &value)) return cast;
 	return new_number(parser, value, cast->type, cast->offset);
 }
 
@@ -742,8 +756,11 @@ static Node* build_binary(Parser* parser, NodeKind kind, Node* left, Node* right
 			return new_error_node(parser, offset);
 		}
 		result = type_promote(left->type);
-		node = new_binary(parser, kind, convert_to(parser, left, result), convert_to(parser, right, type_int()),
-		                  offset);
+		/* The count keeps its own promoted type, as C does: converting it to int
+		   could change a constant count before it is checked. Lowering converts
+		   it to int, which is what the IR takes. */
+		node = new_binary(parser, kind, convert_to(parser, left, result),
+		                  convert_to(parser, right, type_promote(right->type)), offset);
 		node->type = result;
 		return node;
 	}
@@ -781,8 +798,8 @@ static Node* build_binary(Parser* parser, NodeKind kind, Node* left, Node* right
 
 /* --------------------------------------------------- constant  expressions */
 
-static int eval_const_addr(Parser* parser, Node* node, const char** symbol, long long* addend);
-static int eval_const_real(Parser* parser, Node* node, double* out);
+static int eval_const_addr(ConstEval* ce, Node* node, const char** symbol, long long* addend);
+static int eval_const_real(ConstEval* ce, Node* node, double* out);
 
 static int is_real_operand(const Node* node)
 {
@@ -790,18 +807,18 @@ static int is_real_operand(const Node* node)
 }
 
 /* Evaluates a constant used as a truth value, which may be floating. */
-static int eval_const_truth(Parser* parser, Node* node, int* truth)
+static int eval_const_truth(ConstEval* ce, Node* node, int* truth)
 {
 	if (is_real_operand(node))
 	{
 		double real;
-		if (!eval_const_real(parser, node, &real)) return 0;
+		if (!eval_const_real(ce, node, &real)) return 0;
 		*truth = real != 0.0;
 	}
 	else
 	{
 		long long value;
-		if (!eval_const(parser, node, &value)) return 0;
+		if (!eval_const(ce, node, &value)) return 0;
 		*truth = value != 0;
 	}
 	return 1;
@@ -823,33 +840,59 @@ static long long real_to_integer(double real, const Type* type)
 	return (long long)real;
 }
 
-static int eval_const_raw(Parser* parser, Node* node, long long* out);
+static int eval_const_raw(ConstEval* ce, Node* node, long long* out);
 
-/* Evaluates an integer constant expression. Each step is computed in 64 bits
-   and then reduced to the node's own type, as the arithmetic is in C: ~0u is
-   0xFFFFFFFF rather than -1, so (~0u >> 1) is INT_MAX. */
-static int eval_const(Parser* parser, Node* node, long long* out)
+/* The result's width and signedness, which an operator's arithmetic is done at:
+   the type its operands were converted to, as build_binary arranges. */
+static int node_bits(const Node* node)
 {
-	if (!eval_const_raw(parser, node, out)) return 0;
-	if (node->type != NULL && node->type->kind == TY_BOOL)
+	return node->type != NULL ? node->type->size * 8 : 64;
+}
+
+static int node_is_unsigned(const Node* node)
+{
+	return node->type != NULL && node->type->is_unsigned;
+}
+
+/* Settles a shift or division. A fault is reported to the evaluation's sink,
+   if it has one, and the operation evaluates to 0 so the rest can go on. */
+static int constant_result(ConstEval* ce, const Node* node, ConstFault fault, long long* out)
+{
+	if (fault != CONST_OK)
 	{
-		*out = *out != 0;
-	}
-	else if (node->type != NULL && type_is_integer(node->type) && node->type->size < 8)
-	{
-		int bits = node->type->size * 8;
-		unsigned long long mask = (1ull << bits) - 1ull;
-		unsigned long long truncated = (unsigned long long)*out & mask;
-		if (!node->type->is_unsigned && (truncated & (1ull << (bits - 1))) != 0)
-		{
-			truncated |= ~mask;
-		}
-		*out = (long long)truncated;
+		if (ce->report != NULL) const_report(ce->report, fault, node->kind == ND_MOD, node_bits(node), node->offset);
+		ce->faulted = 1;
+		*out = 0;
 	}
 	return 1;
 }
 
-static int eval_const_raw(Parser* parser, Node* node, long long* out)
+/* Evaluates an integer constant expression. Each step is computed in 64 bits
+   and then reduced to the node's own type, as the arithmetic is in C: ~0u is
+   0xFFFFFFFF rather than -1, so (~0u >> 1) is INT_MAX. */
+static int eval_const(ConstEval* ce, Node* node, long long* out)
+{
+	if (!eval_const_raw(ce, node, out)) return 0;
+	if (node->type != NULL && node->type->kind == TY_BOOL)
+	{
+		*out = *out != 0;
+	}
+	else if (node->type != NULL && type_is_integer(node->type))
+	{
+		*out = const_reduce((unsigned long long)*out, node->type->size * 8, node->type->is_unsigned);
+	}
+	return 1;
+}
+
+/* A faulted expression is not a constant for a query. Its operation stays in the
+   tree, so lowering reports it instead of a folded value hiding the fault. */
+static int query_constant(Node* node, long long* out)
+{
+	ConstEval query = {NULL, 0};
+	return eval_const(&query, node, out) && !query.faulted;
+}
+
+static int eval_const_raw(ConstEval* ce, Node* node, long long* out)
 {
 	long long left = 0;
 	long long right = 0;
@@ -872,10 +915,10 @@ static int eval_const_raw(Parser* parser, Node* node, long long* out)
 		if (is_real_operand(node->lhs))
 		{
 			double real;
-			if (!eval_const_real(parser, node->lhs, &real)) return 0;
+			if (!eval_const_real(ce, node->lhs, &real)) return 0;
 			value = real_to_integer(real, node->type);
 		}
-		else if (!eval_const(parser, node->lhs, &value))
+		else if (!eval_const(ce, node->lhs, &value))
 		{
 			return 0;
 		}
@@ -885,41 +928,31 @@ static int eval_const_raw(Parser* parser, Node* node, long long* out)
 		}
 		else if (node->type != NULL && type_is_integer(node->type))
 		{
-			int bits = node->type->size * 8;
-			if (bits < 64)
-			{
-				unsigned long long mask = (1ull << bits) - 1ull;
-				unsigned long long truncated = (unsigned long long)value & mask;
-				if (!node->type->is_unsigned && (truncated & (1ull << (bits - 1))) != 0)
-				{
-					truncated |= ~mask;
-				}
-				value = (long long)truncated;
-			}
+			value = const_reduce((unsigned long long)value, node->type->size * 8, node->type->is_unsigned);
 		}
 		*out = value;
 		return 1;
 	}
 	case ND_NEG:
-		if (!eval_const(parser, node->lhs, &left)) return 0;
+		if (!eval_const(ce, node->lhs, &left)) return 0;
 		*out = (long long)(0ull - (unsigned long long)left);
 		return 1;
 	case ND_BITNOT:
-		if (!eval_const(parser, node->lhs, &left)) return 0;
+		if (!eval_const(ce, node->lhs, &left)) return 0;
 		*out = ~left;
 		return 1;
 	case ND_NOT:
-		if (!eval_const_truth(parser, node->lhs, &truth)) return 0;
+		if (!eval_const_truth(ce, node->lhs, &truth)) return 0;
 		*out = truth ? 0 : 1;
 		return 1;
 	case ND_COND:
-		if (!eval_const_truth(parser, node->cond, &truth)) return 0;
-		return eval_const(parser, truth ? node->then_arm : node->else_arm, out);
+		if (!eval_const_truth(ce, node->cond, &truth)) return 0;
+		return eval_const(ce, truth ? node->then_arm : node->else_arm, out);
 	case ND_LOGAND:
 	case ND_LOGOR:
 	{
 		int other = 0;
-		if (!eval_const_truth(parser, node->lhs, &truth)) return 0;
+		if (!eval_const_truth(ce, node->lhs, &truth)) return 0;
 		if (node->kind == ND_LOGAND && !truth)
 		{
 			*out = 0;
@@ -930,7 +963,7 @@ static int eval_const_raw(Parser* parser, Node* node, long long* out)
 			*out = 1;
 			return 1;
 		}
-		if (!eval_const_truth(parser, node->rhs, &other)) return 0;
+		if (!eval_const_truth(ce, node->rhs, &other)) return 0;
 		*out = other ? 1 : 0;
 		return 1;
 	}
@@ -942,7 +975,7 @@ static int eval_const_raw(Parser* parser, Node* node, long long* out)
 	{
 		double a;
 		double b;
-		if (!eval_const_real(parser, node->lhs, &a) || !eval_const_real(parser, node->rhs, &b))
+		if (!eval_const_real(ce, node->lhs, &a) || !eval_const_real(ce, node->rhs, &b))
 		{
 			return 0;
 		}
@@ -957,8 +990,8 @@ static int eval_const_raw(Parser* parser, Node* node, long long* out)
 		default: return 0;
 		}
 	}
-	if (!eval_const(parser, node->lhs, &left)) return 0;
-	if (!eval_const(parser, node->rhs, &right)) return 0;
+	if (!eval_const(ce, node->lhs, &left)) return 0;
+	if (!eval_const(ce, node->rhs, &right)) return 0;
 	{
 		int is_unsigned = node->lhs->type != NULL && node->lhs->type->is_unsigned;
 		switch (node->kind)
@@ -967,32 +1000,20 @@ static int eval_const_raw(Parser* parser, Node* node, long long* out)
 		case ND_SUB: *out = (long long)((unsigned long long)left - (unsigned long long)right); return 1;
 		case ND_MUL: *out = (long long)((unsigned long long)left * (unsigned long long)right); return 1;
 		case ND_DIV:
-			if (right == 0) return 0;
-			if (!is_unsigned && right == -1)
-			{
-				/* x / -1 is a negation, and must not trap when x is the most
-				   negative value: that quotient wraps like the other operators. */
-				*out = (long long)(0ull - (unsigned long long)left);
-				return 1;
-			}
-			*out = is_unsigned ? (long long)((unsigned long long)left / (unsigned long long)right) : left / right;
-			return 1;
 		case ND_MOD:
-			if (right == 0) return 0;
-			if (!is_unsigned && right == -1)
-			{
-				*out = 0;
-				return 1;
-			}
-			*out = is_unsigned ? (long long)((unsigned long long)left % (unsigned long long)right) : left % right;
-			return 1;
+			return constant_result(ce, node,
+			                       const_divide(left, right, node_bits(node), node_is_unsigned(node),
+			                                    node->kind == ND_MOD, out),
+			                       out);
 		case ND_BITAND: *out = left & right; return 1;
 		case ND_BITOR: *out = left | right; return 1;
 		case ND_BITXOR: *out = left ^ right; return 1;
-		case ND_SHL: *out = (long long)((unsigned long long)left << (right & 63)); return 1;
+		case ND_SHL:
 		case ND_SHR:
-			*out = is_unsigned ? (long long)((unsigned long long)left >> (right & 63)) : (left >> (right & 63));
-			return 1;
+			return constant_result(ce, node,
+			                       const_shift(left, right, node_bits(node), node_is_unsigned(node),
+			                                   node->kind == ND_SHL, out),
+			                       out);
 		case ND_EQ: *out = left == right; return 1;
 		case ND_NE: *out = left != right; return 1;
 		case ND_LT:
@@ -1010,7 +1031,7 @@ static int eval_const_raw(Parser* parser, Node* node, long long* out)
 /* Evaluates an arithmetic constant expression in floating point. A float-typed
    step is rounded to float, which matches evaluating it in float itself: double
    has more than twice float's precision, so the double rounding is exact. */
-static int eval_const_real(Parser* parser, Node* node, double* out)
+static int eval_const_real(ConstEval* ce, Node* node, double* out)
 {
 	double left = 0.0;
 	double right = 0.0;
@@ -1019,7 +1040,7 @@ static int eval_const_real(Parser* parser, Node* node, double* out)
 	if (!type_is_float(node->type))
 	{
 		long long value;
-		if (!eval_const(parser, node, &value)) return 0;
+		if (!eval_const(ce, node, &value)) return 0;
 		*out = node->type->is_unsigned ? (double)(unsigned long long)value : (double)value;
 		return 1;
 	}
@@ -1027,17 +1048,17 @@ static int eval_const_real(Parser* parser, Node* node, double* out)
 	{
 	case ND_FNUM: left = node->float_value; break;
 	case ND_CAST:
-		if (!eval_const_real(parser, node->lhs, &left)) return 0;
+		if (!eval_const_real(ce, node->lhs, &left)) return 0;
 		break;
 	case ND_NEG:
-		if (!eval_const_real(parser, node->lhs, &left)) return 0;
+		if (!eval_const_real(ce, node->lhs, &left)) return 0;
 		left = -left;
 		break;
 	case ND_ADD:
 	case ND_SUB:
 	case ND_MUL:
 	case ND_DIV:
-		if (!eval_const_real(parser, node->lhs, &left) || !eval_const_real(parser, node->rhs, &right))
+		if (!eval_const_real(ce, node->lhs, &left) || !eval_const_real(ce, node->rhs, &right))
 		{
 			return 0;
 		}
@@ -1059,9 +1080,9 @@ static int eval_const_real(Parser* parser, Node* node, double* out)
 		}
 		break;
 	case ND_COND:
-		if (!eval_const_truth(parser, node->cond, &truth)) return 0;
-		return eval_const_real(parser, truth ? node->then_arm : node->else_arm, out);
-	case ND_COMMA: return eval_const_real(parser, node->rhs, out);
+		if (!eval_const_truth(ce, node->cond, &truth)) return 0;
+		return eval_const_real(ce, truth ? node->then_arm : node->else_arm, out);
+	case ND_COMMA: return eval_const_real(ce, node->rhs, out);
 	default: return 0;
 	}
 	if (node->type->kind == TY_FLOAT) left = (double)(float)left;
@@ -1069,37 +1090,38 @@ static int eval_const_real(Parser* parser, Node* node, double* out)
 	return 1;
 }
 
+/* The address of an lvalue: a global object, or an element or member reached from
+   one. A local has no link-time address. */
+static int eval_const_lvalue(ConstEval* ce, Node* lvalue, const char** symbol, long long* addend)
+{
+	if (lvalue == NULL) return 0;
+	if (lvalue->kind == ND_VAR && lvalue->var != NULL && lvalue->var->kind != OBJ_LOCAL)
+	{
+		*symbol = lvalue->var->name;
+		*addend = 0;
+		return 1;
+	}
+	/* `&array[2]` is `&*(array + 2)`: the address operand itself. */
+	if (lvalue->kind == ND_DEREF) return eval_const_addr(ce, lvalue->lhs, symbol, addend);
+	if (lvalue->kind == ND_MEMBER)
+	{
+		const char* base_symbol;
+		long long base_addend;
+		if (!eval_const_lvalue(ce, lvalue->lhs, &base_symbol, &base_addend)) return 0;
+		*symbol = base_symbol;
+		*addend = base_addend + lvalue->member->offset;
+		return 1;
+	}
+	return 0;
+}
+
 /* Recognises `&global`, `array`, `function` and offsets thereof. */
-static int eval_const_addr(Parser* parser, Node* node, const char** symbol, long long* addend)
+static int eval_const_addr(ConstEval* ce, Node* node, const char** symbol, long long* addend)
 {
 	if (node == NULL) return 0;
 	switch (node->kind)
 	{
-	case ND_ADDR:
-		if (node->lhs != NULL && node->lhs->kind == ND_VAR && node->lhs->var != NULL &&
-		    node->lhs->var->kind != OBJ_LOCAL)
-		{
-			*symbol = node->lhs->var->name;
-			*addend = 0;
-			return 1;
-		}
-		/* `&array[2]` is `&*(array + 2)`: the address operand itself. */
-		if (node->lhs != NULL && node->lhs->kind == ND_DEREF)
-		{
-			return eval_const_addr(parser, node->lhs->lhs, symbol, addend);
-		}
-		if (node->lhs != NULL && node->lhs->kind == ND_MEMBER)
-		{
-			const char* base_symbol;
-			long long base_addend;
-			Node* inner = new_node(parser, ND_ADDR, node->offset);
-			inner->lhs = node->lhs->lhs;
-			if (!eval_const_addr(parser, inner, &base_symbol, &base_addend)) return 0;
-			*symbol = base_symbol;
-			*addend = base_addend + node->lhs->member->offset;
-			return 1;
-		}
-		return 0;
+	case ND_ADDR: return eval_const_lvalue(ce, node->lhs, symbol, addend);
 	case ND_VAR:
 		if (node->var != NULL && node->var->kind != OBJ_LOCAL &&
 		    (node->type->kind == TY_ARRAY || node->type->kind == TY_FUNC))
@@ -1109,18 +1131,17 @@ static int eval_const_addr(Parser* parser, Node* node, const char** symbol, long
 			return 1;
 		}
 		return 0;
-	case ND_CAST: return eval_const_addr(parser, node->lhs, symbol, addend);
+	case ND_CAST: return eval_const_addr(ce, node->lhs, symbol, addend);
 	case ND_ADD:
 	case ND_SUB:
 	{
 		long long value;
-		if (eval_const_addr(parser, node->lhs, symbol, addend) && eval_const(parser, node->rhs, &value))
+		if (eval_const_addr(ce, node->lhs, symbol, addend) && eval_const(ce, node->rhs, &value))
 		{
 			*addend += node->kind == ND_ADD ? value : -value;
 			return 1;
 		}
-		if (node->kind == ND_ADD && eval_const_addr(parser, node->rhs, symbol, addend) &&
-		    eval_const(parser, node->lhs, &value))
+		if (node->kind == ND_ADD && eval_const_addr(ce, node->rhs, symbol, addend) && eval_const(ce, node->lhs, &value))
 		{
 			*addend += value;
 			return 1;
@@ -1131,16 +1152,39 @@ static int eval_const_addr(Parser* parser, Node* node, const char** symbol, long
 	}
 }
 
+/* Parses a constant expression. One that faults has been reported already, so it
+   gets no second error: it is recovered as 0. */
 static long long parse_const_expression(Parser* parser)
 {
 	int offset = peek(parser)->offset;
 	Node* node = parse_conditional(parser);
 	long long value = 0;
-	if (!eval_const(parser, node, &value))
+	ConstEval ce = {parser->diagnostics, 0};
+	if (!eval_const(&ce, node, &value) && !ce.faulted)
 	{
 		diag_error(parser->diagnostics, "ddc.sema.expected-constant", offset, "expected a constant expression");
 	}
 	return value;
+}
+
+/* For the code generator: whether node is an integer constant expression, and
+   whether it holds an operation C leaves undefined, which the caller reports or
+   has reported. Nothing is reported here. */
+int parse_constant_integer(Node* node, long long* value, int* faulted)
+{
+	ConstEval ce = {NULL, 0};
+	int constant = eval_const(&ce, node, value);
+	*faulted = ce.faulted;
+	return constant;
+}
+
+/* As parse_constant_integer, for a truth value, which may be floating. */
+int parse_constant_truth(Node* node, int* truth, int* faulted)
+{
+	ConstEval ce = {NULL, 0};
+	int constant = eval_const_truth(&ce, node, truth);
+	*faulted = ce.faulted;
+	return constant;
 }
 
 /* alignas(constant-expression) or alignas(type-name), C23 6.7.5. The strictest
@@ -1420,7 +1464,11 @@ static Type* parse_struct_or_union(Parser* parser, TypeKind kind)
 		expect(parser, T_RBRACE);
 	}
 	nest_leave(parser);
-	type_finish_record(type);
+	if (!type_finish_record(type))
+	{
+		diag_error(parser->diagnostics, "ddc.limit.object-size", keyword_offset,
+		           "'%s' is larger than %d bytes, which is ddc's limit", describe(parser, type), INT_MAX);
+	}
 	if (type->member_count == 0)
 	{
 		diag_warning(parser->diagnostics, "ddc.sema.empty-record", "empty-record", keyword_offset,
@@ -1560,10 +1608,14 @@ static Type* parse_enum(Parser* parser)
 					diag_error(parser->diagnostics, "ddc.sema.expected-constant", value_offset,
 					           "an enumerator's value must be an integer constant expression");
 				}
-				else if (!eval_const(parser, value, &next_value))
+				else
 				{
-					diag_error(parser->diagnostics, "ddc.sema.expected-constant", value_offset,
-					           "expected a constant expression");
+					ConstEval ce = {parser->diagnostics, 0};
+					if (!eval_const(&ce, value, &next_value) && !ce.faulted)
+					{
+						diag_error(parser->diagnostics, "ddc.sema.expected-constant", value_offset,
+						           "expected a constant expression");
+					}
 				}
 				is_big = !value->is_error && value->type != NULL && value->type->is_unsigned &&
 				         value->type->size == 8 && next_value < 0;
@@ -2172,6 +2224,7 @@ static Type* parse_function_params(Parser* parser, Type* return_type)
 typedef struct ArrayDimension
 {
 	long long length;
+	int offset;
 	struct ArrayDimension* outer;
 } ArrayDimension;
 
@@ -2198,7 +2251,17 @@ static Type* parse_type_suffix(Parser* parser, Type* base)
 			dimension->length = -1;
 			dimension->outer = inner;
 			advance(parser);
-			if (!at(parser, T_RBRACKET)) dimension->length = parse_const_expression(parser);
+			dimension->offset = peek(parser)->offset;
+			if (!at(parser, T_RBRACKET))
+			{
+				dimension->length = parse_const_expression(parser);
+				if (dimension->length < 0)
+				{
+					diag_error(parser->diagnostics, "ddc.sema.negative-array-size", dimension->offset,
+					           "array size is negative");
+					dimension->length = 0;
+				}
+			}
 			expect(parser, T_RBRACKET);
 			if (at_attribute_start(parser)) parse_attribute_specifiers(parser, NULL);
 			inner = dimension;
@@ -2206,7 +2269,14 @@ static Type* parse_type_suffix(Parser* parser, Type* base)
 		base = parse_type_suffix(parser, base);
 		for (; inner != NULL; inner = inner->outer)
 		{
-			base = type_array_of(parser->arena, base, inner->length);
+			Type* element = base;
+			base = type_array_of(parser->arena, element, inner->length);
+			if (inner->length >= 0 && element->is_complete && !base->is_complete)
+			{
+				diag_error(parser->diagnostics, "ddc.limit.object-size", inner->offset,
+				           "an array of %lld '%s' is larger than %d bytes, which is ddc's limit", inner->length,
+				           describe(parser, element), INT_MAX);
+			}
 		}
 		return base;
 	}
@@ -2418,7 +2488,17 @@ static int parse_designator_chain(Parser* parser, Type* type, int base_offset, T
 				           "array designator %lld is past the end of the array", value);
 				return -1;
 			}
-			offset += (int)value * (current->base != NULL ? current->base->size : 1);
+			{
+				long long element_size = current->base != NULL ? current->base->size : 1;
+				long long reached = (long long)offset + value * element_size;
+				if (value > INT_MAX || reached > INT_MAX)
+				{
+					diag_error(parser->diagnostics, "ddc.limit.object-size", designator_offset,
+					           "array designator %lld lies past %d bytes, which is ddc's limit", value, INT_MAX);
+					return -1;
+				}
+				offset = (int)reached;
+			}
 			current = current->base;
 			if (first) *out_index = (int)value;
 		}
@@ -2620,7 +2700,8 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 	if (at(parser, T_LBRACE))
 	{
 		int index = 0;
-		nest_enter(parser, peek(parser)->offset);
+		int open_offset = peek(parser)->offset;
+		nest_enter(parser, open_offset);
 		advance(parser);
 		/* C23 empty initializer. Aggregates are already zeroed (memset for
 		   memory locals, a zeroed arena image for globals), but a scalar kept
@@ -2645,7 +2726,7 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 		if (type->kind == TY_ARRAY)
 		{
 			int element_size = type->base != NULL ? type->base->size : 1;
-			int highest = 0;
+			long long highest = 0;
 			int reported = 0;
 			while (!at(parser, T_RBRACE) && !at(parser, T_EOF))
 			{
@@ -2666,6 +2747,7 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 				}
 				else
 				{
+					long long element_offset = (long long)base_offset + (long long)index * element_size;
 					if (type->length >= 0 && index >= type->length)
 					{
 						diag_error(parser->diagnostics, "ddc.sema.excess-initialisers", peek(parser)->offset,
@@ -2673,7 +2755,21 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 						reported = 1;
 						break;
 					}
-					parse_list_element(parser, type->base, base_offset + index * element_size, head, tail);
+					if (element_offset > INT_MAX)
+					{
+						diag_error(parser->diagnostics, "ddc.limit.object-size", peek(parser)->offset,
+						           "this initialiser lies past %d bytes, which is ddc's limit", INT_MAX);
+						reported = 1;
+						break;
+					}
+					parse_list_element(parser, type->base, (int)element_offset, head, tail);
+				}
+				if (index == INT_MAX)
+				{
+					diag_error(parser->diagnostics, "ddc.limit.object-size", peek(parser)->offset,
+					           "this array has more than %d elements, which is ddc's limit", INT_MAX);
+					reported = 1;
+					break;
 				}
 				index += 1;
 				if (index > highest) highest = index;
@@ -2685,8 +2781,16 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 				/* A designator may set an index beyond the last one written in
 				   order, so the length is the highest position reached. */
 				type->length = highest;
-				type->size = element_size * highest;
-				type->is_complete = 1;
+				if (highest * element_size > INT_MAX)
+				{
+					diag_error(parser->diagnostics, "ddc.limit.object-size", open_offset,
+					           "this array is larger than %d bytes, which is ddc's limit", INT_MAX);
+				}
+				else
+				{
+					type->size = (int)(highest * element_size);
+					type->is_complete = 1;
+				}
 			}
 		}
 		else if (type_is_record(type))
@@ -2780,6 +2884,7 @@ static void build_global_image(Parser* parser, Obj* object, InitElem* elements)
 
 	for (element = elements; element != NULL; element = element->next)
 	{
+		int width = element->type != NULL ? element->type->size : 0;
 		if (element->offset < 0 || element->offset >= size) continue;
 		if (element->raw != NULL)
 		{
@@ -2789,13 +2894,20 @@ static void build_global_image(Parser* parser, Obj* object, InitElem* elements)
 			continue;
 		}
 		if (element->expr == NULL) continue;
+		/* Only an object that has already been reported, one too large or of
+		   incomplete type, can hold an element that runs past its image. */
+		if (width > size - element->offset) continue;
 		if (type_is_float(element->type))
 		{
 			double value = 0.0;
-			if (!eval_const_real(parser, element->expr, &value))
+			ConstEval ce = {parser->diagnostics, 0};
+			if (!eval_const_real(&ce, element->expr, &value))
 			{
-				diag_error(parser->diagnostics, "ddc.sema.non-constant-initialiser", element->expr->offset,
-				           "initialiser element is not a constant");
+				if (!ce.faulted)
+				{
+					diag_error(parser->diagnostics, "ddc.sema.non-constant-initialiser", element->expr->offset,
+					           "initialiser element is not a constant");
+				}
 				continue;
 			}
 			if (element->type->kind == TY_FLOAT)
@@ -2817,11 +2929,12 @@ static void build_global_image(Parser* parser, Obj* object, InitElem* elements)
 			long long value;
 			const char* symbol = NULL;
 			long long addend = 0;
-			if (eval_const(parser, element->expr, &value))
+			ConstEval ce = {parser->diagnostics, 0};
+			if (eval_const(&ce, element->expr, &value))
 			{
 				store_bytes(object->init_bytes + element->offset, element->type->size, (unsigned long long)value);
 			}
-			else if (eval_const_addr(parser, element->expr, &symbol, &addend))
+			else if (!ce.faulted && eval_const_addr(&ce, element->expr, &symbol, &addend))
 			{
 				Relocation* relocation = (Relocation*)arena_alloc(parser->arena, sizeof(Relocation));
 				relocation->offset = element->offset;
@@ -2838,7 +2951,7 @@ static void build_global_image(Parser* parser, Obj* object, InitElem* elements)
 				}
 				reloc_tail = relocation;
 			}
-			else
+			else if (!ce.faulted)
 			{
 				diag_error(parser->diagnostics, "ddc.sema.non-constant-initialiser", element->expr->offset,
 				           "initialiser element is not a constant");
@@ -2963,11 +3076,20 @@ static Node* parse_primary(Parser* parser)
 	if (at(parser, T_CHAR_LIT))
 	{
 		advance(parser);
-		/* An ordinary constant has type int; a prefixed one has the type of its
-		   code unit. */
-		return new_number(parser, (long long)token->value,
-		                  token->prefix == LIT_PREFIX_NONE ? type_int() : literal_unit_type(token->prefix),
-		                  token->offset);
+		if (token->prefix != LIT_PREFIX_NONE)
+		{
+			/* A prefixed constant has the type of its code unit. */
+			return new_number(parser, (long long)token->value, literal_unit_type(token->prefix), token->offset);
+		}
+		/* An ordinary constant has type int. Several characters make one int-sized
+		   value, which keeps the last of them that fit (C23 6.4.4.4p10). */
+		if (token->char_units > 1)
+		{
+			int bits = type_int()->size * 8;
+			const_report_character(parser->diagnostics, token->char_units, bits, token->offset);
+			return new_number(parser, const_reduce(token->value, bits, 0), type_int(), token->offset);
+		}
+		return new_number(parser, (long long)token->value, type_int(), token->offset);
 	}
 	if (at(parser, T_FLOAT_LIT))
 	{
@@ -3703,7 +3825,7 @@ static Node* parse_binary_expression(Parser* parser, int minimum_precedence)
 	}
 }
 
-static int is_void_null_constant(Parser* parser, Node* node)
+static int is_void_null_constant(Node* node)
 {
 	const Type* base = node->type->base;
 	long long value;
@@ -3711,7 +3833,7 @@ static int is_void_null_constant(Parser* parser, Node* node)
 	/* nullptr is represented as a number of type void*. A cast must be from
 	   an integer expression, not another pointer or a floating expression. */
 	return (node->kind == ND_NUM && node->int_value == 0) ||
-	       (node->kind == ND_CAST && type_is_integer(node->lhs->type) && eval_const(parser, node->lhs, &value) &&
+	       (node->kind == ND_CAST && type_is_integer(node->lhs->type) && query_constant(node->lhs, &value) &&
 	        value == 0);
 }
 
@@ -3755,8 +3877,8 @@ static Node* parse_conditional(Parser* parser)
 				Type* a = left->base;
 				Type* b = right->base;
 				Type* pointee = a;
-				if (is_void_null_constant(parser, node->then_arm)) pointee = b;
-				else if ((a->kind == TY_VOID || b->kind == TY_VOID) && !is_void_null_constant(parser, node->else_arm))
+				if (is_void_null_constant(node->then_arm)) pointee = b;
+				else if ((a->kind == TY_VOID || b->kind == TY_VOID) && !is_void_null_constant(node->else_arm))
 				{
 					pointee = type_void();
 				}

@@ -73,6 +73,7 @@ changes the presumed file and line without moving physical offsets
 | `long double` | Read as `double`, as MSVC does |
 | `#pragma` | Only `once` has an effect; other pragmas, including `pack`, are ignored |
 | Nesting | 256 levels; deeper is `ddc.limit.nesting-depth`, which is fatal. `#include` nests 32 deep; conditional directives nest 256 deep, even in skipped branches |
+| Object size | An array, structure or union holds at most 2147483647 bytes; a larger one is `ddc.limit.object-size` |
 
 C23's translation limits ask for at least 63 levels of parentheses and 127 of blocks. Each of these opens one level
 until it closes: parentheses in an expression or declaration, including a call's and a parameter list's; a subscript;
@@ -98,6 +99,52 @@ do not count in a declarator, but descending into a subaggregate whose initializ
 
 The aggregate limits apply at each call and at each definition that takes or returns one.
 [runtime-headers.md](./runtime-headers.md) says which headers a program can include.
+
+## Constant operations
+
+Shifts and divisions are where C's undefined behaviour meets constant expressions. ddc evaluates them the same way
+wherever it computes a constant: the parser's constant expressions (`static` initialisers, array bounds, enumerators,
+`case` labels, `static_assert`, `alignas` and `constexpr`), the `#if` evaluator (in intmax_t and uintmax_t) and
+run-time code whose operands are both constant. The arithmetic is shared (`src/constant.c`), and an operation C leaves
+undefined is reported under the codes in [diagnostic-codes.md](diagnostic-codes.md#undefined-behaviour):
+
+- a shift count that is negative, or not less than the width of the promoted left operand, is `ddc.ub.shift-width`;
+- a left shift of a negative value, or whose result the type cannot hold, is `ddc.ub.shift-overflow`: `1 << 31` is one
+  in a 32-bit `int`, while `1u << 31` is defined;
+- a zero divisor is `ddc.ub.division-by-zero`;
+- the most negative value divided by `-1`, by `/` or `%`, is `ddc.ub.division-overflow`.
+
+The width is the operands' type, so `(int)-32768 / -1` overflows on DOS, where `int` has 16 bits, and is 32768 on
+Win64. `-32768 / -1` is a long quotient on DOS and is 32768 on both targets. A right shift of a negative value is not
+reported: C leaves it implementation-defined, and ddc takes it as arithmetic. Addition, subtraction and multiplication
+of constants still wrap and are not reported. In `#if` the width is intmax_t's (64 bits). A faulted operation evaluates
+to 0 and is reported once, and the expression it sits in is not then reported as not constant.
+
+An operand C does not evaluate is never reported: the operand of `sizeof`, `_Alignof` or `typeof`, an unselected
+`_Generic` association, the right operand of `&&` or `||` that the left one decides, an unselected arm of `?:`, and
+code that a constant `if`, `while` or `for` condition excludes. In run-time code, a fault is reported only where a jump
+or the start of the function reaches it so far, not counting a jump that a constant condition rules out: code after a
+`return`, `break`, `continue`, `goto` or `unreachable()` is not, nor is code after `if (1) return 0;`, and neither is a
+label that only a later `goto` reaches, since it is not yet known to be reached. A `switch` on a constant leaves its
+body unchecked. All of this happens in the front end, before the optimiser, so `-O` changes no diagnostic.
+
+A count or dividend held in a variable is not diagnosed, and ddc does not mask it. It is the processor's result: x86
+masks a count to 5 bits (6 for a 64-bit operand), and the 8086 does not mask `CL`, so the value differs between them and
+ddc relies on neither. The optimiser folds a shift only when its count is in range, and a division only when it cannot
+trap, so an operation left to the processor stays the processor's at every level ([optimisation.md](optimisation.md#the-e-graph)).
+
+## Character constants and literals
+
+- A character constant of one character is a byte, signed as `char` is: `'\377'` is -1.
+- Several characters make one `int`, each shifting the ones before it up, as C23 6.4.4.4p10 leaves to the
+  implementation: `'ab'` is 0x6162, and `'RIFF'` is 0x52494646 where `int` has 32 bits. The value is sign-extended from
+  the width of the `int`, and keeps the last characters that fit. A longer constant is warned about in the default-on
+  `multichar` group (`ddc.lex.multichar-truncated`). On DOS, where `int` has 16 bits, `'RIFF'` warns and is 0x4646. In
+  `#if` the width is intmax_t's, so a constant of up to eight characters is exact.
+- A prefixed character constant still holds exactly one character ([`ddc.lex.multi-unit-char`](diagnostic-codes.md)).
+- A decimal integer constant with no `u` suffix has only signed types in its list (C23 6.4.4.1), so it must fit
+  `long long`: `18446744073709551615` and `9223372036854775808` are `ddc.lex.invalid-number` in every standard, never an
+  unsigned value. An octal or hexadecimal constant may take an unsigned type, as C23 allows.
 
 ## Non-returning functions
 
@@ -176,3 +223,6 @@ cleanup.
 | The `defer` lowering | `src/lower.c`: `defer_register`, `defer_run_down_to`, `lower_goto`, `case_dispatch_block` |
 | The tests | `tests/unit/unit_tests.c`, `tests/unit/conformance_tests.c` and the programs in `tests/exec/` |
 | The `defer` and `noreturn` programs | `tests/exec/defer.c`, `tests/exec/defer_goto.c`, `tests/exec/noreturn_paths.c` |
+| Constant operations | `src/constant.c`: `const_shift`, `const_divide`; `src/parse.c`: `eval_const`, `query_constant`; `src/lower.c`: `check_constant_operation`; `src/pp.c`: `cond_binary`, `cond_fault` |
+| Character constants | `src/lex.c`: `lex_char`; `src/parse.c`: `parse_primary`; `src/pp.c`: `cond_primary`; `src/constant.c`: `const_report_character` |
+| The tests for both | `tests/unit/unit_tests.c`, `tests/unit/pp_directive_tests.c`, `tests/unit/dos_tests.c`; `tests/exec/constant_operations.c`, `tests/dos/constant_operations.c` |

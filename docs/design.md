@@ -12,6 +12,7 @@ dd's; its library follows dd's [memory rules](../../dd/docs/memory.md#the-rules)
 | --- | --- | --- |
 | Utilities | `util.c` | arenas, integer and pointer vectors, string building, files, the allocation scope |
 | Diagnostics | `diag.c` | collects, orders and renders diagnostics, as text or JSON |
+| Constant arithmetic | `constant.c` | integer constant arithmetic shared by `#if`, the parser's constant expressions and the e-graph's folding |
 | Lexer | `lex.c` | tokens, with the language options |
 | Preprocessor | `pp.c` | macros, conditionals, includes, `#line`, `#pragma once` |
 | Types | `type.c`, `ast.h` | the C types laid out for the selected target; the AST |
@@ -194,3 +195,4 @@ paragraphs to keep, where the zeroed storage starts and how many words it has - 
 | DOS code | `i86.c` `i86_generate`; `i86_encode.c` `i86_finish` |
 | DOS objects and images | `dos_link.c` `dos_object_define`, `dos_runtime_build`, `dos_link` |
 | Diagnostics | `diag.c` `diag_error`, `diag_flush` |
+| Constant operations | `constant.c` `const_shift`, `const_divide`; `lower.c` `check_constant_operation` |

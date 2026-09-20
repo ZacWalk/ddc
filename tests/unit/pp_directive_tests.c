@@ -768,8 +768,8 @@ static void test_deferred_literal_validation(void)
 }
 
 /* #if arithmetic is done in intmax_t and uintmax_t (C 6.10.1): an unsigned
-   operand makes the comparison, division or shift unsigned, and no operand
-   value may trap the compiler. */
+   operand makes the comparison, division or shift unsigned. Operations C leaves
+   undefined are diagnosed by test_condition_undefined_operations. */
 static void test_condition_arithmetic(void)
 {
 	static const char* true_conditions[] = {
@@ -783,8 +783,6 @@ static void test_condition_arithmetic(void)
 		"(1 ? -1 : 0u) > 0",
 		"0xFFFFFFFF > -1",
 		"-1 < 0 && -3 / 2 == -1 && -3 % 2 == -1 && 7u % 4 == 3",
-		"(-9223372036854775807 - 1) / -1 == (-9223372036854775807 - 1)",
-		"(-9223372036854775807 - 1) % -1 == 0",
 		"9223372036854775807 + 1 < 0",
 		"'\\377' < 0 && u'\\xffff' > 0",
 	};
@@ -803,6 +801,178 @@ static void test_condition_arithmetic(void)
 		if (token_count(&fixture, "yes") != 1) printf("  condition: %s\n", true_conditions[index]);
 		fixture_free(&fixture);
 		sb_free(&source);
+	}
+}
+
+static int diagnostic_count(PPFixture* fixture, const char* code)
+{
+	int count = 0;
+	Diagnostic* walk;
+	for (walk = fixture->diagnostics.first; walk != NULL; walk = walk->next)
+	{
+		if (walk->severity == DIAG_ERROR && strcmp(walk->code, code) == 0) count += 1;
+	}
+	return count;
+}
+
+/* A controlling expression is one constant expression: anything after it, or a
+   punctuator standing as an operand, is an error rather than silently 0. */
+static void test_condition_trailing_tokens(void)
+{
+	static const char* malformed[] = {"0 1", "1 0", "(1) 2", "1 )", "*", "1 + ]"};
+	PPFixture fixture;
+	int index;
+	for (index = 0; index < (int)(sizeof(malformed) / sizeof(malformed[0])); index += 1)
+	{
+		StrBuf source;
+		sb_init(&source);
+		sb_add(&source, "#if ");
+		sb_add(&source, malformed[index]);
+		sb_add(&source, "\nyes\n#else\nno\n#endif\n");
+		fixture_init(&fixture, source.data, "trailing.c");
+		PP_CHECK(diagnostic_count(&fixture, "ddc.pp.malformed-condition") >= 1);
+		PP_CHECK(token_count(&fixture, "yes") == 0);
+		if (token_count(&fixture, "yes") != 0) printf("  selected: %s\n", malformed[index]);
+		if (diagnostic_count(&fixture, "ddc.pp.malformed-condition") == 0)
+			printf("  condition: %s\n", malformed[index]);
+		fixture_free(&fixture);
+		sb_free(&source);
+	}
+	fixture_init(&fixture, "#define ONE 1\n#if ONE && defined(ONE) && !defined TWO\nyes\n#endif\n", "trailing.c");
+	PP_CHECK(fixture.diagnostics.error_count == 0);
+	PP_CHECK(token_count(&fixture, "yes") == 1);
+	fixture_free(&fixture);
+}
+
+/* A shift or division that C leaves undefined is reported in #if, at intmax_t's
+   width, and so is a decimal literal too large for any signed type. An operand
+   that C does not evaluate, after a short-circuit or in an unselected arm, is not
+   reported. */
+static void test_condition_undefined_operations(void)
+{
+	static const struct
+	{
+		const char* condition;
+		const char* code;
+	} faults[] = {
+		{"1 / 0", "ddc.ub.division-by-zero"},
+		{"1 % 0", "ddc.ub.division-by-zero"},
+		{"1u / 0u", "ddc.ub.division-by-zero"},
+		{"1 << 64", "ddc.ub.shift-width"},
+		{"1 << -1", "ddc.ub.shift-width"},
+		{"1 >> 64", "ddc.ub.shift-width"},
+		{"1 << 63", "ddc.ub.shift-overflow"},
+		{"-1 << 1", "ddc.ub.shift-overflow"},
+		{"(-9223372036854775807 - 1) / -1", "ddc.ub.division-overflow"},
+		{"(-9223372036854775807 - 1) % -1", "ddc.ub.division-overflow"},
+		{"18446744073709551615", "ddc.lex.invalid-number"},
+		{"9223372036854775808", "ddc.lex.invalid-number"},
+	};
+	static const char* unevaluated[] = {
+		"0 && (1 / 0)",      "1 || (1 << 64)", "1 ? 2 : (1 / 0)",
+		"0 ? (1 << 64) : 2", "1u << 63 != 0",  "0xFFFFFFFFFFFFFFFF / 2 == 9223372036854775807",
+	};
+	PPFixture fixture;
+	int index;
+	for (index = 0; index < (int)(sizeof(faults) / sizeof(faults[0])); index += 1)
+	{
+		StrBuf source;
+		sb_init(&source);
+		sb_add(&source, "#if ");
+		sb_add(&source, faults[index].condition);
+		sb_add(&source, "\nyes\n#endif\n");
+		fixture_init(&fixture, source.data, "undefined.c");
+		PP_CHECK(fixture.diagnostics.error_count == 1);
+		PP_CHECK(diagnostic_count(&fixture, faults[index].code) == 1);
+		if (diagnostic_count(&fixture, faults[index].code) != 1) printf("  condition: %s\n", faults[index].condition);
+		PP_CHECK(token_count(&fixture, "yes") == 0);
+		fixture_free(&fixture);
+		sb_free(&source);
+	}
+	for (index = 0; index < (int)(sizeof(unevaluated) / sizeof(unevaluated[0])); index += 1)
+	{
+		StrBuf source;
+		sb_init(&source);
+		sb_add(&source, "#if ");
+		sb_add(&source, unevaluated[index]);
+		sb_add(&source, "\nyes\n#endif\n");
+		fixture_init(&fixture, source.data, "unevaluated.c");
+		PP_CHECK(fixture.diagnostics.error_count == 0);
+		if (fixture.diagnostics.error_count != 0) printf("  condition: %s\n", unevaluated[index]);
+		fixture_free(&fixture);
+		sb_free(&source);
+	}
+	/* A conditional in a skipped group is not evaluated at all. */
+	fixture_init(&fixture, "#if 0\n#if 1 / 0\nno\n#endif\n#endif\nyes\n", "skipped.c");
+	PP_CHECK(fixture.diagnostics.error_count == 0);
+	PP_CHECK(token_count(&fixture, "yes") == 1);
+	fixture_free(&fixture);
+}
+
+/* An ordinary character constant holds its characters as one integer, the last
+   ones that fit, so 'ab' is 0x6162 and 'RIFF' is 0x52494646 in #if, where an
+   integer is intmax_t wide. More characters than that keep the last eight, and
+   warn. */
+static void test_condition_character_constants(void)
+{
+	static const char* values[] = {
+		"'ab' == 24930", "'RIFF' == 0x52494646", "'\\xff\\xff' == 65535", "'a' == 97", "'\\377' == -1",
+	};
+	PPFixture fixture;
+	int index;
+	for (index = 0; index < (int)(sizeof(values) / sizeof(values[0])); index += 1)
+	{
+		StrBuf source;
+		sb_init(&source);
+		sb_add(&source, "#if ");
+		sb_add(&source, values[index]);
+		sb_add(&source, "\nyes\n#else\nno\n#endif\n");
+		fixture_init(&fixture, source.data, "characters.c");
+		PP_CHECK(fixture.diagnostics.count == 0);
+		PP_CHECK(token_count(&fixture, "yes") == 1);
+		if (token_count(&fixture, "yes") != 1) printf("  condition: %s\n", values[index]);
+		fixture_free(&fixture);
+		sb_free(&source);
+	}
+	fixture_init(&fixture, "#if 'abcdefghi' == 0x6263646566676869\nyes\n#endif\n", "characters.c");
+	PP_CHECK(fixture.diagnostics.count == 1);
+	PP_CHECK(fixture.diagnostics.first != NULL &&
+	         strcmp(fixture.diagnostics.first->code, "ddc.lex.multichar-truncated") == 0);
+	PP_CHECK(token_count(&fixture, "yes") == 1);
+	fixture_free(&fixture);
+}
+
+/* A function-like macro takes exactly as many arguments as it names, and a
+   variadic one at least as many as precede its '...'. */
+static void test_macro_argument_count(void)
+{
+	static const struct
+	{
+		const char* source;
+		int errors;
+	} cases[] = {
+		{"#define F(a, b) a b\nF()\n", 1},
+		{"#define F(a, b) a b\nF(1)\n", 1},
+		{"#define F(a, b) a b\nF(1, 2, 3)\n", 1},
+		{"#define F(a, b) a b\nF(1, 2) F(, ) F((1, 2), 3)\n", 0},
+		{"#define G() x\nG() G( )\n", 0},
+		{"#define G() x\nG(1)\n", 1},
+		{"#define H(a) [a]\nH() H(1)\n", 0},
+		{"#define H(a) [a]\nH(1, 2)\n", 1},
+		{"#define V(a, ...) a\nV() V(1) V(1, 2, 3)\n", 0},
+		{"#define W(a, b, ...) a\nW(1)\n", 1},
+		{"#define W(a, b, ...) a\nW(1, 2) W(1, 2, 3, 4)\n", 0},
+		{"#define U(...) __VA_ARGS__\nU() U(1, 2)\n", 0},
+	};
+	int index;
+	for (index = 0; index < (int)(sizeof(cases) / sizeof(cases[0])); index += 1)
+	{
+		PPFixture fixture;
+		fixture_init(&fixture, cases[index].source, "arity.c");
+		PP_CHECK(diagnostic_count(&fixture, "ddc.pp.macro-arguments") == cases[index].errors);
+		PP_CHECK(fixture.diagnostics.error_count == cases[index].errors);
+		if (fixture.diagnostics.error_count != cases[index].errors) printf("  source: %s", cases[index].source);
+		fixture_free(&fixture);
 	}
 }
 
@@ -847,6 +1017,10 @@ int run_pp_directive_tests(void)
 	test_line_lexical_diagnostics();
 	test_deferred_literal_validation();
 	test_condition_arithmetic();
+	test_condition_trailing_tokens();
+	test_condition_undefined_operations();
+	test_condition_character_constants();
+	test_macro_argument_count();
 	test_error_directive_text();
 	printf("PP directives: %d checks, %d failures\n", pp_checks_run, pp_checks_failed);
 	return pp_checks_failed;

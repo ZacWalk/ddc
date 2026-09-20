@@ -139,6 +139,30 @@ static void make_pressure(IrModule* module, const IrScalarCase* test, IrType typ
 	ir_emit_return(function, block, IR_NONE);
 }
 
+/* Narrow division over operands truncated from 64-bit loads, so the registers
+   holding them carry unrelated upper bits that the divide must not see. */
+static void make_divide(IrModule* module, const char* tag, IrType type)
+{
+	static const IrOp operations[] = {IR_SDIV, IR_SREM, IR_UDIV, IR_UREM};
+	int block;
+	int input;
+	int output;
+	int dividend;
+	int divisor;
+	int index;
+	IrFunc* function = begin_fixture(module, "ir_divide_", tag, &block, &input, &output);
+	dividend = ir_emit(function, block, IR_TRUNC, type, ir_emit_load(function, block, IRT_I64, input, 0), IR_NONE,
+	                   IR_NONE);
+	divisor = ir_emit(function, block, IR_TRUNC, type, ir_emit_load(function, block, IRT_I64, input, 8), IR_NONE,
+	                  IR_NONE);
+	for (index = 0; index < 4; index += 1)
+	{
+		int result = ir_emit(function, block, operations[index], type, dividend, divisor, IR_NONE);
+		ir_emit_store(function, block, type, output, result, index * 8);
+	}
+	ir_emit_return(function, block, IR_NONE);
+}
+
 static void make_bitcast(IrModule* module, const char* name, IrType from, IrType to)
 {
 	IrFunc* function = ir_func_new(module, name, to, 1);
@@ -235,6 +259,8 @@ int main(int argc, char** argv)
 		make_select(&module, &ir_scalar_cases[index], (IrType)(IRT_I8 + index));
 		make_pressure(&module, &ir_scalar_cases[index], (IrType)(IRT_I8 + index));
 	}
+	make_divide(&module, "i8", IRT_I8);
+	make_divide(&module, "i16", IRT_I16);
 	make_bitcast(&module, "ir_i32_to_f32", IRT_I32, IRT_F32);
 	make_bitcast(&module, "ir_f32_to_i32", IRT_F32, IRT_I32);
 	make_bitcast(&module, "ir_i64_to_f64", IRT_I64, IRT_F64);

@@ -674,7 +674,14 @@ static void lex_number(Lexer* lexer, Token* token)
 		}
 		if (!number_suffix(text, &cursor, token) || overflow) valid = 0;
 		token->value = value;
-		if (value > 0x7fffffffffffffffull) token->is_unsigned = 1;
+		if (value > 0x7fffffffffffffffull)
+		{
+			/* A decimal constant with no 'u' suffix has only signed types in its
+			   list (C23 6.4.4.1), so it must fit long long. Octal and hexadecimal
+			   constants may take an unsigned type instead. */
+			if (base == 10 && text[0] != '0' && !token->is_unsigned) valid = 0;
+			else token->is_unsigned = 1;
+		}
 	}
 	if (!valid && token->number_error == 0) token->number_error = NUMBER_INVALID_FORM;
 	if (!lexer->preprocessing) lex_validate_number(token, lexer->diagnostics);
@@ -893,6 +900,7 @@ static void lex_char(Lexer* lexer, Token* token, int prefix)
 {
 	int start = lexer->pos;
 	long long value = 0;
+	unsigned long long bytes = 0;
 	int count = 0;
 	int width = lex_prefix_width(prefix);
 	lexer->pos += 1;
@@ -927,8 +935,9 @@ static void lex_char(Lexer* lexer, Token* token, int prefix)
 		}
 		if (prefix == LIT_PREFIX_NONE)
 		{
-			/* An ordinary character constant is a byte, sign extended. */
-			value = (long long)(signed char)(code_point & 0xff);
+			/* Each byte shifts the bytes before it up, so several bytes make
+			   one value, as C23 6.4.4.4p10 leaves to the implementation. */
+			bytes = (bytes << 8) | (code_point & 0xff);
 		}
 		else
 		{
@@ -965,7 +974,17 @@ static void lex_char(Lexer* lexer, Token* token, int prefix)
 	}
 	token->kind = T_CHAR_LIT;
 	token->prefix = (unsigned char)prefix;
-	token->value = (unsigned long long)value;
+	if (prefix == LIT_PREFIX_NONE)
+	{
+		/* A lone byte is signed, as char is. Several keep their bits, and the
+		   parser or the preprocessor reduces them to the width of its integer. */
+		token->value = count == 1 ? (unsigned long long)(long long)(signed char)(bytes & 0xff) : bytes;
+		token->char_units = (unsigned char)(count > 255 ? 255 : count);
+	}
+	else
+	{
+		token->value = (unsigned long long)value;
+	}
 	token->width = LIT_INT;
 	if (!lexer->preprocessing) lex_validate_literal(token, lexer->diagnostics);
 }

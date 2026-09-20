@@ -350,15 +350,11 @@ typedef struct
 	unsigned char in_extra; /* -Wextra asks for it */
 } DiagGroupInfo;
 
-static const DiagGroupInfo group_registry[] = {{"preprocessor", 1, 0, 0},
-                                               {"empty-record", 1, 0, 0},
-                                               {"attributes", 1, 0, 0},
-                                               {"implicit-function-declaration", 1, 0, 0},
-                                               {"return-type", 1, 0, 0},
-                                               {"unused", 0, 1, 0},
-                                               {"unused-parameter", 0, 0, 1},
-                                               {"shadow", 0, 0, 0},
-                                               {NULL, 0, 0, 0}};
+static const DiagGroupInfo group_registry[] = {{"preprocessor", 1, 0, 0}, {"empty-record", 1, 0, 0},
+                                               {"attributes", 1, 0, 0},   {"implicit-function-declaration", 1, 0, 0},
+                                               {"return-type", 1, 0, 0},  {"multichar", 1, 0, 0},
+                                               {"unused", 0, 1, 0},       {"unused-parameter", 0, 0, 1},
+                                               {"shadow", 0, 0, 0},       {NULL, 0, 0, 0}};
 
 /* An unregistered group is treated as on, so a diagnostic is never lost to a
    missing table entry. */

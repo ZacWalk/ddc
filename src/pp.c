@@ -6,6 +6,7 @@
    expanded, so `#define X X + 1` terminates. */
 #include "pp.h"
 
+#include "constant.h"
 #include "target.h"
 
 #include <stdio.h>
@@ -484,7 +485,6 @@ static int parameter_index(Macro* macro, const TokenBuf* arguments, const Token*
 	return -1;
 }
 
-/* Reads the arguments of a function-like invocation. The '(' has been seen. */
 /* Marks a token as sitting inside a macro invocation. Such a token keeps its
    own position — it is text the user wrote — but the text either side of it is
    the macro call, so no source edit may be proposed around it. */
@@ -494,49 +494,68 @@ static Token mark_macro_use(Token token)
 	return token;
 }
 
+/* Reads the arguments of a function-like invocation, from its '(' through the
+   matching ')', and checks their number against the macro's parameters. A
+   variadic macro may omit its variadic argument entirely (C23 6.10.5.1). */
 static void collect_arguments(Preprocessor* pp, Macro* macro, TokenBuf* arguments, int offset)
 {
 	int depth = 0;
 	int slot = 0;
+	int supplied = 1;
+	int named = macro->is_variadic ? macro->param_count - 1 : macro->param_count;
 	int last = macro->param_count > 0 ? macro->param_count - 1 : 0;
 
 	next_token(pp); /* '(' */
 	if (peek_token(pp).kind == T_RPAREN)
 	{
 		next_token(pp);
-		return;
+		/* `F()` passes one empty argument, or none to a macro with no named parameters. */
+		supplied = named == 0 ? 0 : 1;
 	}
-	for (;;)
+	else
 	{
-		Token token = peek_token(pp);
-		if (token.kind == T_EOF)
+		for (;;)
 		{
-			diag_error(pp->diagnostics, "ddc.pp.unterminated-arguments", offset,
-			           "unterminated argument list for macro '%s'", macro->name);
-			return;
-		}
-		if (token.kind == T_LPAREN) depth += 1;
-		if (token.kind == T_RPAREN)
-		{
-			if (depth == 0)
+			Token token = peek_token(pp);
+			if (token.kind == T_EOF)
 			{
-				next_token(pp);
+				diag_error(pp->diagnostics, "ddc.pp.unterminated-arguments", offset,
+				           "unterminated argument list for macro '%s'", macro->name);
 				return;
 			}
-			depth -= 1;
-		}
-		if (token.kind == T_COMMA && depth == 0)
-		{
-			/* Commas within the variadic tail are part of that argument. */
-			int in_variadic_tail = macro->is_variadic && slot >= last;
-			if (!in_variadic_tail)
+			if (token.kind == T_LPAREN) depth += 1;
+			if (token.kind == T_RPAREN)
 			{
-				next_token(pp);
-				if (slot + 1 < macro->param_count) slot += 1;
-				continue;
+				if (depth == 0)
+				{
+					next_token(pp);
+					break;
+				}
+				depth -= 1;
 			}
+			if (token.kind == T_COMMA && depth == 0)
+			{
+				/* Commas within the variadic tail are part of that argument. */
+				int in_variadic_tail = macro->is_variadic && slot >= last;
+				if (!in_variadic_tail)
+				{
+					next_token(pp);
+					supplied += 1;
+					if (slot + 1 < macro->param_count) slot += 1;
+					continue;
+				}
+			}
+			/* An argument past the last parameter has nowhere to go. */
+			if (supplied <= macro->param_count) buf_push(&arguments[slot], mark_macro_use(next_token(pp)));
+			else next_token(pp);
 		}
-		buf_push(&arguments[slot], mark_macro_use(next_token(pp)));
+	}
+	if (macro->is_variadic ? supplied < named : supplied != named)
+	{
+		diag_error(pp->diagnostics, "ddc.pp.macro-arguments", offset,
+		           "macro '%s' requires %s%d argument%s, but %d %s given", macro->name,
+		           macro->is_variadic ? "at least " : "", named, named == 1 ? "" : "s", supplied,
+		           supplied == 1 ? "was" : "were");
 	}
 }
 
@@ -846,13 +865,19 @@ typedef struct
 	Diagnostics* diagnostics;
 	int offset;
 	int depth; /* parentheses, unary operators and ?: arms open */
+	/* Operands open that C does not evaluate: the right operand of && or || that
+	   the left one decides, and an unselected arm of ?:. Their undefined
+	   operations are not reported. */
+	int unevaluated;
 } CondParser;
 
 /* Every evaluation step reports through `is_unsigned` whether its value has an
    unsigned type. In #if, signed and unsigned integer types act as intmax_t and
    uintmax_t (C 6.10.1), so that flag decides comparisons, division and right
-   shifts. Arithmetic wraps rather than overflowing: the controlling expression
-   is the user's, and it must not be able to trap the compiler. */
+   shifts. Addition, subtraction and multiplication wrap, as they always have.
+   A shift or division that C leaves undefined is reported and evaluates to 0,
+   so the controlling expression still cannot trap the compiler; see
+   docs/c23-conformance.md#constant-operations. */
 static long long cond_ternary(CondParser* cp, int* is_unsigned);
 
 static Token* cond_peek(CondParser* cp)
@@ -895,6 +920,12 @@ static void cond_leave(CondParser* cp)
 	cp->depth -= 1;
 }
 
+/* Reports an operation C leaves undefined, unless C does not evaluate it here. */
+static void cond_fault(CondParser* cp, ConstFault fault, int is_remainder, int offset)
+{
+	if (cp->unevaluated == 0) const_report(cp->diagnostics, fault, is_remainder, 64, offset);
+}
+
 static long long cond_primary(CondParser* cp, int* is_unsigned)
 {
 	Token* token = cond_peek(cp);
@@ -912,6 +943,11 @@ static long long cond_primary(CondParser* cp, int* is_unsigned)
 		cp->pos += 1;
 		/* Every prefixed character constant has an unsigned type on Windows. */
 		*is_unsigned = token->prefix != LIT_PREFIX_NONE;
+		/* A character constant in #if has intmax_t's width (C 6.10.1). */
+		if (token->prefix == LIT_PREFIX_NONE && token->char_units > 1)
+		{
+			const_report_character(cp->diagnostics, token->char_units, 64, token->offset);
+		}
 		return (long long)token->value;
 	}
 	if (cond_accept(cp, T_LPAREN))
@@ -946,6 +982,11 @@ static long long cond_primary(CondParser* cp, int* is_unsigned)
 		return 0;
 	}
 	cp->pos += 1;
+	if (token->kind != T_IDENT && (token->kind < T_KW_AUTO || token->kind > T_KW_DEFER))
+	{
+		diag_error(cp->diagnostics, "ddc.pp.malformed-condition", token->offset,
+		           "unexpected token in preprocessor condition");
+	}
 	return 0;
 }
 
@@ -974,6 +1015,7 @@ static long long cond_binary(CondParser* cp, int precedence, int* is_unsigned)
 	{
 		TokenKind kind = cond_peek(cp)->kind;
 		int level;
+		int operator_offset;
 		switch (kind)
 		{
 		case T_STAR:
@@ -997,42 +1039,46 @@ static long long cond_binary(CondParser* cp, int precedence, int* is_unsigned)
 		default: return left;
 		}
 		if (level < precedence) return left;
+		operator_offset = cond_peek(cp)->offset;
 		cp->pos += 1;
 		{
 			int right_unsigned = 0;
-			long long right = cond_binary(cp, level + 1, &right_unsigned);
+			/* A right operand that the left one decides is not evaluated. */
+			int skipped = (kind == T_ANDAND && left == 0) || (kind == T_OROR && left != 0);
+			int as_unsigned;
+			unsigned long long ul;
+			unsigned long long ur;
+			long long right;
+			long long result = 0;
+			cp->unevaluated += skipped;
+			right = cond_binary(cp, level + 1, &right_unsigned);
+			cp->unevaluated -= skipped;
 			/* The usual arithmetic conversions, except that a shift keeps the
 			   type of its left operand. */
-			int as_unsigned = *is_unsigned || right_unsigned;
-			unsigned long long ul = (unsigned long long)left;
-			unsigned long long ur = (unsigned long long)right;
+			as_unsigned = *is_unsigned || right_unsigned;
+			ul = (unsigned long long)left;
+			ur = (unsigned long long)right;
 			switch (kind)
 			{
 			case T_STAR: left = (long long)(ul * ur); break;
 			case T_SLASH:
 			case T_PERCENT:
-				if (right == 0)
-				{
-					left = 0;
-				}
-				else if (as_unsigned)
-				{
-					left = (long long)(kind == T_SLASH ? ul / ur : ul % ur);
-				}
-				else if (right == -1)
-				{
-					/* Also the one signed quotient that overflows. */
-					left = kind == T_SLASH ? (long long)(0ull - ul) : 0;
-				}
-				else
-				{
-					left = kind == T_SLASH ? left / right : left % right;
-				}
+			{
+				ConstFault fault = const_divide(left, right, 64, as_unsigned, kind == T_PERCENT, &result);
+				cond_fault(cp, fault, kind == T_PERCENT, operator_offset);
+				left = result;
 				break;
+			}
 			case T_PLUS: left = (long long)(ul + ur); break;
 			case T_MINUS: left = (long long)(ul - ur); break;
-			case T_SHL: left = (long long)(ul << (right & 63)); break;
-			case T_SHR: left = *is_unsigned ? (long long)(ul >> (right & 63)) : left >> (right & 63); break;
+			case T_SHL:
+			case T_SHR:
+			{
+				ConstFault fault = const_shift(left, right, 64, *is_unsigned, kind == T_SHL, &result);
+				cond_fault(cp, fault, 0, operator_offset);
+				left = result;
+				break;
+			}
 			case T_LT: left = as_unsigned ? ul < ur : left < right; break;
 			case T_GT: left = as_unsigned ? ul > ur : left > right; break;
 			case T_LE: left = as_unsigned ? ul <= ur : left <= right; break;
@@ -1076,13 +1122,17 @@ static long long cond_ternary(CondParser* cp, int* is_unsigned)
 		/* One level covers both arms, so a chain of ?: in the else arm
 		   counts once per ?:. */
 		cond_enter(cp);
+		cp->unevaluated += condition == 0;
 		then_value = cond_ternary(cp, &then_unsigned);
+		cp->unevaluated -= condition == 0;
 		if (!cond_accept(cp, T_COLON))
 		{
 			diag_error(cp->diagnostics, "ddc.pp.malformed-condition", cp->offset,
 			           "expected ':' in preprocessor condition");
 		}
+		cp->unevaluated += condition != 0;
 		else_value = cond_ternary(cp, &else_unsigned);
+		cp->unevaluated -= condition != 0;
 		cond_leave(cp);
 		/* The result has the common type of both arms, whichever is chosen. */
 		*is_unsigned = then_unsigned || else_unsigned;
@@ -1148,6 +1198,7 @@ static long long evaluate_condition(Preprocessor* pp, int offset)
 	int index;
 	int valid = 1;
 	int is_unsigned = 0;
+	int errors_before = pp->diagnostics->error_count;
 
 	buf_init(&line);
 	while (!raw_at_line_end(pp)) buf_push(&line, pp->input.tokens[pp->input.pos++]);
@@ -1167,7 +1218,15 @@ static long long evaluate_condition(Preprocessor* pp, int offset)
 	cp.diagnostics = pp->diagnostics;
 	cp.offset = offset;
 	cp.depth = 0;
+	cp.unevaluated = 0;
 	value = valid ? cond_ternary(&cp, &is_unsigned) : 0;
+	if (valid && cp.pos < cp.count)
+	{
+		diag_error(pp->diagnostics, "ddc.pp.malformed-condition", cp.tokens[cp.pos].offset,
+		           "unexpected token after preprocessor condition");
+	}
+	/* A malformed condition selects no group rather than a guessed value. */
+	if (pp->diagnostics->error_count != errors_before) value = 0;
 
 	buf_free(&line);
 	buf_free(&expanded);

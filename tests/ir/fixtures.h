@@ -43,6 +43,8 @@ void ir_pressure_i32(const IrTestWord* input, IrTestWord* output);
 void ir_pressure_i64(const IrTestWord* input, IrTestWord* output);
 void ir_pressure_f32(const IrTestWord* input, IrTestWord* output);
 void ir_pressure_f64(const IrTestWord* input, IrTestWord* output);
+void ir_divide_i8(const IrTestWord* input, IrTestWord* output);
+void ir_divide_i16(const IrTestWord* input, IrTestWord* output);
 
 float ir_i32_to_f32(unsigned int value);
 unsigned int ir_f32_to_i32(float value);

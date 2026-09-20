@@ -9,6 +9,13 @@
 int parse_translation_unit(TokenStream* tokens, Diagnostics* diagnostics, Arena* arena, const LangOptions* options,
                            TranslationUnit* unit);
 
+/* For the code generator's checks: whether an expression is an integer constant
+   and, if so, its value; or a truth value, which may be floating. *faulted is set
+   when the expression holds an operation C leaves undefined. Nothing is reported
+   by these functions. */
+int parse_constant_integer(Node* node, long long* value, int* faulted);
+int parse_constant_truth(Node* node, int* truth, int* faulted);
+
 typedef struct FlowScope FlowScope;
 typedef struct FlowPoint FlowPoint;
 typedef struct FlowDefer FlowDefer;

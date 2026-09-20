@@ -49,8 +49,8 @@ correction signal, which makes diagnostic quality a primary product surface, not
 
 - structured, machine-readable output (`--diagnostics=json`) with stable codes;
 - precise spans and, where possible, mechanical fixes;
-- the `ddc.ub.*` namespace reserved for provable undefined behaviour, which no diagnostic uses
-  ([diagnostic-codes.md](./diagnostic-codes.md#namespaces)).
+- the `ddc.ub.*` namespace for provable undefined behaviour in constant operations, which the compiler reports
+  ([diagnostic-codes.md](./diagnostic-codes.md#undefined-behaviour)).
 
 ### 3. Equality saturation as the optimiser
 

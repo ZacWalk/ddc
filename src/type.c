@@ -2,6 +2,7 @@
 
 #include "target.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -118,23 +119,15 @@ Type* type_array_of(Arena* arena, Type* base, long long length)
 	type->base = base;
 	type->length = length;
 	type->align = base != NULL ? base->align : 1;
-	if (length >= 0 && base != NULL)
+	type->size = 0;
+	type->is_complete = 0;
+	/* An array whose size an int cannot hold stays incomplete, as does an array
+	   of one: the parser reports it as beyond ddc's limit. */
+	if (length >= 0 && base != NULL && !(base->kind == TY_ARRAY && !base->is_complete) &&
+	    !(base->size > 0 && length > INT_MAX / base->size))
 	{
-		if (base->size > 0 && length > 2147483647LL / base->size)
-		{
-			type->size = 0;
-			type->is_complete = 0;
-		}
-		else
-		{
-			type->size = (int)(base->size * length);
-			type->is_complete = 1;
-		}
-	}
-	else
-	{
-		type->size = 0;
-		type->is_complete = 0;
+		type->size = (int)(base->size * length);
+		type->is_complete = 1;
 	}
 	return type;
 }
@@ -399,10 +392,10 @@ Member* type_find_member(Type* type, const char* name)
 	return NULL;
 }
 
-void type_finish_record(Type* type)
+int type_finish_record(Type* type)
 {
 	Member* member;
-	int offset = 0;
+	long long offset = 0;
 	int align = 1;
 	int pack = target_model()->record_pack;
 	for (member = type->members; member != NULL; member = member->next)
@@ -421,14 +414,23 @@ void type_finish_record(Type* type)
 		else
 		{
 			offset = (offset + member_align - 1) / member_align * member_align;
-			member->offset = offset;
+			if (offset > INT_MAX) break;
+			member->offset = (int)offset;
 			offset += member->type->size;
 		}
 		if (member_align > align) align = member_align;
 	}
+	offset = (offset + align - 1) / align * align;
 	type->align = align;
-	type->size = (offset + align - 1) / align * align;
+	if (member != NULL || offset > INT_MAX)
+	{
+		type->size = 0;
+		type->is_complete = 0;
+		return 0;
+	}
+	type->size = (int)offset;
 	type->is_complete = 1;
+	return 1;
 }
 
 static void append_type(Arena* arena, StrBuf* buffer, const Type* type)

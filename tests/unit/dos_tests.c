@@ -816,6 +816,61 @@ static void library_tests(void)
 	      "every result goes back to the caller's allocator whole, at the size it was given");
 }
 
+/* The DOS target's int is 16 bits, so a constant operation that Win64 accepts can
+   be undefined there. Each is reported with its code, and a result is still made.
+   A constant that a long holds, such as -32768 / -1, is not a fault. */
+static void constant_operation_tests(void)
+{
+	static const struct
+	{
+		const char* text;
+		const char* code;
+	} faults[] = {
+		{"int main(void) { return 1 << 16; }\n", "ddc.ub.shift-width"},
+		{"int main(void) { return 1 << 32; }\n", "ddc.ub.shift-width"},
+		{"int main(void) { return 1 << -1; }\n", "ddc.ub.shift-width"},
+		{"int main(void) { return 1 << 15; }\n", "ddc.ub.shift-overflow"},
+		{"int main(void) { return (int)-32768 / -1; }\n", "ddc.ub.division-overflow"},
+		{"int main(void) { return (int)-32768 % -1; }\n", "ddc.ub.division-overflow"},
+		{"int main(void) { return 1 % 0; }\n", "ddc.ub.division-by-zero"},
+		{"#if 1 << 64\n#endif\nint main(void) { return 0; }\n", "ddc.ub.shift-width"},
+		{"#if 1 / 0\n#endif\nint main(void) { return 0; }\n", "ddc.ub.division-by-zero"},
+		{"int main(void) { return 18446744073709551615; }\n", "ddc.lex.invalid-number"},
+	};
+	static const char* const clean[] = {
+		"int main(void) { return 1u << 15 == 32768u ? 0 : 1; }\n",
+		"int main(void) { return -32768 / -1 == 32768L ? 0 : 1; }\n",
+		"int main(void) { return (long)(1 << 14) << 1 == 32768L ? 0 : 1; }\n",
+	};
+	ddc_dos_options options;
+	ddc_dos_result* result = NULL;
+	int index;
+	ddc_dos_options_init(&options);
+	for (index = 0; index < (int)(sizeof(faults) / sizeof(faults[0])); index += 1)
+	{
+		int built = compile_one(faults[index].text, &options, &result);
+		check(!built && result != NULL && result->error_count >= 1 &&
+		          mentions(&result->diagnostics_json, faults[index].code),
+		      "DOS: a constant operation that is undefined in 16-bit int is reported under its code");
+		ddc_dos_result_free(result, &test_heap);
+		result = NULL;
+	}
+	for (index = 0; index < (int)(sizeof(clean) / sizeof(clean[0])); index += 1)
+	{
+		int built = compile_one(clean[index], &options, &result);
+		check(built && result != NULL && result->error_count == 0,
+		      "DOS: a constant operation within 16-bit int, or within a long, is not a fault");
+		ddc_dos_result_free(result, &test_heap);
+		result = NULL;
+	}
+	/* Several characters in an int of 16 bits keep the last two: a warning, and the
+	   value is kept. */
+	check(compile_one("int main(void) { return 'RIFF' == 0x4646 ? 0 : 1; }\n", &options, &result) && result != NULL &&
+	          result->error_count == 0 && mentions(&result->diagnostics_json, "\"ddc.lex.multichar-truncated\""),
+	      "DOS: a character constant too long for int warns, and keeps the last two characters");
+	ddc_dos_result_free(result, &test_heap);
+}
+
 int run_dos_tests(void)
 {
 	I86Asm as;
@@ -830,6 +885,7 @@ int run_dos_tests(void)
 	branch_tests();
 	data_model_tests();
 	library_tests();
+	constant_operation_tests();
 	printf("DOS target: %d checks, %d failures\n", checks, failures);
 	return failures;
 }

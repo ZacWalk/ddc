@@ -1670,7 +1670,7 @@ static void test_parse_checks_enumerator_values(void)
 	CHECK(parse_error_count("enum E { A = 1.5, B = (int)2.5 };\n", "ddc.sema.expected-constant") == 1);
 	CHECK(parse_error_count("enum E { A = (-9223372036854775807LL - 1) / -1LL, "
 	                        "B = (-9223372036854775807LL - 1) % -1LL };\n",
-	                        "ddc.sema.enum-value-range") == 1);
+	                        "ddc.ub.division-overflow") == 2);
 	CHECK(parse_error_count("enum E : unsigned char { A, B = 255 };\n"
 	                        "enum F : unsigned { C = 0xFFFFFFFF, ALL = ~0u, ONE = 1, NOT_ONE = ~ONE };\n"
 	                        "enum G : unsigned long long { D = 0xFFFFFFFFFFFFFFFE, E2 };\n"
@@ -1682,6 +1682,203 @@ static void test_parse_checks_enumerator_values(void)
 	                        "_Static_assert((~0u >> 1) == 2147483647 && (unsigned char)~0 == 255 &&\n"
 	                        "  (-1 < 0u) == 0, \"constants keep their own type\");\n",
 	                        NULL) == 0);
+}
+
+/* Counts the errors with `code` (every error when NULL) in a snippet compiled to
+   optimised IR at `level`. Diagnostics come from the front end, before the
+   optimiser, so the count does not depend on the level. */
+static int fault_count(const char* source, const char* code, int level)
+{
+	Pipeline pipeline;
+	Diagnostic* walk;
+	int count = 0;
+	pipeline_run(&pipeline, source, level);
+	for (walk = pipeline.fixture.diagnostics.first; walk != NULL; walk = walk->next)
+	{
+		if (walk->severity == DIAG_ERROR && (code == NULL || strcmp(walk->code, code) == 0)) count += 1;
+	}
+	pipeline_free(&pipeline);
+	return count;
+}
+
+/* An operation C leaves undefined is reported where it is evaluated: in a
+   constant context, or in run-time code that control can reach with both
+   operands constant. It is not reported where C does not evaluate it, where a
+   constant condition, a constant switch or an earlier return excludes it, or
+   where it is not a constant. */
+static void test_constant_faults_are_reported_where_evaluated(void)
+{
+	static const struct
+	{
+		const char* source;
+		const char* code; /* NULL when no error is expected */
+		int count;
+	} cases[] = {
+		{"int f(void) { return 1 << 32; }", "ddc.ub.shift-width", 1},
+		{"int f(void) { int x = 1 << -1; return x; }", "ddc.ub.shift-width", 1},
+		{"int f(void) { return 1 >> 40; }", "ddc.ub.shift-width", 1},
+		{"int f(void) { return 1 << 31; }", "ddc.ub.shift-overflow", 1},
+		{"int f(void) { return -1 << 1; }", "ddc.ub.shift-overflow", 1},
+		{"long long f(void) { return 1LL << 63; }", "ddc.ub.shift-overflow", 1},
+		{"unsigned f(void) { return 1u << 31; }", NULL, 0},
+		{"int f(void) { return 1 / 0; }", "ddc.ub.division-by-zero", 1},
+		{"int f(void) { return 1 % (1 - 1); }", "ddc.ub.division-by-zero", 1},
+		{"int f(void) { return (-2147483647 - 1) / -1; }", "ddc.ub.division-overflow", 1},
+		{"int f(void) { return (int)-2147483648 / -1; }", "ddc.ub.division-overflow", 1},
+		{"int f(void) { return -32768 / -1; }", NULL, 0},
+		{"int f(void) { return (int)-32768 / -1; }", NULL, 0},
+		{"int f(int x) { return x && (1 / 0); }", "ddc.ub.division-by-zero", 1},
+		{"int f(int x) { return x << 32; }", NULL, 0},
+		{"int f(void) { return sizeof(1 << 32); }", NULL, 0},
+		{"int f(void) { return 0 && (1 / 0); }", NULL, 0},
+		{"int f(void) { return 1 ? 2 : (1 << 32); }", NULL, 0},
+		{"int f(void) { if (0) return 1 << 32; return 0; }", NULL, 0},
+		{"int f(void) { if (1) return 0; else return 1 << 32; }", NULL, 0},
+		{"int f(void) { while (0) { return 1 << 32; } return 0; }", NULL, 0},
+		{"int f(void) { return 0; return 1 << 32; }", NULL, 0},
+		{"int f(void) { switch (1) { case 1: return 1 << 32; } return 0; }", NULL, 0},
+		{"int f(void) { if (1) return 0; return 1 << 32; }", NULL, 0},
+		{"int f(void) { if (0) { } else return 0; return 1 << 32; }", NULL, 0},
+		{"int f(void) { while (1) { return 0; } return 1 << 32; }", NULL, 0},
+		{"int f(void) { for (;1;) { return 0; } return 1 << 32; }", NULL, 0},
+		{"int f(void) { do { } while (1); return 1 << 32; }", NULL, 0},
+		{"int f(void) { if (0) { goto out; } return 0; out: return 1 << 32; }", NULL, 0},
+		{"int f(void) { if (0) return 0; return 1 << 32; }", "ddc.ub.shift-width", 1},
+		{"int f(int x) { while (1) { if (x) break; } return 1 << 32; }", "ddc.ub.shift-width", 1},
+		{"int f(void) { do { } while (0); return 1 << 32; }", "ddc.ub.shift-width", 1},
+		{"int f(void) { switch (1) { case 1: break; } return 1 << 32; }", "ddc.ub.shift-width", 1},
+		{"int f(int x) { if (1 || x) return 1 << 32; return 0; }", "ddc.ub.shift-width", 1},
+		{"int f(int x) { switch (x) { case 1: return 1 << 32; } return 0; }", "ddc.ub.shift-width", 1},
+		{"int f(void) { int x = 1 << 32; int y = 1 << 32; return x + y; }", "ddc.ub.shift-width", 2},
+		{"int a = 1 << 32;", "ddc.ub.shift-width", 1},
+		{"int f(void) { constexpr int c = 1 << 32; return c; }", "ddc.ub.shift-width", 1},
+		{"int f(void) { static int s = 1 << 32; return s; }", "ddc.ub.shift-width", 1},
+		{"int a[1 << 32];", "ddc.ub.shift-width", 1},
+		{"enum { E = 1 << 32 };", "ddc.ub.shift-width", 1},
+		{"_Static_assert(1 << 32, \"x\");", "ddc.ub.shift-width", 1},
+		{"int f(int x) { switch (x) { case 1 << 32: return 0; } return 1; }", "ddc.ub.shift-width", 1},
+	};
+	int index;
+	for (index = 0; index < (int)(sizeof(cases) / sizeof(cases[0])); index += 1)
+	{
+		CHECK(fault_count(cases[index].source, cases[index].code, 0) == cases[index].count);
+		CHECK(fault_count(cases[index].source, cases[index].code, 2) == cases[index].count);
+	}
+}
+
+/* The e-graph folds only what the processor would compute the same way. A
+   division that traps is left for the processor, and an out-of-range count is
+   left for it too; an overflowing left shift folds to its two's complement bits,
+   as the processor produces them. */
+static void test_egraph_refuses_undefined_folds(void)
+{
+	static const struct
+	{
+		IrOp op;
+		IrType type;
+		long long a;
+		long long b;
+	} refused[] = {
+		{IR_SDIV, IRT_I32, -2147483647LL - 1, -1},
+		{IR_SREM, IRT_I32, -2147483647LL - 1, -1},
+		{IR_SDIV, IRT_I16, -32768, -1},
+		{IR_SDIV, IRT_I64, LLONG_MIN, -1},
+		{IR_SDIV, IRT_I32, 1, 0},
+		{IR_UREM, IRT_I32, 1, 0},
+		{IR_SHL, IRT_I32, 1, 32},
+		{IR_SHL, IRT_I32, 1, -1},
+		{IR_SHR, IRT_I16, 1, 16},
+		{IR_SAR, IRT_I32, 1, 32},
+	};
+	static const struct
+	{
+		IrOp op;
+		IrType type;
+		long long a;
+		long long b;
+		long long expected;
+	} folded[] = {
+		{IR_SHL, IRT_I32, -1, 1, -2},  {IR_SHL, IRT_I32, 1, 31, -2147483647LL - 1},
+		{IR_SHR, IRT_I32, -1, 31, 1},  {IR_SAR, IRT_I32, -8, 1, -4},
+		{IR_SDIV, IRT_I32, -7, 2, -3}, {IR_SREM, IRT_I32, -7, 2, -1},
+	};
+	size_t index;
+	for (index = 0; index < sizeof(refused) / sizeof(refused[0]); index += 1)
+	{
+		EGraph graph;
+		int children[2];
+		int result;
+		long long value = 0;
+		egraph_init(&graph, 100);
+		children[0] = egraph_add_constant(&graph, refused[index].type, refused[index].a);
+		children[1] = egraph_add_constant(&graph, refused[index].type, refused[index].b);
+		result = egraph_add(&graph, (unsigned short)refused[index].op, refused[index].type, children, 2, 0, NULL);
+		egraph_rebuild(&graph);
+		CHECK(!egraph_class_is_constant(&graph, result, &value));
+		egraph_free(&graph);
+	}
+	for (index = 0; index < sizeof(folded) / sizeof(folded[0]); index += 1)
+	{
+		EGraph graph;
+		int children[2];
+		int result;
+		long long value = 0;
+		egraph_init(&graph, 100);
+		children[0] = egraph_add_constant(&graph, folded[index].type, folded[index].a);
+		children[1] = egraph_add_constant(&graph, folded[index].type, folded[index].b);
+		result = egraph_add(&graph, (unsigned short)folded[index].op, folded[index].type, children, 2, 0, NULL);
+		egraph_rebuild(&graph);
+		CHECK(egraph_class_is_constant(&graph, result, &value));
+		CHECK(value == folded[index].expected);
+		egraph_free(&graph);
+	}
+}
+
+/* A decimal literal with no 'u' suffix must fit long long (C23 6.4.4.1); an
+   octal or hexadecimal one may take an unsigned type. Several characters in an
+   ordinary character constant make one int, which keeps the last of them that
+   fit: 'ab' is 0x6162, and 'RIFF' is 0x52494646 on Win64. */
+static void test_literal_values_and_sizes(void)
+{
+	static const char* const oversize[] = {
+		"long long x = 18446744073709551615;\n",
+		"long long x = 9223372036854775808;\n",
+		"unsigned long long x = 18446744073709551616;\n",
+	};
+	static const char* const accepted[] = {
+		"unsigned long long x = 18446744073709551615u;\n",
+		"unsigned long long x = 0xFFFFFFFFFFFFFFFF;\n",
+		"unsigned long long x = 01777777777777777777777;\n",
+		"long long x = 9223372036854775807;\n",
+	};
+	Fixture fixture;
+	Obj* object;
+	int index;
+	for (index = 0; index < (int)(sizeof(oversize) / sizeof(oversize[0])); index += 1)
+	{
+		CHECK(parse_error_count(oversize[index], "ddc.lex.invalid-number") == 1);
+	}
+	for (index = 0; index < (int)(sizeof(accepted) / sizeof(accepted[0])); index += 1)
+	{
+		CHECK(parse_error_count(accepted[index], NULL) == 0);
+	}
+	fixture_init(&fixture, "int ab = 'ab';\nint riff = 'RIFF';\nint one = 'a';\nint wide = 'abcdef';\n");
+	parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options, &fixture.unit);
+	CHECK(fixture.diagnostics.error_count == 0);
+	CHECK(fixture.diagnostics.warning_count == 1);
+	object = find_object(&fixture.unit, "ab");
+	CHECK(object != NULL && object->init_bytes[0] == 'b' && object->init_bytes[1] == 'a' &&
+	      object->init_bytes[2] == 0 && object->init_bytes[3] == 0);
+	object = find_object(&fixture.unit, "riff");
+	CHECK(object != NULL && object->init_bytes[0] == 'F' && object->init_bytes[1] == 'F' &&
+	      object->init_bytes[2] == 'I' && object->init_bytes[3] == 'R');
+	object = find_object(&fixture.unit, "one");
+	CHECK(object != NULL && object->init_bytes[0] == 'a' && object->init_bytes[1] == 0);
+	/* Six characters keep the last four, and that is reported. */
+	object = find_object(&fixture.unit, "wide");
+	CHECK(object != NULL && object->init_bytes[0] == 'f' && object->init_bytes[1] == 'e' &&
+	      object->init_bytes[2] == 'd' && object->init_bytes[3] == 'c');
+	fixture_free(&fixture);
 }
 
 /* Two case labels of one switch may not share a value once converted to the
@@ -3027,6 +3224,33 @@ static void test_designator_errors(void)
 	}
 }
 
+/* An object larger than an int holds is reported, never laid out as an
+   incomplete type with a one-byte image. */
+static void test_object_size_limit(void)
+{
+	static const char* too_large[] = {
+		"char a[2147483648];\n",
+		"int b[0x40000000] = {1, 2};\n",
+		"char c[2][0x40000000][2];\n",
+		"struct S { char x[0x7fffffff]; char y; } s;\n",
+		"struct T { char x[0x40000000]; char y[0x40000000]; };\n",
+		"unsigned long long n = sizeof(char[3000000000]);\n",
+		"char d[] = {[2147483647] = 1};\n",
+		"int e[] = {[0x20000000] = 1};\n",
+		"void f(void) { char g[0x80000000]; }\n",
+	};
+	int index;
+	for (index = 0; index < (int)(sizeof(too_large) / sizeof(too_large[0])); index += 1)
+	{
+		int count = parse_error_count(too_large[index], "ddc.limit.object-size");
+		CHECK(count == 1);
+		if (count != 1) printf("  source: %s", too_large[index]);
+	}
+	CHECK(parse_error_count("int n[-1];\n", "ddc.sema.negative-array-size") == 1);
+	CHECK(parse_error_count("void f(void) { int n[-2]; }\n", "ddc.sema.negative-array-size") == 1);
+	CHECK(parse_error_count("typedef char Fits[2147483647];\nstruct F { char x[0x7ffffff0]; int y; };\n", NULL) == 0);
+}
+
 static void test_compound_literals(void)
 {
 	Fixture fixture;
@@ -3780,6 +4004,7 @@ static void run_core_tests(dd_test* t)
 	test_egraph_congruence();
 	test_egraph_constant_folding();
 	test_egraph_wrapping_arithmetic();
+	test_egraph_refuses_undefined_folds();
 	test_egraph_budget();
 	test_strength_reduction();
 	test_optimiser_budget();
@@ -3810,6 +4035,8 @@ static void run_core_tests(dd_test* t)
 	test_parse_offers_no_fix_for_an_unknown_member();
 	test_parse_recovers_without_cascades();
 	test_parse_checks_enumerator_values();
+	test_literal_values_and_sizes();
+	test_constant_faults_are_reported_where_evaluated();
 	test_parse_rejects_duplicate_case_labels();
 	test_parse_checks_type_specifiers();
 	test_parse_resynchronises_after_errors();
@@ -3872,6 +4099,7 @@ static void run_core_tests(dd_test* t)
 	test_attributes_are_accepted_and_unknown_ones_warn();
 	test_designated_initialisers();
 	test_designator_errors();
+	test_object_size_limit();
 	test_compound_literals();
 	test_member_qualifiers();
 	test_generic_selection();

@@ -1,5 +1,7 @@
 #include "egraph.h"
 
+#include "constant.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -186,36 +188,33 @@ static int fold_node(EGraph* graph, const ENode* node, long long* out)
 	case IR_SUB: *out = (long long)((unsigned long long)a - (unsigned long long)b); break;
 	case IR_MUL: *out = (long long)((unsigned long long)a * (unsigned long long)b); break;
 	case IR_SDIV:
-		if (b == 0 || (a == (-9223372036854775807LL - 1) && b == -1)) return 0;
-		*out = a / b;
-		break;
 	case IR_UDIV:
-		if (b == 0) return 0;
-		*out = (long long)(((unsigned long long)a & mask) / ((unsigned long long)b & mask));
-		break;
 	case IR_SREM:
-		if (b == 0 || (a == (-9223372036854775807LL - 1) && b == -1)) return 0;
-		*out = a % b;
-		break;
 	case IR_UREM:
-		if (b == 0) return 0;
-		*out = (long long)(((unsigned long long)a & mask) % ((unsigned long long)b & mask));
+	{
+		/* A division that faults is left to the processor, which traps, rather
+		   than being folded to a value: the same at every optimisation level. */
+		long long quotient = 0;
+		ConstFault fault = const_divide(a, b, bits, node->op == IR_UDIV || node->op == IR_UREM,
+		                                node->op == IR_SREM || node->op == IR_UREM, &quotient);
+		if (fault != CONST_OK) return 0;
+		*out = quotient;
 		break;
+	}
 	case IR_AND: *out = a & b; break;
 	case IR_OR: *out = a | b; break;
 	case IR_XOR: *out = a ^ b; break;
 	case IR_SHL:
-		if (b < 0 || b >= bits) return 0;
-		*out = (long long)((unsigned long long)a << b);
-		break;
 	case IR_SHR:
-		if (b < 0 || b >= bits) return 0;
-		*out = (long long)(((unsigned long long)a & mask) >> b);
-		break;
 	case IR_SAR:
-		if (b < 0 || b >= bits) return 0;
-		*out = a >> b;
+	{
+		long long shifted = 0;
+		/* A count outside the width is left to the processor, which masks it. */
+		ConstFault fault = const_shift(a, b, bits, node->op == IR_SHR, node->op == IR_SHL, &shifted);
+		if (fault == CONST_SHIFT_WIDTH) return 0;
+		*out = shifted;
 		break;
+	}
 	case IR_NEG: *out = (long long)(0ull - (unsigned long long)a); break;
 	case IR_NOT: *out = ~a; break;
 	case IR_EQ: *out = a == b; break;

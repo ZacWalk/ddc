@@ -183,9 +183,12 @@ typedef struct
 	const char* string_data;  /* decoded string bytes, arena owned */
 	int string_length;        /* decoded length, excluding the trailing NUL */
 	unsigned char is_unsigned;
-	unsigned char width;         /* LiteralWidth */
-	unsigned char prefix;        /* LiteralPrefix, for T_CHAR_LIT and T_STR_LIT */
-	unsigned char is_float32;    /* 'f' suffix on a floating literal */
+	unsigned char width;      /* LiteralWidth */
+	unsigned char prefix;     /* LiteralPrefix, for T_CHAR_LIT and T_STR_LIT */
+	unsigned char is_float32; /* 'f' suffix on a floating literal */
+	/* Plain characters in an ordinary character constant, saturating at 255. Two
+	   or more make one integer, whose width the consumer decides. */
+	unsigned char char_units;
 	unsigned char at_line_start; /* first token on its logical line */
 	unsigned char has_space;     /* whitespace preceded this token */
 	/* A preprocessing number is not required to be a C literal until it

@@ -7,6 +7,7 @@
    here avoids a separate mem2reg pass and gives the optimiser a clean graph to
    work with from the very first instruction. */
 #include "lower.h"
+#include "constant.h"
 #include "parse.h"
 #include "target.h"
 
@@ -46,10 +47,16 @@ typedef struct
 	Obj* function_obj;
 
 	int current_block;
+	/* Above zero while the code lowered is one that a constant condition
+	   excludes: it is lowered, but its faults are not reported. */
+	int excluded;
 
 	int var_count;
 	VarDefs* defs;
 	char* sealed;
+	/* Whether an edge that may be taken enters the block, from one that is itself
+	   entered: an edge a constant condition rules out does not count. */
+	char* entered;
 	int sealed_capacity;
 	/* Pending phis for blocks that were not sealed when a variable was read. */
 	int** incomplete;
@@ -131,10 +138,12 @@ static void ensure_block_capacity(Lower* lower)
 		int capacity = lower->sealed_capacity != 0 ? lower->sealed_capacity : 8;
 		while (capacity < blocks) capacity *= 2;
 		lower->sealed = (char*)xrealloc(lower->sealed, (size_t)capacity);
+		lower->entered = (char*)xrealloc(lower->entered, (size_t)capacity);
 		lower->incomplete = (int**)xrealloc(lower->incomplete, (size_t)capacity * sizeof(int*));
 		for (index = lower->sealed_capacity; index < capacity; index += 1)
 		{
 			lower->sealed[index] = 0;
+			lower->entered[index] = 0;
 			lower->incomplete[index] = NULL;
 		}
 		lower->sealed_capacity = capacity;
@@ -161,8 +170,9 @@ static int new_block(Lower* lower, const char* label)
 	return block;
 }
 
-static void add_edge(Lower* lower, int from, int to)
+static void add_edge(Lower* lower, int from, int to, int may_be_taken)
 {
+	if (may_be_taken && lower->entered[from]) lower->entered[to] = 1;
 	intvec_push(&lower->func->blocks[to].preds, from);
 }
 
@@ -184,19 +194,70 @@ static void emit_jump(Lower* lower, int target)
 	if (lower->current_block == IR_NONE) return;
 	block = lower->current_block;
 	ir_emit_jump(lower->func, block, target);
-	add_edge(lower, block, target);
+	add_edge(lower, block, target, 1);
 	lower->current_block = IR_NONE;
 }
 
-static void emit_branch(Lower* lower, int condition, int taken, int not_taken)
+/* The truth of a constant condition, when it has one that is not faulted. */
+static int constant_truth(Node* node, int* truth)
 {
+	int faulted = 0;
+	return parse_constant_truth(node, truth, &faulted) && !faulted;
+}
+
+/* Branches on condition, which was lowered from node, or from no one expression
+   when node is NULL. Both edges are kept when node is constant, for the
+   optimiser to fold, but only the one it takes counts as entering a block. */
+static void emit_branch(Lower* lower, Node* node, int condition, int taken, int not_taken)
+{
+	int truth = 0;
+	int constant = node != NULL && constant_truth(node, &truth);
 	int block;
 	if (lower->current_block == IR_NONE) return;
 	block = lower->current_block;
 	ir_emit_branch(lower->func, block, condition, taken, not_taken);
-	add_edge(lower, block, taken);
-	if (not_taken != taken) add_edge(lower, block, not_taken);
+	add_edge(lower, block, taken, !constant || truth);
+	if (not_taken != taken) add_edge(lower, block, not_taken, !constant || !truth);
 	lower->current_block = IR_NONE;
+}
+
+/* Whether control can reach the code being lowered, so that a fault in it is
+   reported. A block that no edge which may be taken enters is dead, and so is
+   code that a constant condition excludes. A block that a later goto may yet enter has no edge yet,
+   so faults in it go unreported rather than being reported on a guess. */
+static int fault_reachable(const Lower* lower)
+{
+	int block = lower->current_block;
+	if (block == IR_NONE || lower->excluded > 0) return 0;
+	return lower->entered[block];
+}
+
+/* Reports a shift or division whose operands are both constant and which C
+   leaves undefined, at the operator. Only where control reaches it: see
+   docs/c23-conformance.md#constant-operations. */
+static void check_constant_operation(Lower* lower, Node* node)
+{
+	long long left = 0;
+	long long right = 0;
+	long long result = 0;
+	int left_faulted = 0;
+	int right_faulted = 0;
+	int bits;
+	int is_unsigned;
+	ConstFault fault;
+	if (node->type == NULL || !fault_reachable(lower)) return;
+	if (!parse_constant_integer(node->lhs, &left, &left_faulted) || left_faulted) return;
+	if (!parse_constant_integer(node->rhs, &right, &right_faulted) || right_faulted) return;
+	bits = node->type->size * 8;
+	is_unsigned = node->type->is_unsigned;
+	switch (node->kind)
+	{
+	case ND_SHL: fault = const_shift(left, right, bits, is_unsigned, 1, &result); break;
+	case ND_SHR: fault = const_shift(left, right, bits, is_unsigned, 0, &result); break;
+	case ND_DIV: fault = const_divide(left, right, bits, is_unsigned, 0, &result); break;
+	default: fault = const_divide(left, right, bits, is_unsigned, 1, &result); break;
+	}
+	const_report(lower->diagnostics, fault, node->kind == ND_MOD, bits, node->offset);
 }
 
 /* ------------------------------------------------------- SSA  construction */
@@ -732,15 +793,23 @@ static int lower_logical(Lower* lower, Node* node)
 	left_block = lower->current_block;
 	if (is_and)
 	{
-		emit_branch(lower, left_value, right_block, join);
+		emit_branch(lower, node->lhs, left_value, right_block, join);
 	}
 	else
 	{
-		emit_branch(lower, left_value, join, right_block);
+		emit_branch(lower, node->lhs, left_value, join, right_block);
 	}
 	seal_block(lower, right_block);
 	lower->current_block = right_block;
-	right_value = lower_truth(lower, node->rhs);
+	{
+		/* A constant left operand that decides the result leaves the right one
+		   unevaluated, so its faults are not reported. */
+		int truth = 0;
+		int decided = constant_truth(node->lhs, &truth) && (is_and ? !truth : truth);
+		if (decided) lower->excluded += 1;
+		right_value = lower_truth(lower, node->rhs);
+		if (decided) lower->excluded -= 1;
+	}
 	right_exit = lower->current_block;
 	emit_jump(lower, join);
 	seal_block(lower, join);
@@ -760,6 +829,8 @@ static int lower_conditional(Lower* lower, Node* node)
 	int else_block = new_block(lower, "cond.else");
 	int join = new_block(lower, "cond.join");
 	int condition = lower_truth(lower, node->cond);
+	int truth = 0;
+	int constant = constant_truth(node->cond, &truth);
 	int then_value;
 	int else_value;
 	int then_exit;
@@ -767,12 +838,14 @@ static int lower_conditional(Lower* lower, Node* node)
 	int pairs[4];
 
 	if (lower->current_block == IR_NONE) return IR_NONE;
-	emit_branch(lower, condition, then_block, else_block);
+	emit_branch(lower, node->cond, condition, then_block, else_block);
 	seal_block(lower, then_block);
 	seal_block(lower, else_block);
 
 	lower->current_block = then_block;
+	if (constant && !truth) lower->excluded += 1;
 	then_value = lower_expression(lower, node->then_arm);
+	if (constant && !truth) lower->excluded -= 1;
 	if (lower->current_block != IR_NONE && node->type != NULL && node->type->kind != TY_VOID)
 	{
 		then_value = convert_value(lower, then_value, node->then_arm->type, node->type);
@@ -781,7 +854,9 @@ static int lower_conditional(Lower* lower, Node* node)
 	emit_jump(lower, join);
 
 	lower->current_block = else_block;
+	if (constant && truth) lower->excluded += 1;
 	else_value = lower_expression(lower, node->else_arm);
+	if (constant && truth) lower->excluded -= 1;
 	if (lower->current_block != IR_NONE && node->type != NULL && node->type->kind != TY_VOID)
 	{
 		else_value = convert_value(lower, else_value, node->else_arm->type, node->type);
@@ -1100,6 +1175,14 @@ static int lower_expression(Lower* lower, Node* node)
 		{
 			return emit(lower, float_op(node->kind), type, left, right, IR_NONE);
 		}
+		if (node->kind == ND_DIV || node->kind == ND_MOD || node->kind == ND_SHL || node->kind == ND_SHR)
+		{
+			check_constant_operation(lower, node);
+		}
+		if (node->kind == ND_SHL || node->kind == ND_SHR)
+		{
+			right = convert_value(lower, right, node->rhs->type, type_int());
+		}
 		return emit(lower, integer_op(node->kind, node->type), type, left, right, IR_NONE);
 	}
 	case ND_EQ:
@@ -1287,7 +1370,7 @@ static void defer_run_down_to(Lower* lower, int target)
 			active = read_variable(lower, variable, open_block(lower));
 			body = new_block(lower, "defer.body");
 			next = new_block(lower, "defer.end");
-			emit_branch(lower, active, body, next);
+			emit_branch(lower, NULL, active, body, next);
 			seal_block(lower, body);
 			lower->current_block = body;
 			zero = emit_const(lower, int_ir(), 0);
@@ -1386,6 +1469,7 @@ static int case_dispatch_block(Lower* lower, Node* node)
 	}
 	if (entered == shared) return case_block_for(lower, node);
 	dispatch = new_block(lower, "switch.enter");
+	lower->entered[dispatch] = lower->entered[saved];
 	lower->current_block = dispatch;
 	for (entered = destination; entered != shared; entered = entered->parent)
 	{
@@ -1445,7 +1529,7 @@ static void lower_switch(Lower* lower, Node* node)
 			int diff = emit(lower, IR_SUB, cond_ir, value, base, IR_NONE);
 			condition = emit(lower, IR_ULE, int_ir(), diff, span, IR_NONE);
 		}
-		emit_branch(lower, condition, target, next_test);
+		emit_branch(lower, NULL, condition, target, next_test);
 		seal_block(lower, next_test);
 		lower->current_block = next_test;
 	}
@@ -1533,18 +1617,24 @@ static void lower_statement(Lower* lower, Node* node)
 		int else_block = node->else_arm != NULL ? new_block(lower, "if.else") : IR_NONE;
 		int join = new_block(lower, "if.join");
 		int condition = lower_truth(lower, node->cond);
-		emit_branch(lower, condition, then_block, else_block != IR_NONE ? else_block : join);
+		int truth = 0;
+		int constant = constant_truth(node->cond, &truth);
+		emit_branch(lower, node->cond, condition, then_block, else_block != IR_NONE ? else_block : join);
 		seal_block(lower, then_block);
 		if (else_block != IR_NONE) seal_block(lower, else_block);
 
 		lower->current_block = then_block;
+		if (constant && !truth) lower->excluded += 1;
 		lower_statement(lower, node->then_arm);
+		if (constant && !truth) lower->excluded -= 1;
 		if (lower->current_block != IR_NONE) emit_jump(lower, join);
 
 		if (else_block != IR_NONE)
 		{
 			lower->current_block = else_block;
+			if (constant && truth) lower->excluded += 1;
 			lower_statement(lower, node->else_arm);
+			if (constant && truth) lower->excluded -= 1;
 			if (lower->current_block != IR_NONE) emit_jump(lower, join);
 		}
 		seal_block(lower, join);
@@ -1557,10 +1647,12 @@ static void lower_statement(Lower* lower, Node* node)
 		int body = new_block(lower, "while.body");
 		int exit_block = new_block(lower, "while.end");
 		int condition;
+		int truth = 0;
+		int constant = constant_truth(node->cond, &truth);
 		emit_jump(lower, header);
 		lower->current_block = header;
 		condition = lower_truth(lower, node->cond);
-		emit_branch(lower, condition, body, exit_block);
+		emit_branch(lower, node->cond, condition, body, exit_block);
 		seal_block(lower, body);
 
 		intvec_push(&lower->break_stack, exit_block);
@@ -1568,7 +1660,9 @@ static void lower_statement(Lower* lower, Node* node)
 		intvec_push(&lower->break_defer_depth, defer_depth(lower));
 		intvec_push(&lower->continue_defer_depth, defer_depth(lower));
 		lower->current_block = body;
+		if (constant && !truth) lower->excluded += 1;
 		lower_statement(lower, node->body);
+		if (constant && !truth) lower->excluded -= 1;
 		if (lower->current_block != IR_NONE) emit_jump(lower, header);
 		lower->break_stack.count -= 1;
 		lower->continue_stack.count -= 1;
@@ -1603,7 +1697,7 @@ static void lower_statement(Lower* lower, Node* node)
 		seal_block(lower, latch);
 		lower->current_block = latch;
 		condition = lower_truth(lower, node->cond);
-		emit_branch(lower, condition, body, exit_block);
+		emit_branch(lower, node->cond, condition, body, exit_block);
 
 		seal_block(lower, body);
 		seal_block(lower, exit_block);
@@ -1617,6 +1711,8 @@ static void lower_statement(Lower* lower, Node* node)
 		int step_block = new_block(lower, "for.step");
 		int exit_block = new_block(lower, "for.end");
 		Node* statement;
+		int truth = 0;
+		int never_runs = node->cond != NULL && constant_truth(node->cond, &truth) && !truth;
 
 		for (statement = node->init; statement != NULL; statement = statement->next)
 		{
@@ -1627,7 +1723,7 @@ static void lower_statement(Lower* lower, Node* node)
 		if (node->cond != NULL)
 		{
 			int condition = lower_truth(lower, node->cond);
-			emit_branch(lower, condition, body, exit_block);
+			emit_branch(lower, node->cond, condition, body, exit_block);
 		}
 		else
 		{
@@ -1640,6 +1736,7 @@ static void lower_statement(Lower* lower, Node* node)
 		intvec_push(&lower->break_defer_depth, defer_depth(lower));
 		intvec_push(&lower->continue_defer_depth, defer_depth(lower));
 		lower->current_block = body;
+		if (never_runs) lower->excluded += 1;
 		lower_statement(lower, node->body);
 		if (lower->current_block != IR_NONE) emit_jump(lower, step_block);
 		lower->break_stack.count -= 1;
@@ -1650,6 +1747,7 @@ static void lower_statement(Lower* lower, Node* node)
 		seal_block(lower, step_block);
 		lower->current_block = step_block;
 		if (node->step != NULL) lower_expression(lower, node->step);
+		if (never_runs) lower->excluded -= 1;
 		emit_jump(lower, header);
 
 		seal_block(lower, header);
@@ -1694,7 +1792,18 @@ static void lower_statement(Lower* lower, Node* node)
 		lower_statement(lower, node->lhs);
 		return;
 	}
-	case ND_SWITCH: lower_switch(lower, node); return;
+	case ND_SWITCH:
+	{
+		/* The lowering does not identify the case a constant control reaches, so
+		   a switch on a constant has its faults left unreported. */
+		long long control = 0;
+		int faulted = 0;
+		int constant = parse_constant_integer(node->cond, &control, &faulted) && !faulted;
+		if (constant) lower->excluded += 1;
+		lower_switch(lower, node);
+		if (constant) lower->excluded -= 1;
+		return;
+	}
 	default: lower_expression(lower, node); return;
 	}
 }
@@ -1784,6 +1893,7 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 
 	entry = new_block(lower, "entry");
 	lower->sealed[entry] = 1;
+	lower->entered[entry] = 1;
 	lower->current_block = entry;
 
 	/* Bind incoming parameters. */
@@ -1854,10 +1964,12 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 	xfree(lower->type_of_local);
 	xfree(lower->in_memory);
 	xfree(lower->sealed);
+	xfree(lower->entered);
 	for (index = 0; index < lower->sealed_capacity; index += 1) xfree(lower->incomplete[index]);
 	xfree(lower->incomplete);
 	lower->defs = NULL;
 	lower->sealed = NULL;
+	lower->entered = NULL;
 	lower->incomplete = NULL;
 	lower->sealed_capacity = 0;
 	lower->labels = NULL;

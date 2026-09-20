@@ -2636,6 +2636,7 @@ static void emit_divide(Backend* backend, int id)
 	IrFunc* function = backend->func;
 	IrInst* inst = &function->insts[id];
 	int size = value_size(function, id);
+	int narrow = size < 4 ? size : 0;
 	int is_signed = inst->op == IR_SDIV || inst->op == IR_SREM;
 	int wants_remainder = inst->op == IR_SREM || inst->op == IR_UREM;
 	int divisor;
@@ -2643,15 +2644,31 @@ static void emit_divide(Backend* backend, int id)
 	int destination = define_target(backend, id, SCRATCH_INT0);
 	if (size < 4) size = 4;
 
-	/* Read the divisor before rax and rdx are overwritten. */
+	/* Read the divisor before rax and rdx are overwritten. An 8- or 16-bit
+	   operand's upper bits are not defined, so it is widened to 32 bits by its
+	   signedness, which the 32-bit divide then gives the narrow result of. */
 	divisor = operand(backend, inst->arg1, SCRATCH_INT1);
-	if (divisor == R_RAX || divisor == R_RDX)
+	if (narrow != 0)
+	{
+		if (backend->object != NULL) xe_extend(&backend->encoder, is_signed, narrow, 4, SCRATCH_INT1, divisor);
+		else line(backend, "%s r11d, %s", is_signed ? "movsx" : "movzx", reg_name(divisor, narrow));
+		divisor = SCRATCH_INT1;
+	}
+	else if (divisor == R_RAX || divisor == R_RDX)
 	{
 		emit_move(backend, loc_reg(SCRATCH_INT1), loc_reg(divisor), size, 0);
 		divisor = SCRATCH_INT1;
 	}
 	dividend = operand(backend, inst->arg0, SCRATCH_INT0);
-	emit_move(backend, loc_reg(R_RAX), loc_reg(dividend), size, 0);
+	if (narrow != 0)
+	{
+		if (backend->object != NULL) xe_extend(&backend->encoder, is_signed, narrow, 4, R_RAX, dividend);
+		else line(backend, "%s eax, %s", is_signed ? "movsx" : "movzx", reg_name(dividend, narrow));
+	}
+	else
+	{
+		emit_move(backend, loc_reg(R_RAX), loc_reg(dividend), size, 0);
+	}
 	if (backend->object != NULL)
 	{
 		if (is_signed) xe_sign_extend_dividend(&backend->encoder, size);

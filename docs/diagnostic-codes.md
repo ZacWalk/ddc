@@ -23,7 +23,7 @@ code stays in the registry, reserved, when the restriction it reported is lifted
 | `ddc.coff.*` | Direct COFF backend limits |
 | `ddc.dos.*` | Linking a DOS program |
 | `ddc.internal.*` | Compiler defects - report these as bugs |
-| `ddc.ub.*` | Provable undefined behaviour; reserved, and no code in it is emitted |
+| `ddc.ub.*` | Provable undefined behaviour in a constant operation: a shift or division C leaves undefined ([below](#undefined-behaviour)) |
 
 `ddc.limit.*` and `ddc.internal.*` are worth telling apart in a consumer: a `ddc.limit.*` code means the program is
 fine and the compiler is not, and a `ddc.internal.*` code means ddc has a bug and the input should be reported.
@@ -42,6 +42,7 @@ is refused.
 | `attributes` | `ddc.sema.unknown-attribute` | warning |
 | `implicit-function-declaration` | `ddc.sema.implicit-function-declaration` | warning |
 | `return-type` | `ddc.sema.missing-return-value` | warning |
+| `multichar` | `ddc.lex.multichar-truncated` | warning |
 | `unused` | `ddc.sema.unused-variable` | off; `-Wall` |
 | `unused-parameter` | `ddc.sema.unused-parameter` | off; `-Wextra` |
 | `shadow` | `ddc.sema.shadowed-declaration` | off; `-Wshadow` |
@@ -62,11 +63,12 @@ promotes it; `-Wno-error=<group>` is what pins a group to a warning.
 | `ddc.lex.unterminated-char` | Character literal reached end of line or file |
 | `ddc.lex.empty-char` | `''` has no value |
 | `ddc.lex.invalid-digit` | Digit is not valid in the literal's base |
-| `ddc.lex.invalid-number` | Malformed numeric literal, or a value outside its representable range |
+| `ddc.lex.invalid-number` | Malformed numeric literal, or a value outside its representable range: a decimal constant with no `u` suffix that exceeds `long long` is one |
 | `ddc.lex.invalid-hex-escape` | `\x` with no hexadecimal digits |
 | `ddc.lex.invalid-universal-character` | `\u` or `\U` too short, or naming a surrogate or a value past Unicode |
 | `ddc.lex.invalid-utf8` | A prefixed literal contains bytes that are not valid UTF-8 |
 | `ddc.lex.multi-unit-char` | A prefixed character constant needs more than one code unit |
+| `ddc.lex.multichar-truncated` | A character constant holds more characters than the integer it has keeps; only the last fit (group `multichar`) |
 | `ddc.lex.u8-char-requires-c23` | `u8'c'` before `--std=c23`; the string form is C11 |
 | `ddc.lex.unknown-escape` | Unrecognised `\` escape |
 | `ddc.lex.unexpected-character` | Character cannot begin any token |
@@ -92,11 +94,12 @@ promotes it; `-Wno-error=<group>` is what pins a group to a warning.
 | `ddc.pp.malformed-line` | `#line` needs a decimal from 1 to 2147483647, then optionally an ordinary string |
 | `ddc.pp.malformed-pragma-once` | Extra tokens follow `#pragma once`; remove them |
 | `ddc.pp.file-identity` | The physical identity of a `#pragma once` file cannot be read |
-| `ddc.pp.malformed-condition` | `#if` expression is not a valid constant expression |
+| `ddc.pp.malformed-condition` | `#if` expression is not a valid constant expression, or has tokens after it |
 | `ddc.pp.unbalanced-conditional` | `#else`, `#elif` or `#endif` without `#if`, or an unterminated `#if` |
 | `ddc.pp.conditional-depth` | Conditional directives nested more than 256 levels deep; fatal |
 | `ddc.pp.unknown-directive` | Unrecognised `#` directive |
 | `ddc.pp.unterminated-arguments` | Argument list of a function-like macro is not closed |
+| `ddc.pp.macro-arguments` | A function-like macro is invoked with the wrong number of arguments |
 | `ddc.pp.error-directive` | `#error` |
 | `ddc.pp.warning-directive` | `#warning` (group `preprocessor`) |
 
@@ -147,6 +150,7 @@ promotes it; `-Wno-error=<group>` is what pins a group to a warning.
 | `ddc.sema.redefinition` | Function or object already defined |
 | `ddc.sema.conflicting-declaration` | Declaration disagrees with a previous one |
 | `ddc.sema.array-unknown-size` | Array size cannot be determined |
+| `ddc.sema.negative-array-size` | An array is declared with a negative size |
 | `ddc.sema.excess-initialisers` | More initialisers than the array, struct or union holds |
 | `ddc.sema.non-constant-initialiser` | Static initialiser is not a constant |
 | `ddc.sema.expected-constant` | A constant expression is required |
@@ -190,6 +194,20 @@ An enumerator must fit the enumeration's fixed underlying type, or without one a
 for Windows and 16 for DOS. `[[maybe_unused]]` on a declaration silences either unused report; so does writing
 `(void)name;`, which names it.
 
+### Undefined behaviour
+
+A shift or division that C leaves undefined is reported when both its operands are constant and control reaches it, or
+it is evaluated in a constant expression or an `#if`. Each code has one meaning on every target, and the width is that
+of the operands' type: `1 << 15` is `ddc.ub.shift-overflow` on DOS, where `int` has 16 bits. The rules are in
+[c23-conformance.md](c23-conformance.md#constant-operations).
+
+| Code | Meaning |
+| --- | --- |
+| `ddc.ub.shift-width` | Shift count is negative or not less than the width of the promoted left operand |
+| `ddc.ub.shift-overflow` | Left shift of a negative value, or whose result the type cannot hold |
+| `ddc.ub.division-by-zero` | Division or remainder by zero |
+| `ddc.ub.division-overflow` | The most negative value divided, or taken modulo, by -1, which the type cannot represent |
+
 ### Language and target limits
 
 Valid C that ddc does not accept; [c23-conformance.md](c23-conformance.md#not-supported) lists it by feature.
@@ -205,6 +223,7 @@ Valid C that ddc does not accept; [c23-conformance.md](c23-conformance.md#not-su
 | `ddc.limit.defer-label` | Reserved, not emitted: labels inside a `defer` body are supported |
 | `ddc.limit.defer-goto` | Reserved, not emitted: `goto` with a pending `defer` is supported |
 | `ddc.limit.nesting-depth` | Source nested more than 256 levels deep ([what counts](c23-conformance.md#limits)); fatal |
+| `ddc.limit.object-size` | An array, struct or union larger than 2147483647 bytes, or an initialiser placed past that |
 
 ### Backend
 
@@ -271,3 +290,4 @@ A `ddc.internal.*` diagnostic is a compiler defect, not a problem with the input
 | The meta codes | `src/diag.c`, `src/diag.h` | `record`, `DIAG_CODE_UNCLASSIFIED` |
 | The registry check | `tests/check_diagnostic_registry.cmake`, `CMakeLists.txt` | `ddc_diagnostic_registry` |
 | The check's own tests | `tests/diagnostic_registry_tests.cmake` | `ddc_diagnostic_registry_tests` |
+| Constant operations | `src/constant.c`, `src/parse.c`, `src/lower.c`, `src/pp.c` | `const_report`, `eval_const`, `check_constant_operation`, `cond_fault` |

@@ -239,7 +239,10 @@ The scalar optimiser is a hash-consed e-graph (`src/egraph.c`), driven by rewrit
   numbering, for nothing.
 - **Constants**: each class records whether it is constant and its value, folded in unsigned arithmetic and
   sign-extended from the IR width, so folding never overflows a signed host integer. Merging two classes carries the
-  constant across.
+  constant across. A fold refuses an operation C leaves undefined: a shift count outside the width, a division by zero,
+  and the most negative value divided by -1, at the operation's width (`src/constant.c`). The processor computes
+  those, so the same program gives the same result at every `-O`. An overflowing left shift folds to the bits the
+  processor produces, which is what it computes at run time.
 - **Congruence closure** (`egraph_rebuild`): after each round of rewrites, it canonicalises child classes, merges
   congruent parents, and marks the duplicates non-canonical, so each class's node list has no duplicates and later
   rounds visit canonical nodes alone.
