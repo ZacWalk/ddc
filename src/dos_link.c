@@ -17,10 +17,10 @@ void dos_object_free(DosObject* object)
 	for (index = 0; index < object->atom_count; index += 1)
 	{
 		sb_free(&object->atoms[index].bytes);
-		free(object->atoms[index].relocs);
+		xfree(object->atoms[index].relocs);
 	}
-	free(object->atoms);
-	free(object->symbols);
+	xfree(object->atoms);
+	xfree(object->symbols);
 	arena_free(&object->arena);
 	memset(object, 0, sizeof(*object));
 }
@@ -941,7 +941,7 @@ static void table_add(LinkTable* table, const char* name, int object, int atom)
 	{
 		int index;
 		int count = table->bucket_count != 0 ? table->bucket_count * 2 : 64;
-		free(table->buckets);
+		xfree(table->buckets);
 		table->buckets = (int*)xcalloc((size_t)count, sizeof(int));
 		table->bucket_count = count;
 		mask = (uint32_t)count - 1u;
@@ -972,8 +972,8 @@ static void table_add(LinkTable* table, const char* name, int object, int atom)
 
 static void table_free(LinkTable* table)
 {
-	free(table->entries);
-	free(table->buckets);
+	xfree(table->entries);
+	xfree(table->buckets);
 	memset(table, 0, sizeof(*table));
 }
 
@@ -1084,7 +1084,7 @@ void dos_image_init(DosImage* image)
 void dos_image_free(DosImage* image)
 {
 	sb_free(&image->image);
-	free(image->functions);
+	xfree(image->functions);
 	arena_free(&image->names);
 	memset(image, 0, sizeof(*image));
 }
@@ -1338,7 +1338,7 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 	out->data_size = exe ? data_end - data_guard : data_end - code_end;
 	out->bss_size = bss_end - bss_start;
 	out->stack_top = linker.absolute[0];
-	free(out->functions);
+	xfree(out->functions);
 	out->functions = NULL;
 	out->function_count = 0;
 	for (object = 0; object < linker.count; object += 1)
@@ -1367,14 +1367,14 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 cleanup:
 	if (!ok)
 	{
-		free(out->functions);
+		xfree(out->functions);
 		out->functions = NULL;
 		out->function_count = 0;
 	}
 	table_free(&linker.programs);
 	table_free(&linker.library);
 	ptrvec_free(&linker.undefined);
-	free(linker.objects);
+	xfree(linker.objects);
 	dos_object_free(&runtime);
 	return ok;
 }

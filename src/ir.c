@@ -136,11 +136,22 @@ int ir_inst_is_pure(IrFunc* function, int id)
 	if (inst->op == IR_SDIV || inst->op == IR_SREM || inst->op == IR_UDIV || inst->op == IR_UREM)
 	{
 		IrInst* divisor;
+		int bits = ir_type_size((IrType)inst->type) * 8;
+		unsigned long long value;
 		if (inst->arg1 < 0 || inst->arg1 >= function->inst_count) return 0;
 		divisor = &function->insts[inst->arg1];
 		if (divisor->op != IR_CONST) return 0;
-		if (divisor->imm == 0) return 0;
-		if ((inst->op == IR_SDIV || inst->op == IR_SREM) && divisor->imm == -1) return 0;
+		/* A constant keeps the bits it was written with; the division reads
+		   them at its own width, as the e-graph does. */
+		value = (unsigned long long)divisor->imm;
+		if (bits > 0 && bits < 64)
+		{
+			unsigned long long mask = (1ull << bits) - 1ull;
+			value &= mask;
+			if ((value & (1ull << (bits - 1))) != 0) value |= ~mask;
+		}
+		if (value == 0) return 0;
+		if ((inst->op == IR_SDIV || inst->op == IR_SREM) && value == ~0ull) return 0;
 	}
 	return 1;
 }
@@ -248,9 +259,9 @@ void ir_module_free(IrModule* module)
 			intvec_free(&function->blocks[block].preds);
 			intvec_free(&function->blocks[block].succs);
 		}
-		free(function->blocks);
-		free(function->insts);
-		free(function->slots);
+		xfree(function->blocks);
+		xfree(function->insts);
+		xfree(function->slots);
 		intvec_free(&function->extra);
 		intvec_free(&function->rpo);
 		function->blocks = NULL;
@@ -597,16 +608,36 @@ static void collect_successors(IrFunc* function)
 	}
 }
 
-static void depth_first_post_order(IrFunc* function, int block, char* visited, IntVec* post)
+/* The order a recursive depth-first walk gives, kept on a heap stack of
+   (block, next successor) pairs: a chain of sequential if statements is as
+   deep as the function is long, too deep for the C stack. */
+static void depth_first_post_order(IrFunc* function, int entry, char* visited, IntVec* post)
 {
-	int index;
-	if (visited[block]) return;
-	visited[block] = 1;
-	for (index = 0; index < function->blocks[block].succs.count; index += 1)
+	IntVec stack;
+	intvec_init(&stack);
+	visited[entry] = 1;
+	intvec_push(&stack, entry);
+	intvec_push(&stack, 0);
+	while (stack.count > 0)
 	{
-		depth_first_post_order(function, function->blocks[block].succs.data[index], visited, post);
+		int block = stack.data[stack.count - 2];
+		int next = stack.data[stack.count - 1];
+		if (next < function->blocks[block].succs.count)
+		{
+			int successor = function->blocks[block].succs.data[next];
+			stack.data[stack.count - 1] = next + 1;
+			if (!visited[successor])
+			{
+				visited[successor] = 1;
+				intvec_push(&stack, successor);
+				intvec_push(&stack, 0);
+			}
+			continue;
+		}
+		stack.count -= 2;
+		intvec_push(post, block);
 	}
-	intvec_push(post, block);
+	intvec_free(&stack);
 }
 
 static int intersect_dominators(IrFunc* function, int a, int b)
@@ -673,7 +704,8 @@ static void compute_dominators(IrFunc* function)
 	}
 }
 
-/* Marks every block inside the natural loop of each back edge. */
+/* Marks every reachable member of each natural loop. Use the worklist as
+   the list of touched blocks too, so a small loop never scans the function. */
 static void compute_loop_depth(IrFunc* function)
 {
 	int index;
@@ -685,40 +717,43 @@ static void compute_loop_depth(IrFunc* function)
 	for (index = 0; index < function->block_count; index += 1)
 	{
 		int edge;
+		int order = function->blocks[index].rpo_index;
+		if (order < 0) continue;
 		for (edge = 0; edge < function->blocks[index].succs.count; edge += 1)
 		{
 			int header = function->blocks[index].succs.data[edge];
 			int cursor;
-			if (!ir_dominates(function, header, index)) continue;
-			memset(in_loop, 0, (size_t)function->block_count);
+			if (function->blocks[header].rpo_index > order || !ir_dominates(function, header, index)) continue;
 			intvec_clear(&worklist);
 			in_loop[header] = 1;
+			intvec_push(&worklist, header);
 			if (index != header)
 			{
 				in_loop[index] = 1;
 				intvec_push(&worklist, index);
 			}
-			while (worklist.count > 0)
+			for (cursor = 1; cursor < worklist.count; cursor += 1)
 			{
-				int node = worklist.data[worklist.count - 1];
+				int node = worklist.data[cursor];
 				int pred;
-				worklist.count -= 1;
 				for (pred = 0; pred < function->blocks[node].preds.count; pred += 1)
 				{
 					int previous = function->blocks[node].preds.data[pred];
-					if (in_loop[previous]) continue;
+					if (in_loop[previous] || function->blocks[previous].rpo_index < 0) continue;
 					in_loop[previous] = 1;
 					intvec_push(&worklist, previous);
 				}
 			}
-			for (cursor = 0; cursor < function->block_count; cursor += 1)
+			for (cursor = 0; cursor < worklist.count; cursor += 1)
 			{
-				if (in_loop[cursor]) function->blocks[cursor].loop_depth += 1;
+				int member = worklist.data[cursor];
+				function->blocks[member].loop_depth += 1;
+				in_loop[member] = 0;
 			}
 		}
 	}
 	intvec_free(&worklist);
-	free(in_loop);
+	xfree(in_loop);
 }
 
 void ir_analyze(IrFunc* function)
@@ -742,7 +777,7 @@ void ir_analyze(IrFunc* function)
 		function->blocks[function->rpo.data[index]].rpo_index = index;
 	}
 	intvec_free(&post);
-	free(visited);
+	xfree(visited);
 
 	compute_dominators(function);
 	compute_loop_depth(function);
@@ -831,8 +866,8 @@ void ir_layout(IrFunc* function, IntVec* layout)
 	}
 	for (index = post.count - 1; index >= 0; index -= 1) intvec_push(layout, post.data[index]);
 	intvec_free(&post);
-	free(stack);
-	free(seen);
+	xfree(stack);
+	xfree(seen);
 }
 
 /* Effectful instructions are always live; pure ones survive only when used. */
@@ -897,7 +932,7 @@ int ir_remove_dead_code(IrFunc* function)
 	}
 
 	intvec_free(&worklist);
-	free(live);
+	xfree(live);
 	return removed;
 }
 

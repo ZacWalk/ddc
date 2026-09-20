@@ -13,7 +13,6 @@
 #include <string.h>
 
 #define PP_MAX_INCLUDE_DEPTH 32
-#define PP_MAX_CONDITIONALS 64
 
 typedef struct Macro Macro;
 
@@ -70,6 +69,7 @@ typedef struct
 	TokenCursor input;
 	TokenBuf pushback; /* a stack: the top is the next token */
 	int include_depth;
+	int expansion_depth; /* macro arguments being expanded, one inside another */
 } Preprocessor;
 
 struct PPHideSet
@@ -119,7 +119,7 @@ static void buf_push(TokenBuf* buf, Token token)
 
 static void buf_free(TokenBuf* buf)
 {
-	free(buf->data);
+	xfree(buf->data);
 	buf_init(buf);
 }
 
@@ -435,7 +435,7 @@ static int paste(Preprocessor* pp, const Token* left, const Token* right, Token*
 		out->synthetic = 1;
 		ok = 1;
 	}
-	free(tokens.tokens);
+	xfree(tokens.tokens);
 	diag_free(&quiet);
 	source_file_free(&scratch);
 	return ok;
@@ -446,13 +446,26 @@ static int paste(Preprocessor* pp, const Token* left, const Token* right, Token*
 static void expand_all(Preprocessor* pp, TokenBuf* out);
 
 /* Fully expands an isolated token sequence, used for macro arguments and for
-   the controlling expression of #if. */
+   the controlling expression of #if. An argument holding a macro call expands
+   that call's arguments in turn, so the depth is the source's: past
+   DDC_MAX_NESTING it is reported and the sequence expands to nothing. */
 static void expand_sequence(Preprocessor* pp, Token* tokens, int count, TokenBuf* out)
 {
-	Preprocessor nested = *pp;
+	Preprocessor nested;
+	if (pp->expansion_depth >= DDC_MAX_NESTING)
+	{
+		if (count > 0)
+		{
+			diag_fatal(pp->diagnostics, "ddc.limit.nesting-depth", tokens[0].offset,
+			           "macro arguments nest more than %d levels deep, which is ddc's limit", DDC_MAX_NESTING);
+		}
+		return;
+	}
+	nested = *pp;
 	nested.input.tokens = tokens;
 	nested.input.count = count;
 	nested.input.pos = 0;
+	nested.expansion_depth += 1;
 	buf_init(&nested.pushback);
 	expand_all(&nested, out);
 	buf_free(&nested.pushback);
@@ -806,7 +819,7 @@ static int try_expand(Preprocessor* pp, Token token, TokenBuf* out)
 	if (arguments != NULL)
 	{
 		for (index = 0; index < macro->param_count; index += 1) buf_free(&arguments[index]);
-		free(arguments);
+		xfree(arguments);
 	}
 	return 1;
 }
@@ -832,6 +845,7 @@ typedef struct
 	int pos;
 	Diagnostics* diagnostics;
 	int offset;
+	int depth; /* parentheses, unary operators and ?: arms open */
 } CondParser;
 
 /* Every evaluation step reports through `is_unsigned` whether its value has an
@@ -862,6 +876,25 @@ static int cond_accept(CondParser* cp, TokenKind kind)
 	return 0;
 }
 
+/* Opens one level of nesting at the token just read. Past DDC_MAX_NESTING it
+   reports and consumes the rest of the line, so every open level unwinds at
+   its end. */
+static void cond_enter(CondParser* cp)
+{
+	cp->depth += 1;
+	if (cp->depth > DDC_MAX_NESTING)
+	{
+		diag_fatal(cp->diagnostics, "ddc.limit.nesting-depth", cp->tokens[cp->pos - 1].offset,
+		           "this nests more than %d levels deep, which is ddc's limit", DDC_MAX_NESTING);
+		cp->pos = cp->count;
+	}
+}
+
+static void cond_leave(CondParser* cp)
+{
+	cp->depth -= 1;
+}
+
 static long long cond_primary(CondParser* cp, int* is_unsigned)
 {
 	Token* token = cond_peek(cp);
@@ -883,12 +916,15 @@ static long long cond_primary(CondParser* cp, int* is_unsigned)
 	}
 	if (cond_accept(cp, T_LPAREN))
 	{
-		long long value = cond_ternary(cp, is_unsigned);
+		long long value;
+		cond_enter(cp);
+		value = cond_ternary(cp, is_unsigned);
 		if (!cond_accept(cp, T_RPAREN))
 		{
 			diag_error(cp->diagnostics, "ddc.pp.malformed-condition", cp->offset,
 			           "expected ')' in preprocessor condition");
 		}
+		cond_leave(cp);
 		return value;
 	}
 	/* C says any identifier surviving expansion is replaced by 0, and true and
@@ -915,21 +951,20 @@ static long long cond_primary(CondParser* cp, int* is_unsigned)
 
 static long long cond_unary(CondParser* cp, int* is_unsigned)
 {
-	unsigned long long value;
-	if (cond_accept(cp, T_BANG))
+	TokenKind kind = cond_peek(cp)->kind;
+	long long value;
+	if (kind != T_BANG && kind != T_MINUS && kind != T_PLUS && kind != T_TILDE) return cond_primary(cp, is_unsigned);
+	cp->pos += 1;
+	cond_enter(cp);
+	value = cond_unary(cp, is_unsigned);
+	cond_leave(cp);
+	switch (kind)
 	{
-		long long operand = cond_unary(cp, is_unsigned);
-		*is_unsigned = 0;
-		return operand == 0;
+	case T_BANG: *is_unsigned = 0; return value == 0;
+	case T_MINUS: return (long long)(0ull - (unsigned long long)value);
+	case T_TILDE: return ~value;
+	default: return value;
 	}
-	if (cond_accept(cp, T_MINUS))
-	{
-		value = (unsigned long long)cond_unary(cp, is_unsigned);
-		return (long long)(0ull - value);
-	}
-	if (cond_accept(cp, T_PLUS)) return cond_unary(cp, is_unsigned);
-	if (cond_accept(cp, T_TILDE)) return ~cond_unary(cp, is_unsigned);
-	return cond_primary(cp, is_unsigned);
 }
 
 static long long cond_binary(CondParser* cp, int precedence, int* is_unsigned)
@@ -1036,14 +1071,19 @@ static long long cond_ternary(CondParser* cp, int* is_unsigned)
 	{
 		int then_unsigned = 0;
 		int else_unsigned = 0;
-		long long then_value = cond_ternary(cp, &then_unsigned);
+		long long then_value;
 		long long else_value = 0;
+		/* One level covers both arms, so a chain of ?: in the else arm
+		   counts once per ?:. */
+		cond_enter(cp);
+		then_value = cond_ternary(cp, &then_unsigned);
 		if (!cond_accept(cp, T_COLON))
 		{
 			diag_error(cp->diagnostics, "ddc.pp.malformed-condition", cp->offset,
 			           "expected ':' in preprocessor condition");
 		}
 		else_value = cond_ternary(cp, &else_unsigned);
+		cond_leave(cp);
 		/* The result has the common type of both arms, whichever is chosen. */
 		*is_unsigned = then_unsigned || else_unsigned;
 		return condition != 0 ? then_value : else_value;
@@ -1126,6 +1166,7 @@ static long long evaluate_condition(Preprocessor* pp, int offset)
 	cp.pos = 0;
 	cp.diagnostics = pp->diagnostics;
 	cp.offset = offset;
+	cp.depth = 0;
 	value = valid ? cond_ternary(&cp, &is_unsigned) : 0;
 
 	buf_free(&line);
@@ -1139,7 +1180,7 @@ static int run_tokens(Preprocessor* pp, Token* tokens, int count, TokenBuf* out)
 
 static char* read_file_text(const char* path, size_t* length_out)
 {
-	FILE* handle = fopen(path, "rb");
+	FILE* handle = open_path(path, "rb");
 	long size;
 	char* text;
 	size_t read;
@@ -1162,7 +1203,11 @@ static char* read_file_text(const char* path, size_t* length_out)
 	}
 	text = (char*)xmalloc((size_t)size + 1);
 	read = fread(text, 1, (size_t)size, handle);
-	fclose(handle);
+	if (fclose(handle) != 0 || read != (size_t)size)
+	{
+		xfree(text);
+		return NULL;
+	}
 	/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound): fread reads at most size, and text holds size + 1 */
 	text[read] = '\0';
 	*length_out = read;
@@ -1173,6 +1218,11 @@ static char* pp_read(Preprocessor* pp, const char* path, size_t* length_out)
 {
 	if (pp->files != NULL) return pp->files->read(pp->files->context, path, length_out);
 	return read_file_text(path, length_out);
+}
+
+static int pp_read_failed(const Preprocessor* pp)
+{
+	return pp->files != NULL && pp->files->failed(pp->files->context);
 }
 
 static int pp_identity(Preprocessor* pp, const char* path, unsigned long long* device, unsigned long long* number)
@@ -1486,21 +1536,21 @@ static void handle_include(Preprocessor* pp, int offset, TokenBuf* out)
 		text = pp_read(pp, path, &length);
 		if (text == NULL)
 		{
-			free(path);
+			xfree(path);
 			path = NULL;
 		}
 	}
-	for (index = 0; text == NULL && index < pp->includes.count; index += 1)
+	for (index = 0; text == NULL && !pp_read_failed(pp) && index < pp->includes.count; index += 1)
 	{
 		path = join_path(pp, pp->includes.paths[index], strlen(pp->includes.paths[index]), name);
 		text = pp_read(pp, path, &length);
 		if (text == NULL)
 		{
-			free(path);
+			xfree(path);
 			path = NULL;
 		}
 	}
-	if (text == NULL)
+	if (text == NULL && !pp_read_failed(pp))
 	{
 		text = pp_read(pp, name, &length);
 		if (text != NULL)
@@ -1512,8 +1562,9 @@ static void handle_include(Preprocessor* pp, int offset, TokenBuf* out)
 	}
 	if (text == NULL)
 	{
-		diag_error(pp->diagnostics, "ddc.pp.include-not-found", offset, "cannot open include file '%s'", name);
-		free(name);
+		if (!pp_read_failed(pp))
+			diag_error(pp->diagnostics, "ddc.pp.include-not-found", offset, "cannot open include file '%s'", name);
+		xfree(name);
 		return;
 	}
 
@@ -1529,9 +1580,9 @@ static void handle_include(Preprocessor* pp, int offset, TokenBuf* out)
 		}
 		if (!known || was_included_once(pp, device, number))
 		{
-			free(text);
-			free(path);
-			free(name);
+			xfree(text);
+			xfree(path);
+			xfree(name);
 			return;
 		}
 	}
@@ -1539,24 +1590,24 @@ static void handle_include(Preprocessor* pp, int offset, TokenBuf* out)
 	{
 		diag_error(pp->diagnostics, "ddc.pp.include-depth", offset,
 		           "#include nested more than %d deep while including '%s'", PP_MAX_INCLUDE_DEPTH, name);
-		free(text);
-		free(path);
-		free(name);
+		xfree(text);
+		xfree(path);
+		xfree(name);
 		return;
 	}
 
 	file = (SourceFile*)xcalloc(1, sizeof(SourceFile));
 	source_file_init(file, path, text, length);
-	free(path);
+	xfree(path);
 	diag_add_owned_file(pp->diagnostics, file);
-	free(name);
+	xfree(name);
 
 	memset(&tokens, 0, sizeof(tokens));
 	lex_preprocessing_file(file, pp->diagnostics, pp->arena, &pp->options, &tokens);
 	pp->include_depth += 1;
 	run_tokens(pp, tokens.tokens, tokens.count, out);
 	pp->include_depth -= 1;
-	free(tokens.tokens);
+	xfree(tokens.tokens);
 }
 
 static void handle_define(Preprocessor* pp, int offset)
@@ -1622,7 +1673,7 @@ static void handle_define(Preprocessor* pp, int offset)
 			memcpy((void*)names, (const void*)params, (size_t)count * sizeof(const char*));
 			macro->params = names;
 		}
-		free((void*)params);
+		xfree((void*)params);
 		macro->param_count = count;
 	}
 
@@ -1646,9 +1697,17 @@ static void handle_define(Preprocessor* pp, int offset)
 	buf_free(&body);
 }
 
+static int check_conditional_depth(Preprocessor* pp, int depth, int offset)
+{
+	if (depth < DDC_MAX_NESTING) return 1;
+	diag_fatal(pp->diagnostics, "ddc.pp.conditional-depth", offset, "conditional directives nested more than %d deep",
+	           DDC_MAX_NESTING);
+	return 0;
+}
+
 /* Skips to the matching #else, #elif or #endif of a false branch. `taken`
    records whether any branch of this conditional has been taken. */
-static int skip_false_branch(Preprocessor* pp, int taken)
+static int skip_false_branch(Preprocessor* pp, int taken, int outer_depth)
 {
 	int depth = 0;
 	for (;;)
@@ -1661,6 +1720,7 @@ static int skip_false_branch(Preprocessor* pp, int taken)
 			Token* directive = raw_peek(pp, 1);
 			if (spelled(directive, "if") || spelled(directive, "ifdef") || spelled(directive, "ifndef"))
 			{
+				if (!check_conditional_depth(pp, outer_depth + depth, token->offset)) return 0;
 				depth += 1;
 			}
 			else if (spelled(directive, "endif"))
@@ -1738,6 +1798,7 @@ static void handle_directive(Preprocessor* pp, Conditional* stack, int* depth, T
 		int condition;
 		int is_ifdef = spelled(directive, "ifdef");
 		int is_ifndef = spelled(directive, "ifndef");
+		if (!check_conditional_depth(pp, *depth, offset)) return;
 		pp->input.pos += 1;
 		if (is_ifdef || is_ifndef)
 		{
@@ -1750,12 +1811,6 @@ static void handle_directive(Preprocessor* pp, Conditional* stack, int* depth, T
 		{
 			condition = evaluate_condition(pp, offset) != 0;
 		}
-		if (*depth >= PP_MAX_CONDITIONALS)
-		{
-			diag_error(pp->diagnostics, "ddc.pp.conditional-depth", offset,
-			           "conditional directives nested more than %d deep", PP_MAX_CONDITIONALS);
-			return;
-		}
 		stack[*depth].taken = (unsigned char)condition;
 		stack[*depth].in_else = 0;
 		*depth += 1;
@@ -1764,7 +1819,7 @@ static void handle_directive(Preprocessor* pp, Conditional* stack, int* depth, T
 			/* skip_false_branch stops either on #endif, which closes the
 			   conditional, or on the '#' of an #else/#elif that the main loop
 			   then dispatches with this conditional still on the stack. */
-			if (!skip_false_branch(pp, 0)) *depth -= 1;
+			if (!skip_false_branch(pp, 0, *depth)) *depth -= 1;
 		}
 		return;
 	}
@@ -1806,7 +1861,7 @@ static void handle_directive(Preprocessor* pp, Conditional* stack, int* depth, T
 			stack[*depth - 1].taken = 1;
 			return;
 		}
-		if (!skip_false_branch(pp, stack[*depth - 1].taken)) *depth -= 1;
+		if (!skip_false_branch(pp, stack[*depth - 1].taken, *depth)) *depth -= 1;
 		return;
 	}
 	if (spelled(directive, "endif"))
@@ -1886,14 +1941,15 @@ static void handle_directive(Preprocessor* pp, Conditional* stack, int* depth, T
 static int run_tokens(Preprocessor* pp, Token* tokens, int count, TokenBuf* out)
 {
 	TokenCursor saved = pp->input;
-	Conditional stack[PP_MAX_CONDITIONALS];
+	Conditional stack[DDC_MAX_NESTING];
 	int depth = 0;
 
 	pp->input.tokens = tokens;
 	pp->input.count = count;
 	pp->input.pos = 0;
 
-	while (pp->input.pos < pp->input.count || pp->pushback.count > 0)
+	while (!pp_read_failed(pp) && !pp->diagnostics->fatal &&
+	       (pp->input.pos < pp->input.count || pp->pushback.count > 0))
 	{
 		if (pp->pushback.count == 0)
 		{
@@ -1912,13 +1968,13 @@ static int run_tokens(Preprocessor* pp, Token* tokens, int count, TokenBuf* out)
 		}
 	}
 
-	if (depth != 0)
+	if (depth != 0 && !pp_read_failed(pp))
 	{
 		diag_error(pp->diagnostics, "ddc.pp.unbalanced-conditional", -1,
 		           "%d unterminated conditional directive(s) at end of file", depth);
 	}
 	pp->input = saved;
-	return pp->diagnostics->error_count == 0;
+	return !pp_read_failed(pp) && pp->diagnostics->error_count == 0;
 }
 
 /* Runs text the preprocessor itself supplies, the target's prelude or the -D
@@ -1935,7 +1991,7 @@ static void run_text(Preprocessor* pp, const char* name, const char* text, Token
 	memset(&tokens, 0, sizeof(tokens));
 	lex_preprocessing_file(file, pp->diagnostics, pp->arena, &pp->options, &tokens);
 	run_tokens(pp, tokens.tokens, tokens.count, out);
-	free(tokens.tokens);
+	xfree(tokens.tokens);
 }
 
 /* What a DOS source written for libdos's cc expects to find: its builtins

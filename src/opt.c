@@ -601,11 +601,9 @@ static void apply_rules(Optimiser* opt, int node_id)
 		break;
 
 	case IR_SDIV:
+		/* A divisor of -1 never reaches here: it traps on INT_MIN, so its
+		   division enters the e-graph opaque. */
 		if (has_b && constant_b == 1) egraph_union(graph, owner, a);
-		if (has_b && constant_b == -1)
-		{
-			egraph_union(graph, owner, add_node(opt, IR_NEG, type, a, EG_NO_CLASS));
-		}
 		if (has_b && type == IRT_I32 && opt->options->divide_by_multiplying)
 		{
 			egraph_union(graph, owner, constant_quotient(opt, a, constant_b, 1));
@@ -625,7 +623,7 @@ static void apply_rules(Optimiser* opt, int node_id)
 			}
 			if (unsigned_b == 1ull) egraph_union(graph, owner, add_constant(opt, type, 0));
 		}
-		if (has_b && node.op == IR_SREM && (constant_b == 1 || constant_b == -1))
+		if (has_b && node.op == IR_SREM && constant_b == 1)
 		{
 			egraph_union(graph, owner, add_constant(opt, type, 0));
 		}
@@ -1245,13 +1243,13 @@ static void extract_best(Optimiser* opt, Extraction* extraction)
 			}
 		}
 		intvec_free(&roots);
-		free(reach_stamp);
-		free(own_stamp);
-		free(parents);
-		free(seen);
-		free(stamp);
+		xfree(reach_stamp);
+		xfree(own_stamp);
+		xfree(parents);
+		xfree(seen);
+		xfree(stamp);
 	}
-	free(arrival);
+	xfree(arrival);
 }
 
 /* --------------------------------------------------- rebuilding into the IR */
@@ -1489,19 +1487,19 @@ static void schedule_init(Scheduler* scheduler, IrFunc* function, const Placemen
 			fill[operand] += 1;
 		}
 	}
-	free(fill);
+	xfree(fill);
 }
 
 static void schedule_free(Scheduler* scheduler)
 {
 	intvec_free(&scheduler->ready);
-	free(scheduler->reader_list);
-	free(scheduler->reader_start);
-	free(scheduler->readers);
-	free(scheduler->escapes);
-	free(scheduler->live);
-	free(scheduler->done);
-	free(scheduler->emitted);
+	xfree(scheduler->reader_list);
+	xfree(scheduler->reader_start);
+	xfree(scheduler->readers);
+	xfree(scheduler->escapes);
+	xfree(scheduler->live);
+	xfree(scheduler->done);
+	xfree(scheduler->emitted);
 }
 
 /* Appends `id` to the block's order and offers its readers, and the other
@@ -1658,9 +1656,9 @@ static void snapshot_free(IrSnapshot* snapshot)
 	{
 		intvec_free(&snapshot->block_instructions[index]);
 	}
-	free(snapshot->block_instructions);
+	xfree(snapshot->block_instructions);
 	intvec_free(&snapshot->extra);
-	free(snapshot->insts);
+	xfree(snapshot->insts);
 }
 
 /* Every operand must be defined in a block that dominates its use, and, within
@@ -1746,8 +1744,8 @@ static int verify_ssa_dominance(IrFunc* function)
 		}
 	}
 
-	free(block_of);
-	free(position_of);
+	xfree(block_of);
+	xfree(position_of);
 	return ok;
 }
 
@@ -1903,8 +1901,8 @@ static void forward_loads(IrFunc* function)
 			}
 		}
 	}
-	free(visited);
-	free(caches);
+	xfree(visited);
+	xfree(caches);
 	if (changed)
 	{
 		for (order = 0; order < function->rpo.count; order += 1)
@@ -2639,7 +2637,7 @@ static int find_counters(IrFunc* function, Counter** out)
 		}
 		if (make_counter(function, header, preheader, latch, branch, body, function->block_count, &counters[count]))
 			count += 1;
-		else free(body);
+		else xfree(body);
 	}
 	*out = counters;
 	return count;
@@ -2809,8 +2807,8 @@ static void reduce_strength(IrFunc* function)
 			}
 		}
 	}
-	for (index = 0; index < counter_count; index += 1) free(counters[index].body);
-	free(counters);
+	for (index = 0; index < counter_count; index += 1) xfree(counters[index].body);
+	xfree(counters);
 	ir_analyze(function);
 }
 
@@ -3777,7 +3775,7 @@ static void vectorize_loops(IrFunc* function, unsigned char** out_skip, int* out
 					if (ir_arg(function, id, arg) == reds[r].phi) valid = 0;
 				}
 			}
-			free(chain_mark);
+			xfree(chain_mark);
 		}
 		if (!valid) continue;
 
@@ -4349,17 +4347,17 @@ static void vectorize_loops(IrFunc* function, unsigned char** out_skip, int* out
 				skip[header_id] = 1;
 				skip[vec_body] = 1;
 
-				free(vec_map);
-				free(splat_map);
-				free(hoist_map);
+				xfree(vec_map);
+				xfree(splat_map);
+				xfree(hoist_map);
 			}
 		}
 	}
 
 	intvec_free(&chain);
 	intvec_free(&body_insts);
-	for (index = 0; index < counter_count; index += 1) free(counters[index].body);
-	free(counters);
+	for (index = 0; index < counter_count; index += 1) xfree(counters[index].body);
+	xfree(counters);
 	ir_analyze(function);
 	*out_skip = skip;
 	*out_skip_count = skip_cap;
@@ -4429,8 +4427,8 @@ static void unroll_exact_multiple(IrFunc* function, Counter* counter, IntVec* ch
 			if (variant[id]) map[id] = copy_renamed(function, counter->latch, id, map);
 		}
 	}
-	free(next);
-	free(map);
+	xfree(next);
+	xfree(map);
 }
 
 static int can_unroll_with_remainder(IrFunc* function, Counter* counter, IntVec* body_insts, int bound,
@@ -4544,9 +4542,9 @@ static void emit_unrolled_preloop(IrFunc* function, Counter* counter, IntVec* ph
 			for (cursor = 0; cursor < phis->count; cursor += 1) ir_set_arg(function, u_phis[cursor], 1, next[cursor]);
 		}
 	}
-	free(next);
-	free(map);
-	free(u_phis);
+	xfree(next);
+	xfree(map);
+	xfree(u_phis);
 }
 
 static void unroll_loops(IrFunc* function, int limit, const unsigned char* skip_headers, int skip_count)
@@ -4661,7 +4659,7 @@ static void unroll_loops(IrFunc* function, int limit, const unsigned char* skip_
 		if (const_trips && factor >= 2)
 		{
 			unroll_exact_multiple(function, counter, &chain, &phis, &iteration, &merged, variant, factor);
-			free(variant);
+			xfree(variant);
 			continue;
 		}
 
@@ -4673,15 +4671,15 @@ static void unroll_loops(IrFunc* function, int limit, const unsigned char* skip_
 		{
 			emit_unrolled_preloop(function, counter, &phis, &body_insts, variant, test_id, test_op, bound);
 		}
-		free(variant);
+		xfree(variant);
 	}
 	intvec_free(&merged);
 	intvec_free(&chain);
 	intvec_free(&phis);
 	intvec_free(&body_insts);
 	intvec_free(&iteration);
-	for (index = 0; index < counter_count; index += 1) free(counters[index].body);
-	free(counters);
+	for (index = 0; index < counter_count; index += 1) xfree(counters[index].body);
+	xfree(counters);
 	ir_analyze(function);
 }
 
@@ -4771,7 +4769,7 @@ void opt_function(IrFunc* function, const OptOptions* options, OptStats* stats)
 		if (options->vectorize_sse2) vectorize_loops(function, &skip_unroll, &skip_unroll_count);
 		if (options->reduce_strength) reduce_strength(function);
 		if (options->unroll_limit > 0) unroll_loops(function, options->unroll_limit, skip_unroll, skip_unroll_count);
-		free(skip_unroll);
+		xfree(skip_unroll);
 	}
 	forward_loads(function);
 	original_count = function->inst_count;
@@ -4939,7 +4937,7 @@ void opt_function(IrFunc* function, const OptOptions* options, OptStats* stats)
 				intvec_push_unique(&use_blocks[operand], chosen);
 			}
 		}
-		free(earliest_of);
+		xfree(earliest_of);
 	}
 
 	/* Emit the new instructions into their blocks, each one just before the
@@ -5055,16 +5053,16 @@ void opt_function(IrFunc* function, const OptOptions* options, OptStats* stats)
 	/* A rollback shrinks the function back, so the count is the one the
 	   vectors were made for. */
 	for (index = 0; index < use_block_count; index += 1) intvec_free(&use_blocks[index]);
-	free(use_blocks);
-	free(placement.block_of);
-	free(placement.pinned);
+	xfree(use_blocks);
+	xfree(placement.block_of);
+	xfree(placement.pinned);
 	intvec_free(&rebuilder.created);
-	free(rebuilder.materialised);
-	free(extraction.class_cost);
-	free(extraction.class_node);
-	free(extraction.class_phi_depth);
-	free(extraction.class_phi_latency);
-	free(optimiser.class_of_value);
+	xfree(rebuilder.materialised);
+	xfree(extraction.class_cost);
+	xfree(extraction.class_node);
+	xfree(extraction.class_phi_depth);
+	xfree(extraction.class_phi_latency);
+	xfree(optimiser.class_of_value);
 	egraph_free(&optimiser.graph);
 	snapshot_free(&snapshot);
 	(void)rolled_back;
@@ -5312,9 +5310,9 @@ static void inline_call(IrFunc* caller, int call, IrFunc* callee)
 
 	intvec_free(&returns);
 	intvec_free(&copied);
-	free(slot_map);
-	free(block_map);
-	free(value_map);
+	xfree(slot_map);
+	xfree(block_map);
+	xfree(value_map);
 }
 
 /* Inlines, in each function, the calls to small functions of the module. The

@@ -234,7 +234,7 @@ foreach ($level in @('-O0', '-O2')) {
         Assert-NoExtras $set.Directory $before
         Assert-NoExtras $runRoot $failuresBefore
 
-        foreach ($mode in @('-c', '-S', '--emit-ir')) {
+        foreach ($mode in @('-c', '-S', '--emit-ir', '--emit-ast')) {
             $rejectFlags = @($level, '-I', $set.Include, $mode)
             Invoke-Ddc ($rejectFlags + $set.Inputs + @('-o', $combined)) 2 'multiple inputs' | Out-Null
             Invoke-Ddc ($rejectFlags + @($objects[0])) 2 'requires linking' | Out-Null
@@ -287,3 +287,24 @@ Invoke-Ddc @('--emit-ir', '--', '-leading-dash.c') | Out-Null
 Invoke-Ddc @('-Wunknown', '--emit-ir', $cliSource) | Out-Null
 Invoke-Ddc @('-Werror=', $badObject) 2 'unknown warning' | Out-Null
 Write-Host 'pass multi-input CLI validation and malformed/missing object failures'
+
+$unicode = [string][char]0x6f22 + [char]0x5b57
+$unicodeDir = Join-Path $runRoot $unicode
+New-Item -ItemType Directory -Path $unicodeDir | Out-Null
+$source = Join-Path $unicodeDir "$unicode.c"
+$header = Join-Path $unicodeDir "$unicode.h"
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[IO.File]::WriteAllText($header, "#define RESULT 0`n", $utf8)
+[IO.File]::WriteAllText($source, "#include `"$unicode.h`"`nint main(void) { return RESULT; }`n", $utf8)
+$before = Get-Snapshot $unicodeDir
+$masm = Join-Path $unicodeDir "$unicode-masm.exe"
+$coff = Join-Path $unicodeDir "$unicode-coff.exe"
+$dos = Join-Path $unicodeDir "$unicode.com"
+Invoke-Ddc @($source, '-o', $masm) | Out-Null
+Assert-Run $masm
+Invoke-Ddc @('--direct-coff', $source, '-o', $coff) | Out-Null
+Assert-Run $coff
+Invoke-Ddc @('--target=dos', $source, '-o', $dos) | Out-Null
+if ([IO.File]::ReadAllBytes($dos)[0] -ne 0xbc) { throw 'DOS output is not a COM image' }
+Assert-NoExtras $unicodeDir $before @($masm, $coff, $dos)
+Write-Host 'pass Unicode source, include and output paths on both Win64 backends and DOS'

@@ -2,96 +2,69 @@
 
 [![Build and test](https://github.com/ZacWalk/ddc/actions/workflows/ci.yml/badge.svg)](https://github.com/ZacWalk/ddc/actions/workflows/ci.yml)
 
-An optimising C compiler, written in C, that produces native Windows x86-64
-executables and 16-bit DOS programs. Its source keeps to a conservative subset
-of C11 that ddc itself is meant to compile ([docs/bootstrap.md](docs/bootstrap.md)).
+ddc is an optimising C compiler written in C. It explores
+[e-graph optimisation](docs/design.md) and provides
+[diagnostics](docs/diagnostics.md) with stable codes, JSON Lines with byte
+offsets, and machine-applicable fixes where available.
 
-The goal is not to reimplement GCC or Clang. Production compilers are pipelines
-of greedy, destructive passes, because compile time matters more to them than
-optimality; ddc explores what is recoverable by treating code generation as a
-search problem instead: rewrites only ever add to an e-graph, and nothing
-commits to a representation until extraction picks the cheapest one
-([docs/design.md](docs/design.md)). Its other priority is diagnostics an
-automated author can act on: stable codes, JSON with byte offsets, and fixes
-offered only when they are known to be right
-([docs/diagnostics.md](docs/diagnostics.md)).
-[docs/strategy.md](docs/strategy.md) explains why.
+| Target | Output | Build host |
+| --- | --- | --- |
+| `win64` (default) | Windows x86-64 executables and COFF objects | Windows; uses the MSVC linker and, by default, MASM |
+| `dos` | 16-bit `.COM` or small-model MZ `.EXE` for 8086 or 386 | Windows, Linux or macOS; no external assembler or linker |
 
-ddc compiles most of C11 and much of C23, plus the `defer` statement (N3199)
-behind `-fdefer`; [docs/c23-conformance.md](docs/c23-conformance.md) lists
-exactly what is and is not supported. It ships no C library headers, so a
-program declares the C runtime functions it calls
-([docs/runtime-headers.md](docs/runtime-headers.md)).
+ddc implements a [documented subset of C](docs/c23-conformance.md), with
+`--std=c11`, `--std=c17` and `--std=c23` (default). The `defer` statement is
+an opt-in extension (`-fdefer`), not part of C23. ddc does not ship
+[standard library headers](docs/runtime-headers.md).
 
-## Build and test
+## Quick start
 
-Requires CMake 3.24+, Ninja, and MSVC with a Windows SDK on Windows (Windows
-PowerShell 5.1 or PowerShell 7+ for `.\dd.ps1`), or GCC on Linux and Clang on
-macOS (POSIX `sh` for `./dd`).
+From the repository root, use CMake 3.24+ and Ninja. On Windows, install the
+MSVC C++ build tools and Windows SDK, then use PowerShell 5.1 or later:
 
 ```powershell
-.\dd.ps1 build    # Debug and Release (./dd build on Linux/macOS)
-.\dd.ps1 test     # every CTest suite, Debug and Release
+.\dd.ps1 run .\examples\hello.c -o hello.exe
+.\hello.exe
+.\dd.ps1 run --target=dos .\examples\hello.c -o hello.com
 ```
 
-The suites are the unit tests and the diagnostic-registry check and, with MSVC,
-the executed-program, multi-file driver, direct-COFF and synthetic-IR suites
-([AGENTS.md](AGENTS.md#testing)). CI runs them on Windows and also builds the
-compiler as strict C11 with GCC and Clang
-([docs/bootstrap.md](docs/bootstrap.md#enforcement)). The DOS suites run on any
-host where libdos's emulator is found, and report themselves skipped elsewhere
-([docs/dos.md](docs/dos.md#tests)).
+On Linux (GCC) or macOS (Clang), build the DOS example with:
 
-## Usage
-
-```powershell
-$ddc = "./build/x64-windows/release/bin/ddc.exe"
-& $ddc hello.c -o hello.exe
-& $ddc main.c helpers.c -o program.exe
-& $ddc -c helpers.c -o helpers.obj
-& $ddc main.c helpers.obj -o program.exe
-& $ddc -O2 --emit-ir hello.c        # optimised SSA
-& $ddc -O2 -msse2 hello.c -o hello.exe
-& $ddc -O2 --opt-stats -S hello.c   # e-graph size, saturation, modelled cost
-& $ddc --diagnostics=json -c broken.c
-& $ddc --target=dos --cpu=386 -O2 main.c util.c -o program.com
+```sh
+./dd run --target=dos examples/hello.c -o hello.com
 ```
 
-`--help` lists every option except `-fno-defer`, the default that cancels an
-earlier `-fdefer` ([docs/c23-conformance.md](docs/c23-conformance.md#defer-n3199)).
+Both programs print `Hello from ddc!`. Run `hello.com` in DOS or in libdos's
+emulator, `demu`. The wrappers' `run` command builds Release before running
+the compiler.
 
-- `-O0` disables the optimiser, `-O1` and `-O2` (the default) enable it, and
-  `-O3` raises the saturation budget.
-- `-msse2` enables opt-in 128-bit baseline SSE2 loop auto-vectorisation on
-  `win64` at `-O2` and `-O3` (`-mno-sse2` disables it again; off by default).
-  It uses only baseline SSE2 instructions and works with both the MASM and
-  `--direct-coff` backends ([docs/optimisation.md](docs/optimisation.md#4-opt-in-sse2-auto-vectorisation-vectorize_loops)).
-- Each source file is a separate translation unit, compiled with the same
-  language, include, warning and backend options; `.obj` and `.o` inputs are
-  linked directly.
-- With `-c` or `-S`, several sources produce separate outputs beside their
-  inputs. A single `-o` with several inputs is rejected in those modes and with
-  `--emit-ir`, which prints each source's IR in input order.
-- Intermediate files get collision-safe names, so existing inputs and unrelated
-  intermediates are preserved. An output that would overwrite an input is
-  rejected, and a failed compilation or link leaves an existing executable
-  alone. `--save-temps` keeps the intermediate files; `-v` echoes the assembler
-  and linker commands and names the files it kept.
-- Warnings belong to groups controlled by `-W<group>`, `-Wno-<group>`,
-  `-Werror[=<group>]` and `-w`; `-Wall` and `-Wextra` turn on groups that are
-  otherwise off ([docs/diagnostic-codes.md](docs/diagnostic-codes.md#warning-groups)).
-- `--direct-coff` selects the experimental backend that writes COFF objects
-  without `ml64` ([docs/design.md](docs/design.md#direct-coff-output)).
-- `--target=dos` builds a DOS `.COM` or small-model MZ `.EXE` instead, on any
-  host and with no other tools, and `include/ddc.h` does the same in memory for
-  a program that embeds ddc through the CMake target `ddc::core`
-  ([docs/dos.md](docs/dos.md)).
+## Using the compiler
+
+Run `ddc --help` for command-line options. Pass multiple C files to compile
+and link them as separate translation units. `--emit-ir` prints optimised SSA
+without linking, and `--diagnostics=json` selects structured diagnostics.
+
+`-O2` is the default. On Windows, `-msse2` opts into
+[loop auto-vectorisation](docs/optimisation.md#4-opt-in-sse2-auto-vectorisation-vectorize_loops)
+at `-O2` and `-O3`; `--direct-coff` selects the
+[experimental object emitter](docs/design.md#direct-coff-output) instead of
+MASM. For DOS builds, use `--cpu=386` or `--format=exe` to change the target
+defaults, or link [`ddc::core`](docs/dos.md#the-library) to compile in memory
+from your own source loader.
+
+## Tests
+
+Run `.\dd.ps1 test` on Windows or `./dd test` on Linux and macOS for Debug and
+Release. Use `asan` in place of `test` for an isolated sanitizer build; GCC
+also enables UBSan. CI checks strict C11 builds on Linux and runs the Windows
+suites and both DOS suites with a pinned emulator. Locally, the
+[DOS emulator suites](docs/dos.md#tests) skip when their prerequisites are
+missing unless configured with `-DDDC_REQUIRE_DEMU=ON`.
 
 ## Where it stands
 
-AMD Ryzen 9 5900XT, medians of 15 runs, alternating the ddc and MSVC
-executables to limit run-order bias. Lower is better and 1.00 is parity; every
-executed checksum matches MSVC's.
+Measured on an AMD Ryzen 9 5900XT: medians of 15 runs, alternating ddc and MSVC.
+Lower is better and 1.00 is parity; all checksums matched.
 
 Default `ddc -O2` (scalar) against `cl /O2`:
 
@@ -124,9 +97,10 @@ cycles with 2,038 bytes of code at `ddc -O2`.
 
 ## Layout
 
-`src/` is mapped in [docs/design.md](docs/design.md#source-layout); `tests/`
-and `bench/` in [AGENTS.md](AGENTS.md#testing); `docs/`, one document per
-subject, in [AGENTS.md](AGENTS.md#where-things-are-decided).
+`src/` is mapped in [docs/design.md](docs/design.md#the-parts) and `tests/` in
+[AGENTS.md](AGENTS.md#layout); `bench/` in
+[docs/performance.md](docs/performance.md#methodology); `docs/`, one document per
+subject, in [AGENTS.md](AGENTS.md#documents).
 
 ddc is an independent implementation; no code is taken from any other compiler.
 Licensed under the MIT License; see [LICENSE](LICENSE).

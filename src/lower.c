@@ -291,7 +291,7 @@ static void seal_block(Lower* lower, int block)
 			int phi = lower->incomplete[block][index];
 			if (phi != IR_NONE) add_phi_operands(lower, index, phi);
 		}
-		free(lower->incomplete[block]);
+		xfree(lower->incomplete[block]);
 		lower->incomplete[block] = NULL;
 	}
 	lower->sealed[block] = 1;
@@ -419,32 +419,35 @@ static void hoist_entry_constants(IrFunc* function)
 
 /* ------------------------------------------------- address taken  analysis */
 
+/* Walks `next` in a loop rather than by recursion, since a block's statements
+   are a list as long as the function. */
 static void mark_address_taken(Lower* lower, Node* node)
 {
-	if (node == NULL) return;
-	if (node->kind == ND_ADDR && node->lhs != NULL && node->lhs->kind == ND_VAR && node->lhs->var != NULL &&
-	    node->lhs->var->kind == OBJ_LOCAL && node->lhs->var->slot >= 0)
+	for (; node != NULL; node = node->next)
 	{
-		lower->in_memory[node->lhs->var->slot] = 1;
-	}
-	mark_address_taken(lower, node->lhs);
-	mark_address_taken(lower, node->rhs);
-	mark_address_taken(lower, node->cond);
-	mark_address_taken(lower, node->then_arm);
-	mark_address_taken(lower, node->else_arm);
-	mark_address_taken(lower, node->init);
-	mark_address_taken(lower, node->step);
-	mark_address_taken(lower, node->body);
-	mark_address_taken(lower, node->args);
-	if (node->init_list != NULL)
-	{
-		InitElem* element;
-		for (element = node->init_list; element != NULL; element = element->next)
+		if (node->kind == ND_ADDR && node->lhs != NULL && node->lhs->kind == ND_VAR && node->lhs->var != NULL &&
+		    node->lhs->var->kind == OBJ_LOCAL && node->lhs->var->slot >= 0)
 		{
-			mark_address_taken(lower, element->expr);
+			lower->in_memory[node->lhs->var->slot] = 1;
+		}
+		mark_address_taken(lower, node->lhs);
+		mark_address_taken(lower, node->rhs);
+		mark_address_taken(lower, node->cond);
+		mark_address_taken(lower, node->then_arm);
+		mark_address_taken(lower, node->else_arm);
+		mark_address_taken(lower, node->init);
+		mark_address_taken(lower, node->step);
+		mark_address_taken(lower, node->body);
+		mark_address_taken(lower, node->args);
+		if (node->init_list != NULL)
+		{
+			InitElem* element;
+			for (element = node->init_list; element != NULL; element = element->next)
+			{
+				mark_address_taken(lower, element->expr);
+			}
 		}
 	}
-	mark_address_taken(lower, node->next);
 }
 
 /* ------------------------------------------------------------- expressions */
@@ -855,7 +858,7 @@ static int lower_call(Lower* lower, Node* node)
 		if (type_needs_memory(argument->type))
 		{
 			diag_error(lower->diagnostics, "ddc.limit.aggregate-argument", argument->offset,
-			           "passing aggregates by value is not supported yet");
+			           "passing aggregates by value is not supported");
 			intvec_push(&arguments, emit_const(lower, ir_pointer_type(), 0));
 			continue;
 		}
@@ -869,7 +872,7 @@ static int lower_call(Lower* lower, Node* node)
 	if (type_needs_memory(node->type))
 	{
 		diag_error(lower->diagnostics, "ddc.limit.aggregate-return", node->offset,
-		           "returning aggregates by value is not supported yet");
+		           "returning aggregates by value is not supported");
 	}
 
 	result = ir_emit_call(lower->func, open_block(lower), ir_type_of(node->type), symbol, callee, arguments.data,
@@ -1342,28 +1345,17 @@ static void lower_goto(Lower* lower, Node* node)
 }
 
 /* Collects the switch cases in source order so the dispatch chain is stable. */
-static void collect_cases(Node* node, PtrVec* cases, int depth)
+static void collect_cases(Node* node, PtrVec* cases)
 {
-	if (node == NULL || depth > 4096) return;
-	if (node->kind == ND_SWITCH || node->kind == ND_DEFER)
+	for (; node != NULL; node = node->next)
 	{
-		/* A nested switch owns its own cases; only continue with siblings. */
-		collect_cases(node->next, cases, depth + 1);
-		return;
+		if (node->kind == ND_SWITCH || node->kind == ND_DEFER) continue;
+		if (node->kind == ND_CASE) ptrvec_push(cases, node);
+		if (node->kind == ND_CASE || node->kind == ND_LABEL) collect_cases(node->lhs, cases);
+		collect_cases(node->then_arm, cases);
+		collect_cases(node->else_arm, cases);
+		collect_cases(node->body, cases);
 	}
-	if (node->kind == ND_CASE)
-	{
-		ptrvec_push(cases, node);
-		collect_cases(node->lhs, cases, depth + 1);
-		collect_cases(node->next, cases, depth + 1);
-		return;
-	}
-	collect_cases(node->lhs, cases, depth + 1);
-	collect_cases(node->then_arm, cases, depth + 1);
-	collect_cases(node->else_arm, cases, depth + 1);
-	collect_cases(node->init, cases, depth + 1);
-	collect_cases(node->body, cases, depth + 1);
-	collect_cases(node->next, cases, depth + 1);
 }
 
 static int case_block_for(Lower* lower, Node* node)
@@ -1414,7 +1406,7 @@ static void lower_switch(Lower* lower, Node* node)
 
 	lower->case_blocks = NULL;
 	ptrvec_init(&cases);
-	collect_cases(node->body, &cases, 0);
+	collect_cases(node->body, &cases);
 
 	/* Create every destination first so the dispatch chain and the fallthrough
 	   edges inside the body can both target them. */
@@ -1728,14 +1720,14 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 	if (type_needs_memory(type->base))
 	{
 		diag_error(lower->diagnostics, "ddc.limit.aggregate-return", object->offset,
-		           "returning aggregates by value is not supported yet");
+		           "returning aggregates by value is not supported");
 	}
 	for (param = type->params; param != NULL; param = param->next)
 	{
 		if (type_needs_memory(param->type))
 		{
 			diag_error(lower->diagnostics, "ddc.limit.aggregate-argument", param->offset,
-			           "passing aggregates by value is not supported yet");
+			           "passing aggregates by value is not supported");
 		}
 	}
 	if (!target_model()->has_floating)
@@ -1856,14 +1848,14 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 	hoist_entry_constants(lower->func);
 	ir_analyze(lower->func);
 
-	for (index = 0; index < slot_count; index += 1) free(lower->defs[index].values);
-	free(lower->defs);
-	free(lower->slot_of_local);
-	free(lower->type_of_local);
-	free(lower->in_memory);
-	free(lower->sealed);
-	for (index = 0; index < lower->sealed_capacity; index += 1) free(lower->incomplete[index]);
-	free(lower->incomplete);
+	for (index = 0; index < slot_count; index += 1) xfree(lower->defs[index].values);
+	xfree(lower->defs);
+	xfree(lower->slot_of_local);
+	xfree(lower->type_of_local);
+	xfree(lower->in_memory);
+	xfree(lower->sealed);
+	for (index = 0; index < lower->sealed_capacity; index += 1) xfree(lower->incomplete[index]);
+	xfree(lower->incomplete);
 	lower->defs = NULL;
 	lower->sealed = NULL;
 	lower->incomplete = NULL;

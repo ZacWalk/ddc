@@ -21,14 +21,14 @@ typedef struct
 	int count;
 } IncludePaths;
 
-/* Where included files come from. `read` returns the text, NUL terminated and
-   allocated with malloc, which the preprocessor takes over, or NULL when there
-   is no such file; `identity` names the physical file a path reaches, for
-   #pragma once. */
+/* `read` returns text owned by the preprocessor (from xmalloc), or NULL.
+   `failed` distinguishes an error that must stop preprocessing from a miss.
+   `identity` identifies the file a path reaches for #pragma once. */
 typedef struct
 {
 	void* context;
 	char* (*read)(void* context, const char* path, size_t* length);
+	int (*failed)(void* context);
 	int (*identity)(void* context, const char* path, unsigned long long* device, unsigned long long* number);
 } PPFiles;
 

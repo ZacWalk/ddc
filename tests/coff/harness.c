@@ -639,7 +639,7 @@ int main(int argc, char** argv)
 	if (size(3) != 50 || hidden != 1000) return 2;
 	if (arithmetic(37, 11) != 26 * 13 + (37 & 11)) return 3;
 	if (bits(value) != (~(value ^ (value >> 11)) << 3)) return 4;
-	if (signed_shift(-123456) != (-123456LL >> 7) || negate(23) != -23) return 5;
+	if (signed_shift(-123456) != -((123456LL + 127) >> 7) || negate(23) != -23) return 5;
 	if (widen(-123) != -123 || zero_extend(0x80000000u) != 2147483648ULL) return 6;
 	if (narrow(value) != (unsigned int)value) return 7;
 	if (read_byte(&byte) != byte || read_word(&word) != word) return 8;

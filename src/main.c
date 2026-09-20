@@ -13,14 +13,14 @@ static void print_usage(void)
 	printf("\n");
 	printf("Options:\n");
 	printf("  -o FILE          write the final output to FILE\n");
-	printf("                   with -c, -S or --emit-ir, requires one input\n");
+	printf("                   with -c, -S, --emit-ast or --emit-ir, requires one input\n");
 	printf("  -S               stop after generating assembly\n");
 	printf("  -c               stop after producing an object file\n");
 	printf("  -O0              disable the optimiser\n");
 	printf("  -O1 -O2          run equality saturation (default -O2)\n");
 	printf("  -O3              as -O2 with a larger e-graph and saturation budget\n");
 	printf("  -msse2           enable opt-in SSE2 auto-vectorisation on win64 (-mno-sse2 disables)\n");
-	printf("  --emit-ast       list the parsed declarations\n");
+	printf("  --emit-ast       list each input's parsed declarations and stop\n");
 	printf("  --emit-ir        print each input's SSA representation in order and stop\n");
 	printf("  --opt-stats      report e-graph size, saturation and modelled cost\n");
 	printf("  -I DIR           add DIR to the #include search path\n");
@@ -46,7 +46,7 @@ static void print_usage(void)
 	printf("  --               treat remaining arguments as input paths\n");
 }
 
-int main(int argc, char** argv)
+static int ddc_main(int argc, char** argv)
 {
 	DriverOptions options;
 	int index;
@@ -351,3 +351,31 @@ cleanup:
 	free(inputs);
 	return status;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** wide_argv)
+{
+	char** argv = (char**)xcalloc((size_t)argc + 1, sizeof(char*));
+	int index;
+	int status;
+	for (index = 0; index < argc; index += 1)
+	{
+		argv[index] = utf8_from_wide(wide_argv[index]);
+		if (argv[index] == NULL) break;
+	}
+	if (index == argc) status = ddc_main(argc, argv);
+	else
+	{
+		fprintf(stderr, "ddc: invalid Unicode in argument %d\n", index);
+		status = 2;
+	}
+	while (index > 0) xfree(argv[--index]);
+	xfree(argv);
+	return status;
+}
+#else
+int main(int argc, char** argv)
+{
+	return ddc_main(argc, argv);
+}
+#endif

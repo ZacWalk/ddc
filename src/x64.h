@@ -14,15 +14,9 @@
 #include "diag.h"
 #include "ir.h"
 
-typedef struct
-{
-	int enable_avx2;    /* reserved: vectorisation is not implemented yet */
-	int frame_pointers; /* reserved: ddc always keeps an rbp frame today */
-} X64Options;
-
 /* Generates assembly for the module and appends it to `out`. */
 int x64_generate(IrModule* module, TranslationUnit* unit, Diagnostics* diagnostics, StrBuf* out);
-/* Experimental direct COFF path. Unsupported IR is diagnosed, never routed to MASM. */
+/* Generates a COFF object. Unsupported IR is diagnosed, never routed to MASM. */
 int x64_generate_object(IrModule* module, TranslationUnit* unit, Diagnostics* diagnostics, StrBuf* out);
 
 #endif

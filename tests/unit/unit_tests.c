@@ -1,5 +1,5 @@
-/* Unit tests for the compiler's internal components. Each check reports through
-   a tiny harness so failures print a useful location. */
+/* Unit tests for the compiler's internal components. */
+#include "../dd_test.h"
 #include "egraph.h"
 #include "lex.h"
 #include "lower.h"
@@ -22,8 +22,7 @@
 #include <unistd.h>
 #endif
 
-static int checks_run = 0;
-static int checks_failed = 0;
+static dd_test* core_test;
 
 int run_coff_tests(void);
 int run_x64_encode_tests(void);
@@ -33,15 +32,10 @@ int run_dos_tests(void);
 
 static void check(int condition, const char* what, const char* file, int line)
 {
-	checks_run += 1;
-	if (!condition)
-	{
-		checks_failed += 1;
-		printf("FAIL %s (%s:%d)\n", what, file, line);
-	}
+	(void)dd_test_expect(core_test, condition != 0, what, file, line);
 }
 
-#define CHECK(expression) check((expression) ? 1 : 0, #expression, __FILE__, __LINE__)
+#define CHECK(expression) DD_EXPECT(core_test, expression)
 
 typedef struct
 {
@@ -78,6 +72,67 @@ static void fixture_free(Fixture* fixture)
 	diag_free(&fixture->diagnostics);
 	source_file_free(&fixture->file);
 	arena_free(&fixture->arena);
+}
+
+/* Sizes ddc cannot describe: each request is refused through the out-of-memory
+   handler rather than wrapped. Kept apart from the setjmp frame, so nothing it
+   changes is a local of that frame. */
+typedef struct
+{
+	int request;
+	Arena arena;
+	Diagnostics diagnostics;
+	SourceFile files[2];
+	char text[1];
+} Oversized;
+
+static void make_oversized_request(Oversized* state)
+{
+	switch (state->request)
+	{
+	case 0: (void)arena_alloc(&state->arena, (size_t)-1); break;
+	case 1: (void)arena_alloc(&state->arena, (size_t)-1 - 15); break;
+	case 2: source_file_init(&state->files[0], "big.c", state->text, (size_t)INT_MAX + 1); break;
+	default: (void)diag_add_file(&state->diagnostics, &state->files[1]); break;
+	}
+}
+
+static int refused(Oversized* state, int request)
+{
+	OomJump oom;
+	OomJump* previous = util_set_oom_handler(&oom);
+	state->request = request;
+	if (setjmp(oom.env) == 0)
+	{
+		make_oversized_request(state);
+		util_set_oom_handler(previous);
+		return 0;
+	}
+	util_set_oom_handler(previous);
+	return 1;
+}
+
+static void test_size_limits(void)
+{
+	Oversized state;
+	memset(&state, 0, sizeof(state));
+	arena_init(&state.arena);
+	CHECK(refused(&state, 0));
+	(void)arena_alloc(&state.arena, 32);
+	/* The first block cannot hold it, so a block is asked for, and that fails. */
+	util_fail_allocation_after(1);
+	CHECK(refused(&state, 1));
+	util_fail_allocation_after(0);
+	arena_free(&state.arena);
+
+	CHECK(refused(&state, 2));
+	diag_init(&state.diagnostics, NULL);
+	state.files[0].length = (size_t)INT_MAX - 1;
+	state.files[1].length = 1;
+	CHECK(diag_add_file(&state.diagnostics, &state.files[0]) == 0);
+	CHECK(refused(&state, 3));
+	CHECK(state.diagnostics.file_count == 1);
+	diag_free(&state.diagnostics);
 }
 
 static void test_lexer_basics(void)
@@ -417,6 +472,12 @@ typedef struct
 	OptStats stats;
 } Pipeline;
 
+static void pipeline_free(Pipeline* pipeline)
+{
+	ir_module_free(&pipeline->module);
+	fixture_free(&pipeline->fixture);
+}
+
 static IrFunc* pipeline_run(Pipeline* pipeline, const char* source, int level)
 {
 	OptOptions options;
@@ -448,6 +509,285 @@ static int count_op(IrFunc* function, IrOp op)
 	return total;
 }
 
+/* #206: both operators are parsed in loops, but each adds a tree edge. */
+static void test_expression_depth(dd_test* t)
+{
+	StrBuf source;
+	int variant;
+	sb_init(&source);
+	for (variant = 0; variant < 2; variant += 1)
+	{
+		int excess;
+		for (excess = 0; excess < 2; excess += 1)
+		{
+			Fixture fixture;
+			int index;
+			size_t last_operator;
+			int parsed;
+			sb_clear(&source);
+			sb_add(&source, "int f(int x) { return x");
+			for (index = 0; index < 255 + excess; index += 1)
+			{
+				sb_add(&source, variant == 0 ? " + x" : ", x");
+			}
+			last_operator = source.count + (variant == 0 ? 1u : 0u);
+			sb_add(&source, variant == 0 ? " + x; }\n" : ", x; }\n");
+			fixture_init(&fixture, source.data);
+			parsed = parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+			                                &fixture.unit);
+			if (excess == 0)
+			{
+				IrModule module;
+				DD_EXPECT(t, parsed && fixture.diagnostics.error_count == 0);
+				if (parsed)
+				{
+					DD_EXPECT(t, lower_translation_unit(&fixture.unit, &fixture.diagnostics, &fixture.arena, &module));
+					if (variant == 0)
+					{
+						DD_EXPECT(t, module.functions != NULL && count_op(module.functions, IR_ADD) == 256);
+					}
+					ir_module_free(&module);
+				}
+			}
+			else
+			{
+				const Diagnostic* diagnostic = fixture.diagnostics.first;
+				DD_EXPECT(t, !parsed && fixture.diagnostics.fatal && fixture.diagnostics.error_count == 1);
+				DD_EXPECT(t, diagnostic != NULL && strcmp(diagnostic->code, "ddc.limit.nesting-depth") == 0 &&
+				                 diagnostic->span.start >= 0 && (size_t)diagnostic->span.start == last_operator);
+			}
+			fixture_free(&fixture);
+		}
+	}
+	sb_free(&source);
+}
+
+static void test_natural_loop_depth(dd_test* t)
+{
+	Arena arena;
+	IrModule module;
+	IrFunc* function;
+	int index;
+	arena_init(&arena);
+	ir_module_init(&module, &arena);
+	function = ir_func_new(&module, "loops", IRT_VOID, 0);
+	for (index = 0; index < 6; index += 1) (void)ir_block_new(function, "loop");
+	ir_emit_jump(function, 0, 1);
+	ir_emit_branch(function, 1, ir_emit_const(function, 1, IRT_I32, 1), 2, 4);
+	ir_emit_branch(function, 2, ir_emit_const(function, 2, IRT_I32, 1), 1, 3);
+	ir_emit_branch(function, 3, ir_emit_const(function, 3, IRT_I32, 1), 1, 3);
+	ir_emit_return(function, 4, IR_NONE);
+	ir_emit_jump(function, 5, 2); /* Unreachable predecessor of both natural loops headed at 1. */
+
+	ir_analyze(function);
+	DD_EXPECT_EQ_I64(t, 0, function->blocks[0].loop_depth);
+	DD_EXPECT_EQ_I64(t, 2, function->blocks[1].loop_depth);
+	DD_EXPECT_EQ_I64(t, 2, function->blocks[2].loop_depth);
+	DD_EXPECT_EQ_I64(t, 2, function->blocks[3].loop_depth);
+	DD_EXPECT_EQ_I64(t, 0, function->blocks[4].loop_depth);
+	DD_EXPECT_EQ_I64(t, 0, function->blocks[5].loop_depth);
+	ir_module_free(&module);
+	arena_free(&arena);
+}
+
+static void test_else_if_depth(dd_test* t)
+{
+	StrBuf source;
+	int excess;
+	sb_init(&source);
+	for (excess = 0; excess < 2; excess += 1)
+	{
+		Fixture fixture;
+		int index;
+		int parsed;
+		sb_clear(&source);
+		sb_add(&source, "int f(int x) { if (x) return 1;\n");
+		for (index = 0; index < 254 + excess; index += 1) sb_add(&source, "else if (x) return 1;\n");
+		sb_add(&source, "return 0; }\n");
+		fixture_init(&fixture, source.data);
+		parsed = parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+		                                &fixture.unit);
+		if (excess == 0)
+		{
+			IrModule module;
+			DD_EXPECT(t, parsed && fixture.diagnostics.error_count == 0);
+			if (parsed)
+			{
+				DD_EXPECT(t, lower_translation_unit(&fixture.unit, &fixture.diagnostics, &fixture.arena, &module));
+				ir_module_free(&module);
+			}
+		}
+		else
+		{
+			const Diagnostic* diagnostic = fixture.diagnostics.first;
+			DD_EXPECT(t, !parsed && fixture.diagnostics.fatal && fixture.diagnostics.error_count == 1);
+			DD_EXPECT(t, diagnostic != NULL && strcmp(diagnostic->code, "ddc.limit.nesting-depth") == 0);
+		}
+		fixture_free(&fixture);
+	}
+	sb_free(&source);
+}
+
+static void test_label_depth(dd_test* t)
+{
+	StrBuf source;
+	int excess;
+	sb_init(&source);
+	for (excess = 0; excess < 2; excess += 1)
+	{
+		Fixture fixture;
+		int index;
+		int parsed;
+		sb_clear(&source);
+		sb_add(&source, "int f(void) {\n");
+		for (index = 0; index < 255 + excess; index += 1) sb_addf(&source, "label%d:\n", index);
+		sb_add(&source, "return 1; }\n");
+		fixture_init(&fixture, source.data);
+		parsed = parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+		                                &fixture.unit);
+		if (excess == 0)
+		{
+			IrModule module;
+			DD_EXPECT(t, parsed && fixture.diagnostics.error_count == 0);
+			if (parsed)
+			{
+				DD_EXPECT(t, lower_translation_unit(&fixture.unit, &fixture.diagnostics, &fixture.arena, &module));
+				ir_module_free(&module);
+			}
+		}
+		else
+		{
+			const Diagnostic* diagnostic = fixture.diagnostics.first;
+			DD_EXPECT(t, !parsed && fixture.diagnostics.fatal && fixture.diagnostics.error_count == 1);
+			DD_EXPECT(t, diagnostic != NULL && strcmp(diagnostic->code, "ddc.limit.nesting-depth") == 0);
+		}
+		fixture_free(&fixture);
+	}
+	sb_free(&source);
+}
+
+static void test_elided_initializer_depth(dd_test* t)
+{
+	StrBuf source;
+	int excess;
+	sb_init(&source);
+	for (excess = 0; excess < 2; excess += 1)
+	{
+		Fixture fixture;
+		int index;
+		int parsed;
+		sb_clear(&source);
+		sb_add(&source, "int a");
+		for (index = 0; index < 256 + excess; index += 1) sb_add(&source, "[1]");
+		sb_add(&source, " = {7};\n");
+		fixture_init(&fixture, source.data);
+		parsed = parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+		                                &fixture.unit);
+		if (excess == 0)
+		{
+			const Obj* object = fixture.unit.globals;
+			DD_EXPECT(t, parsed && fixture.diagnostics.error_count == 0);
+			DD_EXPECT(t, object != NULL && object->init_size == 4 && object->init_bytes[0] == 7);
+		}
+		else
+		{
+			const Diagnostic* diagnostic = fixture.diagnostics.first;
+			DD_EXPECT(t, !parsed && fixture.diagnostics.fatal && fixture.diagnostics.error_count == 1);
+			DD_EXPECT(t, diagnostic != NULL && strcmp(diagnostic->code, "ddc.limit.nesting-depth") == 0);
+		}
+		fixture_free(&fixture);
+	}
+	sb_free(&source);
+}
+
+static void test_switch_after_flat_statements(dd_test* t)
+{
+	StrBuf source;
+	Fixture fixture;
+	IrModule module;
+	int index;
+	int parsed;
+	sb_init(&source);
+	sb_add(&source, "int f(int x) { switch (x) {\n");
+	for (index = 0; index < 4096; index += 1) sb_add(&source, "x += 1;\n");
+	sb_add(&source, "case 7: return 1; default: return 0; } }\n");
+	fixture_init(&fixture, source.data);
+	parsed = parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+	                                &fixture.unit);
+	DD_EXPECT(t, parsed && fixture.diagnostics.error_count == 0);
+	if (parsed)
+	{
+		DD_EXPECT(t, lower_translation_unit(&fixture.unit, &fixture.diagnostics, &fixture.arena, &module));
+		DD_EXPECT(t, module.functions != NULL && count_op(module.functions, IR_EQ) == 1);
+		ir_module_free(&module);
+	}
+	fixture_free(&fixture);
+	sb_free(&source);
+}
+
+/* Functions as long as generated code makes them: a chain of blocks, and a
+   block of statements, each deeper than the C stack could recurse. */
+static void test_long_functions(void)
+{
+	enum
+	{
+		LENGTH = 100000
+	};
+	static const char head[] = "int f(int x) {\n";
+	static const char statement[] = "x += 1;\n";
+	static const char tail[] = "return x; }\n";
+	const int exit_block = 2 * LENGTH + 1;
+	Fixture fixture;
+	IrModule module;
+	IrFunc* function;
+	Pipeline pipeline;
+	char* source;
+	size_t used;
+	int block;
+	int ordered;
+
+	/* Block 0 branches to blocks 1 and 2, blocks 2k-1 and 2k both branch to
+	   2k+1 and 2k+2, and the last pair jumps to the exit. A depth-first walk goes
+	   down the odd blocks, as deep as the function is long, while every block's
+	   immediate dominator stays block 0. The order is the one a recursive walk
+	   gives, taking a branch's first target first. */
+	fixture_init(&fixture, "");
+	ir_module_init(&module, &fixture.arena);
+	function = ir_func_new(&module, "braid", IRT_VOID, 0);
+	for (block = 0; block <= exit_block; block += 1) (void)ir_block_new(function, "braid");
+	for (block = 0; block < exit_block; block += 1)
+	{
+		int pair = (block + 1) / 2;
+		if (pair == LENGTH) ir_emit_jump(function, block, exit_block);
+		else ir_emit_branch(function, block, ir_emit_const(function, block, IRT_I32, 1), 2 * pair + 1, 2 * pair + 2);
+	}
+	ir_emit_return(function, exit_block, IR_NONE);
+	ir_analyze(function);
+	ordered = function->rpo.count == exit_block + 1 && function->rpo.data[0] == 0 &&
+	          function->rpo.data[exit_block] == exit_block;
+	for (block = 1; ordered && block < exit_block; block += 1)
+	{
+		ordered = function->rpo.data[block] == (block % 2 == 1 ? block + 1 : block - 1);
+	}
+	CHECK(ordered);
+	ir_module_free(&module);
+	fixture_free(&fixture);
+
+	source = (char*)xmalloc(sizeof(head) - 1 + (size_t)LENGTH * (sizeof(statement) - 1) + sizeof(tail));
+	memcpy(source, head, sizeof(head) - 1);
+	used = sizeof(head) - 1;
+	for (block = 0; block < LENGTH; block += 1)
+	{
+		memcpy(source + used, statement, sizeof(statement) - 1);
+		used += sizeof(statement) - 1;
+	}
+	memcpy(source + used, tail, sizeof(tail));
+	function = pipeline_run(&pipeline, source, 0);
+	CHECK(pipeline.fixture.diagnostics.error_count == 0 && function != NULL && count_op(function, IR_ADD) == LENGTH);
+	pipeline_free(&pipeline);
+	xfree(source);
+}
+
 static void test_strength_reduction(void)
 {
 	Pipeline pipeline;
@@ -458,7 +798,7 @@ static void test_strength_reduction(void)
 		CHECK(count_op(function, IR_MUL) == 0);
 		CHECK(count_op(function, IR_SHL) == 1);
 	}
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
 }
 
 static void test_optimiser_budget(void)
@@ -474,7 +814,7 @@ static void test_optimiser_budget(void)
 		opt_function(function, &options, NULL);
 		CHECK(count_op(function, IR_MUL) == 1);
 	}
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
 }
 
 static void test_algebraic_identities(void)
@@ -488,7 +828,7 @@ static void test_algebraic_identities(void)
 		CHECK(count_op(function, IR_MUL) == 0);
 		CHECK(count_op(function, IR_SUB) == 0);
 	}
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
 }
 
 static void test_constant_propagation(void)
@@ -502,7 +842,32 @@ static void test_constant_propagation(void)
 		CHECK(count_op(function, IR_SDIV) == 0);
 		CHECK(count_op(function, IR_ADD) == 0);
 	}
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
+}
+
+/* -1 as a signed divisor traps on INT_MIN, so the division stays, however the
+   -1 is written. */
+static void test_signed_division_by_minus_one(void)
+{
+	static const char* const sources[] = {
+		"int f(int x) { return x / -1; }",
+		"int f(int x) { return x / (int)4294967295u; }",
+		"int f(int x) { return x % -1; }",
+		"int f(int x) { return x % (int)4294967295u; }",
+	};
+	int index;
+	for (index = 0; index < (int)(sizeof(sources) / sizeof(sources[0])); index += 1)
+	{
+		Pipeline pipeline;
+		IrFunc* function = pipeline_run(&pipeline, sources[index], 2);
+		CHECK(function != NULL);
+		if (function != NULL)
+		{
+			CHECK(count_op(function, index < 2 ? IR_SDIV : IR_SREM) == 1);
+			CHECK(count_op(function, IR_NEG) == 0);
+		}
+		pipeline_free(&pipeline);
+	}
 }
 
 static void test_loop_invariant_hoisting(void)
@@ -537,7 +902,7 @@ static void test_loop_invariant_hoisting(void)
 		CHECK(count_op(function, IR_MUL) == 1);
 		CHECK(inside == 0);
 	}
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
 }
 
 static void test_optimiser_reduces_cost(void)
@@ -547,7 +912,7 @@ static void test_optimiser_reduces_cost(void)
 	CHECK(function != NULL);
 	CHECK(pipeline.stats.cost_after < pipeline.stats.cost_before);
 	CHECK(pipeline.stats.instructions_after <= pipeline.stats.instructions_before);
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
 }
 
 static void check_assembly(const char* source, int level, const char* required, const char* forbidden)
@@ -564,7 +929,7 @@ static void check_assembly(const char* source, int level, const char* required, 
 		check(strstr(assembly.data, forbidden) == NULL, forbidden, __FILE__, __LINE__);
 	}
 	sb_free(&assembly);
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
 }
 
 static void test_address_selection(void)
@@ -632,6 +997,7 @@ static void test_address_displacements(void)
 	CHECK(strstr(assembly.data, "    imul ") == NULL);
 	CHECK(strstr(assembly.data, "    add ") == NULL);
 	sb_free(&assembly);
+	ir_module_free(&module);
 	fixture_free(&fixture);
 
 	check_assembly("long long f(long long x) { return x + 2147483648LL; }", 0, "2147483648", "+2147483648]");
@@ -725,7 +1091,7 @@ static void test_direct_coff_scope(void)
 		CHECK((pipeline.fixture.diagnostics.error_count == 0) == accepted[index]);
 		CHECK((object.count != 0) == accepted[index]);
 		sb_free(&object);
-		fixture_free(&pipeline.fixture);
+		pipeline_free(&pipeline);
 	}
 }
 
@@ -791,7 +1157,7 @@ static void test_select_types(void)
 					}
 				}
 				sb_free(&output);
-				fixture_free(&pipeline.fixture);
+				pipeline_free(&pipeline);
 			}
 		}
 	}
@@ -816,7 +1182,7 @@ static void test_select_optimisation(void)
 		CHECK(ir_verify(function, &message));
 		CHECK(count_op(function, IR_SELECT) == 0);
 		CHECK(function->insts[4].arg0 == chosen);
-		fixture_free(&pipeline.fixture);
+		pipeline_free(&pipeline);
 	}
 }
 
@@ -849,7 +1215,7 @@ static void test_direct_ir_rejections(void)
 		CHECK(pipeline.fixture.diagnostics.error_count > 0);
 		CHECK(output.count == 0);
 		sb_free(&output);
-		fixture_free(&pipeline.fixture);
+		pipeline_free(&pipeline);
 	}
 }
 
@@ -864,7 +1230,7 @@ static void test_memory_and_frames(void)
 	check_assembly("int f(int x) { volatile char a[4080]; a[0] = x; return a[0]; }", 0, "sub rsp, 4080", "__chkstk");
 	function = pipeline_run(&pipeline, "int f(int x) { int a[8] = {x}; return a[7]; }", 0);
 	CHECK(count_op(function, IR_MEMSET) == 1);
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
 	for (size = 0; size <= 37; size += 37)
 	{
 		function = pipeline_run(&pipeline, "int f(char *p, int c) { p[0] = c; return c; }", 0);
@@ -879,7 +1245,7 @@ static void test_memory_and_frames(void)
 		CHECK(x64_generate_object(&pipeline.module, &pipeline.fixture.unit, &pipeline.fixture.diagnostics, &output));
 		CHECK(output.count != 0);
 		sb_free(&output);
-		fixture_free(&pipeline.fixture);
+		pipeline_free(&pipeline);
 	}
 	function = pipeline_run(&pipeline, "int f(void) { return 1; }", 0);
 	ir_slot_new(function, INT_MAX, 16, "oversized");
@@ -888,7 +1254,7 @@ static void test_memory_and_frames(void)
 	CHECK(pipeline.fixture.diagnostics.error_count > 0);
 	CHECK(output.count == 0);
 	sb_free(&output);
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
 }
 
 static void test_float_boolean_conversion(void)
@@ -898,7 +1264,7 @@ static void test_float_boolean_conversion(void)
 	CHECK(pipeline.fixture.diagnostics.error_count == 0);
 	CHECK(count_op(function, IR_FNE) == 1);
 	CHECK(count_op(function, IR_FPTOUI) == 0);
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
 }
 
 static void test_diagnostic_accumulation(void)
@@ -1866,6 +2232,15 @@ static void test_literal_prefix_errors(void)
 	fixture_free(&fixture);
 }
 
+static void test_floating_literal_range(void)
+{
+	Fixture fixture;
+	fixture_init(&fixture, "double a = 1e308; double b = 1e400; float c = 1e39f; float d = 3e38f;\n");
+	CHECK(find_diagnostic(&fixture.diagnostics, "ddc.lex.invalid-number") != NULL);
+	CHECK(fixture.diagnostics.error_count == 2);
+	fixture_free(&fixture);
+}
+
 static void test_c23_keywords_are_standard_gated(void)
 {
 	Fixture c23;
@@ -2161,6 +2536,7 @@ static void test_defer_lowers_labels_and_gotos(void)
 				const char* message = NULL;
 				CHECK(ir_verify(function, &message));
 			}
+			ir_module_free(&module);
 		}
 		fixture_free(&fixture);
 	}
@@ -2325,7 +2701,7 @@ static void test_noreturn_expression_control_flow(void)
 				CHECK(count_op(function, IR_CALL) == 1);
 				CHECK(count_op(function, IR_RETURN) == 0);
 			}
-			fixture_free(&pipeline.fixture);
+			pipeline_free(&pipeline);
 			sb_free(&source);
 		}
 	}
@@ -2363,7 +2739,7 @@ static void test_noreturn_reachable_alternatives(void)
 				CHECK(count_noreturn_calls(function) == 1);
 				CHECK(count_op(function, IR_RETURN) == 1);
 			}
-			fixture_free(&pipeline.fixture);
+			pipeline_free(&pipeline);
 			sb_free(&source);
 		}
 	}
@@ -2403,7 +2779,7 @@ static void test_noreturn_redeclarations_and_pointers(void)
 			CHECK(count_noreturn_calls(function) == (indirect ? 0 : calls));
 			CHECK(count_op(function, IR_RETURN) == (indirect || unevaluated ? 1 : 0));
 		}
-		fixture_free(&pipeline.fixture);
+		pipeline_free(&pipeline);
 	}
 }
 
@@ -2441,6 +2817,7 @@ static void test_noreturn_preserves_effects_and_skips_cleanup(void)
 				CHECK(count_op(function, IR_STORE) == 1);
 				CHECK(count_op(function, IR_RETURN) == 0);
 			}
+			ir_module_free(&module);
 			fixture_free(&fixture);
 		}
 	}
@@ -2806,7 +3183,7 @@ static void test_unreachable_terminates_a_block(void)
 	IrFunc* function = pipeline_run(&pipeline, "int f(int x) { if (x) return 1; unreachable(); }", 0);
 	CHECK(pipeline.fixture.diagnostics.error_count == 0);
 	CHECK(count_op(function, IR_UNREACHABLE) == 1);
-	fixture_free(&pipeline.fixture);
+	pipeline_free(&pipeline);
 }
 
 /* Runs the lexer and preprocessor over `source`, then returns the token
@@ -2870,6 +3247,50 @@ static void test_preprocessor_function_macros(void)
 	object = find_object(&fixture.unit, "a");
 	CHECK(object != NULL && object->init_bytes != NULL && object->init_bytes[0] == 9);
 	fixture_free(&fixture);
+}
+
+static void test_member_qualifiers(void)
+{
+	static const char* invalid[] = {
+		"int f(void) { const int n = 0; n = 1; return n; }",
+		"struct S { int a[1]; }; int f(const struct S* p) { return ++p->a[0]; }",
+		"struct S { struct { const int i; }; }; void f(struct S* p, struct S* q) { *p = *q; }",
+		"typedef int Row[1]; int f(void) { const Row r = {0}; r[0] = 1; return r[0]; }",
+	};
+	Pipeline pipeline;
+	IrFunc* function = pipeline_run(&pipeline,
+	                                "struct S { struct { int i; }; int a[1]; };"
+	                                "int f(volatile struct S* p) { p->i = 1; return p->i - p->i + p->a[0]; }",
+	                                2);
+	int loads = 0;
+	int stores = 0;
+	int index;
+	if (function != NULL)
+	{
+		for (index = 0; index < function->block_count; index += 1)
+		{
+			const IntVec* insts = &function->blocks[index].instructions;
+			int cursor;
+			for (cursor = 0; cursor < insts->count; cursor += 1)
+			{
+				const IrInst* inst = &function->insts[insts->data[cursor]];
+				if (!(inst->flags & IR_FLAG_VOLATILE)) continue;
+				if (inst->op == IR_LOAD) loads += 1;
+				if (inst->op == IR_STORE) stores += 1;
+			}
+		}
+	}
+	CHECK(loads == 3 && stores == 1);
+	pipeline_free(&pipeline);
+	for (index = 0; index < (int)(sizeof(invalid) / sizeof(invalid[0])); index += 1)
+	{
+		Fixture fixture;
+		fixture_init(&fixture, invalid[index]);
+		CHECK(!parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+		                              &fixture.unit));
+		CHECK(find_diagnostic(&fixture.diagnostics, "ddc.type.not-assignable") != NULL);
+		fixture_free(&fixture);
+	}
 }
 
 /* Walks `count` notes of `diagnostic` and checks each message in turn. */
@@ -3152,6 +3573,44 @@ static void test_preprocessor_nested_conditionals(void)
 	fixture_free(&fixture);
 }
 
+static void test_preprocessor_conditional_depth(dd_test* t)
+{
+	StrBuf source;
+	int active;
+	sb_init(&source);
+	for (active = 0; active < 2; active += 1)
+	{
+		int excess;
+		for (excess = 0; excess < 2; excess += 1)
+		{
+			Fixture fixture;
+			int depth;
+			sb_clear(&source);
+			sb_add(&source, active ? "#if 1\n" : "#if 0\n");
+			for (depth = 1; depth < 256 + excess; depth += 1) sb_add(&source, "#if 1\n");
+			for (depth = 0; depth < 256 + excess; depth += 1) sb_add(&source, "#endif\n");
+			sb_add(&source, "int answer = 42;\n");
+			pp_fixture(&fixture, source.data);
+			if (excess == 0)
+			{
+				DD_EXPECT(t, fixture.diagnostics.error_count == 0);
+				DD_EXPECT(t, parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena,
+				                                    &fixture.options, &fixture.unit));
+				DD_EXPECT(t, find_object(&fixture.unit, "answer") != NULL);
+			}
+			else
+			{
+				const Diagnostic* diagnostic = fixture.diagnostics.first;
+				DD_EXPECT(t, fixture.diagnostics.fatal && fixture.diagnostics.error_count == 1);
+				DD_EXPECT(t, diagnostic != NULL && strcmp(diagnostic->code, "ddc.pp.conditional-depth") == 0 &&
+				                 diagnostic->span.start == 256 * 6);
+			}
+			fixture_free(&fixture);
+		}
+	}
+	sb_free(&source);
+}
+
 static void test_preprocessor_undef_and_redefine(void)
 {
 	Fixture fixture;
@@ -3304,8 +3763,11 @@ static void test_sse2_opt_in(void)
 	}
 }
 
-int main(void)
+static void run_core_tests(dd_test* t)
 {
+	core_test = t;
+	test_size_limits();
+	test_long_functions();
 	test_lexer_basics();
 	test_lexer_strings_and_comments();
 	test_lexer_punctuators();
@@ -3323,6 +3785,7 @@ int main(void)
 	test_optimiser_budget();
 	test_algebraic_identities();
 	test_constant_propagation();
+	test_signed_division_by_minus_one();
 	test_loop_invariant_hoisting();
 	test_optimiser_reduces_cost();
 	test_address_selection();
@@ -3378,6 +3841,7 @@ int main(void)
 	test_literal_prefixes_are_lexed();
 	test_universal_character_names();
 	test_literal_prefix_errors();
+	test_floating_literal_range();
 	test_c23_keywords_are_standard_gated();
 	test_underscore_spellings_work_in_c11();
 	test_standard_from_name();
@@ -3409,6 +3873,7 @@ int main(void)
 	test_designated_initialisers();
 	test_designator_errors();
 	test_compound_literals();
+	test_member_qualifiers();
 	test_generic_selection();
 	test_generic_errors();
 	test_constexpr_objects();
@@ -3429,12 +3894,48 @@ int main(void)
 	test_preprocessor_variadic_macros();
 	test_preprocessor_predefined_macros();
 	test_preprocessor_errors();
-	checks_failed += run_coff_tests();
-	checks_failed += run_x64_encode_tests();
-	checks_failed += run_pp_directive_tests();
-	checks_failed += run_conformance_tests();
-	checks_failed += run_dos_tests();
-
-	printf("%d core checks, %d total failures\n", checks_run, checks_failed);
-	return checks_failed == 0 ? 0 : 1;
+	core_test = NULL;
 }
+
+static void test_coff(dd_test* t)
+{
+	DD_EXPECT_EQ_I64(t, 0, run_coff_tests());
+}
+
+static void test_x64_encode(dd_test* t)
+{
+	DD_EXPECT_EQ_I64(t, 0, run_x64_encode_tests());
+}
+
+static void test_pp_directives(dd_test* t)
+{
+	DD_EXPECT_EQ_I64(t, 0, run_pp_directive_tests());
+}
+
+static void test_conformance(dd_test* t)
+{
+	DD_EXPECT_EQ_I64(t, 0, run_conformance_tests());
+}
+
+static void test_dos(dd_test* t)
+{
+	DD_EXPECT_EQ_I64(t, 0, run_dos_tests());
+}
+
+static const dd_test_case cases[] = {
+	{"expression_depth", test_expression_depth},
+	{"else_if_depth", test_else_if_depth},
+	{"label_depth", test_label_depth},
+	{"elided_initializer_depth", test_elided_initializer_depth},
+	{"switch_after_flat_statements", test_switch_after_flat_statements},
+	{"conditional_depth", test_preprocessor_conditional_depth},
+	{"natural_loop_depth", test_natural_loop_depth},
+	{"core", run_core_tests},
+	{"coff", test_coff},
+	{"x64_encode", test_x64_encode},
+	{"pp_directives", test_pp_directives},
+	{"conformance", test_conformance},
+	{"dos", test_dos},
+};
+
+const dd_test_suite ddc_unit_suite = {"ddc", cases, sizeof(cases) / sizeof(cases[0])};

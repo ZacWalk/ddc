@@ -14,8 +14,9 @@ Commands:
   test          Build and run CTest for Debug and Release
   test-debug    Build and run CTest for Debug
   test-release  Build and run CTest for Release
+  asan          Build isolated sanitizer Debug and run CTest
   run           Build Release and run ddc
-  ide           Generate the Visual Studio solution
+  vs            Open this folder in Visual Studio
   clean         Remove Windows build directories
   fmt           Run clang-format on repo sources
   env           Import the MSVC compiler environment into this shell
@@ -56,6 +57,16 @@ function Enter-Msvc {
     }
 }
 
+function Enter-Asan {
+    Enter-Msvc
+    $bin = Split-Path -Parent (Get-Command cl.exe -ErrorAction Stop).Source
+    $dll = Join-Path $bin 'clang_rt.asan_dynamic-x86_64.dll'
+    if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+        throw "MSVC AddressSanitizer runtime not found: $dll"
+    }
+    $env:PATH = "$bin;$env:PATH"
+}
+
 if ($cmd -eq 'env') {
     Enter-Msvc
     return
@@ -86,8 +97,17 @@ try {
         'test'         { Test-Config 'windows-debug' 'windows-debug' $rest; Test-Config 'windows-release' 'windows-release' $rest }
         'test-debug'   { Test-Config 'windows-debug' 'windows-debug' $rest }
         'test-release' { Test-Config 'windows-release' 'windows-release' $rest }
+        'asan'         { Enter-Asan; Test-Config 'windows-asan' 'windows-asan' $rest }
         'run'          { Build-Config 'windows-release' @(); Invoke-Checked (Join-Path $PSScriptRoot 'build\x64-windows\release\bin\ddc.exe') $rest }
-        'ide'          { Invoke-Checked cmake @('--preset', 'windows-ide') }
+        'vs'           {
+            if ($rest.Count -gt 0) { throw 'vs does not accept arguments.' }
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (-not (Test-Path -LiteralPath $vswhere)) { throw 'Visual Studio installer (vswhere.exe) not found.' }
+            $devenv = & $vswhere -latest -find 'Common7\IDE\devenv.exe'
+            if ($LASTEXITCODE -ne 0) { throw "vswhere failed with exit code $LASTEXITCODE." }
+            if (-not $devenv) { throw 'Visual Studio IDE not found. Build Tools alone cannot open a folder.' }
+            Start-Process -FilePath $devenv -ArgumentList ('"{0}"' -f $PSScriptRoot) -WorkingDirectory $PSScriptRoot
+        }
         'clean'        { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build\x64-windows }
         'fmt'          {
             $cf = Get-Command clang-format -ErrorAction SilentlyContinue

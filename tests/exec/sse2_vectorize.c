@@ -1,10 +1,11 @@
 int printf(const char* format, ...);
 
 static int g_a[64];
+static int g_extrema[64];
 static int g_b[64];
 static int g_c[64];
 static long long g_la[40];
-static long long g_lb[40];
+static unsigned long long g_lb[40];
 static float g_fa[40];
 static float g_fb[40];
 static double g_da[40];
@@ -192,10 +193,14 @@ int main(void)
 	for (i = 0; i < 64; i = i + 1)
 	{
 		g_a[i] = (i * 19 - 300) * ((i & 1) ? -1 : 1);
+		g_extrema[i] = g_a[i];
 		g_b[i] = i * 7 - 50;
 	}
-	g_a[5] = -2147483647 - 1;
-	g_a[22] = 2147483647;
+	g_extrema[5] = -2147483647 - 1;
+	g_extrema[22] = 2147483647;
+	if (min_i32(g_extrema, 37) != -2147483647 - 1 || max_i32(g_extrema, 37) != 2147483647) ok = 0;
+	if (sum_i32(g_a, 8) != -59 || weighted_i32(g_a, 8, 3, 5) != -2625 ||
+	    dot_i32(g_a, g_b, 8) != 8476 || multi_redload(g_a, 8) != -304) ok = 0;
 
 	/* Verify reductions across all boundary lengths and unaligned offsets 0..3. */
 	for (si = 0; si < 13; si = si + 1)
@@ -244,7 +249,7 @@ int main(void)
 	for (i = 0; i < 40; i = i + 1)
 	{
 		g_la[i] = ((long long)i * 0x123456789LL) ^ 0x55aa55aa55aa55aaLL;
-		g_lb[i] = g_la[i];
+		g_lb[i] = (unsigned long long)g_la[i];
 	}
 	{
 		long long gor = 0;
@@ -261,7 +266,7 @@ int main(void)
 		}
 		if (gx != ex || gor != eo || gand != ea) ok = 0;
 	}
-	shift_map_u64((unsigned long long*)(g_lb + 1), 33);
+	shift_map_u64(g_lb + 1, 33);
 	for (i = 0; i < 33; i = i + 1)
 	{
 		unsigned long long v = (unsigned long long)g_la[1 + i];
@@ -296,12 +301,12 @@ int main(void)
 		if (v > 25) v = 25;
 		if (g_c[1 + i] != v) ok = 0;
 	}
-	for (i = 0; i < 35; i = i + 1) g_c[i] = i * 5 - 80;
+	for (i = 0; i < 35; i = i + 1) g_c[i] = i * 5;
 	shift_map_i32(g_c, 35);
 	for (i = 0; i < 35; i = i + 1)
 	{
-		int v = i * 5 - 80;
-		int expected = ((v << 2) ^ (v >> 1)) - 5;
+		int v = i * 5;
+		int expected = ((v * 4) ^ (v / 2)) - 5;
 		if (g_c[i] != expected) ok = 0;
 	}
 

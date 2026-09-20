@@ -59,13 +59,13 @@ void coff_free(CoffObject* object)
 	if (object == NULL) return;
 	for (index = 0; index < object->symbols.count; index += 1)
 	{
-		free(object->symbols.data[index].name);
+		xfree(object->symbols.data[index].name);
 	}
-	free(object->symbols.data);
+	xfree(object->symbols.data);
 	for (index = 0; index < COFF_SECTION_COUNT; index += 1)
 	{
 		sb_free(&object->sections[index]);
-		free(object->relocations[index].data);
+		xfree(object->relocations[index].data);
 	}
 	coff_init(object);
 }

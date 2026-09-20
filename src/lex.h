@@ -139,6 +139,11 @@ typedef struct
 	int enable_defer;
 } LangOptions;
 
+/* Bounds recursive parsing and later walks of nested syntax or expressions.
+   Also limits preprocessor conditionals and macro argument expansion.
+   256, as clang's default -fbracket-depth. */
+#define DDC_MAX_NESTING 256
+
 /* Integer literal width as written, before the usual conversions. */
 typedef enum
 {

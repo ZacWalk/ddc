@@ -1,180 +1,100 @@
-# Working on ddc
+# ddc
 
-ddc is an optimising C compiler: [README.md](README.md) says what it is and how
-to build, run and test it, and [docs/](docs/) holds one document per subject.
+ddc is an optimising C compiler written in C11. It builds Windows x86-64 programs on Windows, through MASM or its own
+COFF writer and MSVC's linker, and 16-bit DOS programs on Windows, Linux and macOS through the library `ddc::core`,
+which libdos links into demu. The workspace's shared rules are in [dd's docs](../dd/README.md); this file holds what is
+particular to ddc.
 
-```powershell
-.\dd.ps1 build          # Debug and Release (./dd build on Linux/macOS)
-.\dd.ps1 test -L ddc    # run CTest suites in Debug and Release
+## Commands
+
+Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./dd <command>` on Linux and macOS.
+
+| Task | Command |
+| --- | --- |
+| Build Debug and Release | `.\dd.ps1 build` (`debug`, `release` for one) |
+| Test, headless | `.\dd.ps1 test-debug` (`test-release`, `test` for both) |
+| One CTest test | `.\dd.ps1 test-debug -R ddc_unit`: arguments after a test command go to `ctest` |
+| Some Windows or DOS programs, a strict C11 build, the benchmarks | below |
+| Sanitizers | `.\dd.ps1 asan` (ASan; GCC adds UBSan) |
+| Format | `.\dd.ps1 fmt` |
+| Run the compiler | `.\dd.ps1 run <ddc arguments>` (builds Release first) |
+| Open the folder in Visual Studio | `.\dd.ps1 vs` |
+| MSVC environment in this shell | `.\dd.ps1 env` |
+
+```sh
+# The strict C11 build CI runs with GCC and Clang.
+cmake -S . -B build/pedantic -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDDC_PEDANTIC=ON
+cmake --build build/pedantic && ctest --test-dir build/pedantic --output-on-failure
 ```
 
-## Where things are decided
+List Windows unit cases with `.\build\x64-windows\debug\bin\ddc_unit_tests.exe --list`; to run one, pass
+`ddc.expression_depth` in place of `--list`. The DOS run tests need `demu` from `..\libdos\exe`; without it they skip
+unless `-DDDC_REQUIRE_DEMU=ON`. The Windows back-end execution tests need MSVC and PowerShell.
 
-**Each fact has exactly one owner — link to it rather than restating it, here or
-in code comments.** If two documents disagree, the owner wins. Update the owner
-in the commit that changes what it describes.
+## Layout
 
-| Document | Sole authority for |
+- [The pipeline](docs/design.md#the-parts) maps `src/`; the build's `generated/ddc_config.h` records MSVC tool paths.
+- `tests/exec/` and `tests/dos/`: programs pass by exiting zero. `NAME.expected` is stdout, `NAME.flags` extra
+  arguments, and DOS's `NAME.sources` extra translation units, one per line. `tests/coff/` and `tests/ir/` link to MSVC.
+- `docs/diagnostic-codes.md` is data as well as a document: `tests/check_diagnostic_registry.cmake` parses its rows.
+
+## Rules
+
+- **IR identity:** use integer instruction ids, not pointers; only effectful instructions are pinned (`ir_inst_is_pure`).
+- **Diagnostics:** report provably reachable faults at every `-O` in source order through `Diagnostics`; the registry
+  test requires every code in [docs/diagnostic-codes.md](docs/diagnostic-codes.md).
+- **Library:** callers serialise because the compiler has process-wide state; `ddc_dos_compile` returns one packed block.
+- **Allocation:** `alloc-sites` is not enabled: `util.c` owns the compiler's CRT heap and scoped OOM recovery, while
+  `driver.c` and `main.c` also own CLI buffers. The check would first need to separate or fence those call sites.
+- **dd's headers:** change them in dd first ([dd-h.md](../dd/docs/dd-h.md#changing-it)).
+- **Conformance:** document only tested support; `defer` is an extension (`-fdefer`), never C23.
+
+### The source subset
+
+ddc does not compile its own source, but `src/` keeps to what it could ([why](docs/bootstrap.md)):
+
+- No VLAs, `_Generic`, compound literals, designated initialisers or bit-fields.
+- Macros are simple object-like and function-like ones: no variadic macros, no `#` or `##`.
+- No new structure passed or returned by value. ddc does not compile them, and the ones in `src/` (`Token` in `lex.c`
+  and `pp.c`, `DiagSpan` from `diag_span`, `Loc` in `x64.c`, `X64Memory` in `x64.c` and `x64_encode.c`) keep ddc from
+  compiling itself.
+- A feature ddc gains is used in `tests/exec`, never in `src/`; keep this section and
+  [docs/bootstrap.md](docs/bootstrap.md) in sync.
+
+## Boundaries
+
+- **Always:** add a program to `tests/exec` or `tests/dos` with a backend or optimiser change; register a new code.
+- **Ask first:** changing `include/ddc.h`, a published diagnostic code, the C11 floor or the source subset, the
+  command-line options, or the pinned libdos in `.github/workflows/ci.yml`.
+- **Never:** reformat the programs `.clang-format-ignore` lists, whose lines and columns the tests check; edit them by
+  hand.
+- **Never:** quote a benchmark ratio from one run or another machine; run `bench/run_bench.ps1` under
+  [the methodology](docs/performance.md#methodology).
+- **Never:** let `--direct-coff` fall back to MASM; report a `ddc.coff.*` error.
+
+## Before finishing
+
+1. Build: `.\dd.ps1 build`, with no warnings (MSVC builds at `/W4 /WX`).
+2. Test what the change touches, `.\dd.ps1 test-debug -R <name>`; then `.\dd.ps1 test`.
+3. Run `.\dd.ps1 asan` and `.\dd.ps1 fmt`.
+4. For a change to `src/`, the strict C11 build on Linux or macOS; for the DOS target or the library, the DOS run tests
+   with demu, and libdos's `.\dd.ps1 test`.
+5. Report the commands you ran, what failed, and the platforms and suites you did not check (demu, MSVC, the strict
+   build).
+
+## Documents
+
+| Read | When |
 | --- | --- |
-| [docs/c23-conformance.md](docs/c23-conformance.md) | **What ddc supports and what it does not**, `defer`, the scope of the C23 work |
-| [docs/design.md](docs/design.md) | Pipeline, IR and the backends |
-| [docs/optimisation.md](docs/optimisation.md) | Optimisation strategies, pass ordering, equality saturation and vectorisation |
-| [docs/dos.md](docs/dos.md) | The DOS target: what it adds, changes and refuses, its data model, calling convention, runtime and the library interface in `include/ddc.h` |
-| [docs/diagnostics.md](docs/diagnostics.md) | Diagnostic model, output formats, the rules a diagnostic satisfies |
-| [docs/diagnostic-codes.md](docs/diagnostic-codes.md) | The code and warning-group registry |
-| [docs/runtime-headers.md](docs/runtime-headers.md) | Headers and the C runtime ddc links against |
-| [docs/bootstrap.md](docs/bootstrap.md) | Self-hosting rules and the rationale for the source subset |
-| [docs/performance.md](docs/performance.md) | Benchmark target, methodology and analysis |
-| [docs/strategy.md](docs/strategy.md) | Goals, positioning, differentiation, non-goals |
-| [README.md](README.md) | The public summary, usage and **measured benchmark numbers** |
-| This file | How to work here; the source subset rules |
-
-## Honesty rules
-
-The conformance and performance claims are the project's credibility, and easy
-to erode by accident:
-
-- **A document claims support only for what has tests**, not for what merely
-  parses.
-- **Documents describe ddc as it is.** A gap is a present fact ("bit-fields are
-  not supported", with its `ddc.limit.*` code), never an intention; plans,
-  orderings and history stay out.
-- **Only [README.md](README.md) reports measured numbers.**
-  [docs/performance.md](docs/performance.md) owns the target and methodology and
-  links to the figures.
-- Never compare a benchmark ratio with numbers from another machine or session.
-- `__STDC_VERSION__` advances only when the feature set justifies it.
-- `defer` is [N3199](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n3199.htm),
-  a C2y TS — not C23. Keep the two claims separate.
-
-## The source subset
-
-**This section is the operative rule; [docs/bootstrap.md](docs/bootstrap.md)
-holds the rationale.** ddc is meant to compile itself, so its own source keeps
-to a conservative subset, deliberately narrower than the language ddc accepts.
-
-> **The stage-0 pin: ddc's own source may only use language features supported
-> by the previous released ddc.**
-
-A new language feature is exercised by `tests/exec`, never by the compiler's
-source. Forbidden in `src/`:
-
-- VLAs
-- `_Generic`
-- Compound literals
-- Designated initialisers
-- Bit-fields
-- Aggregates passed or returned by value
-- Anything beyond simple object-like and function-like macros
-
-VLAs, bit-fields and aggregates passed or returned by value are ddc's own gaps
-([not supported](docs/c23-conformance.md#not-supported)) rather than taste;
-each lifts only through the stage-0 pin, never opportunistically.
-
-**Standard version.** The bootstrap floor is C11, enforced by `CMakeLists.txt`'s
-`CMAKE_C_STANDARD 11` with `CMAKE_C_EXTENSIONS OFF`. Never raise it to gain a
-language feature: raising the floor is a deliberate decision, recorded in
-[docs/bootstrap.md](docs/bootstrap.md).
-
-## The build system
-
-- `dd` (POSIX `/bin/sh` on Linux/macOS) and `dd.ps1` (Windows PowerShell 5.1 /
-  PowerShell 7+) are small repo-owned wrappers over `CMakePresets.json`, `cmake`
-  and `ctest`. Pure-CMake dependency helpers live in `cmake/dependencies.cmake`
-  (ddc has no external dependencies in `cmake/dd-dependencies.json`).
-- `.\dd.ps1 run ARGS` (or `./dd run ARGS`) builds Release and runs `ddc`.
-
-## Project specifics
-
-- ddc builds with MSVC on Windows, and with GCC or Clang for the strict C11
-  check, but compiles Windows programs only on Windows. `CMakeLists.txt` finds
-  `ml64.exe` and `link.exe` beside the configured `cl.exe` and bakes their paths
-  and the library search paths into the configuration header generated from
-  [`src/ddc_config.h.in`](src/ddc_config.h.in), which the driver uses to
-  assemble and link. Tests that assemble, link or run Windows programs are
-  registered only with MSVC.
-- The DOS target needs no external tool and compiles and links on any host. Its
-  library, `ddc::core` with [include/ddc.h](include/ddc.h), is built for other
-  projects through `add_subdirectory` or `FetchContent`, where ddc adds no tests
-  and sets neither output directories nor the MSVC runtime
-  ([docs/dos.md](docs/dos.md)).
-- Write `src/` in [the source subset](#the-source-subset).
-- Format with `dd fmt`: clang-format over `include`, `src` and `tests` only,
-  found only on PATH (Visual Studio installs one in `VC\Tools\Llvm\x64\bin`).
-  `.clang-format` sets the style: tabs, Allman braces, 120 columns.
-  `.clang-format-ignore` lists the programs the tests and benchmarks compile,
-  which are never reformatted.
-- Keep every build warning-free: MSVC compiles all targets at `/W4`, and the
-  strict GCC and Clang build is in
-  [docs/bootstrap.md](docs/bootstrap.md#enforcement). Keep the bug-finding and
-  performance checks `.clang-tidy` selects clean too.
-- A language feature usually touches `lex.c`, `parse.c`, `lower.c` and `x64.c`,
-  in that order, and `i86.c` when it brings a new IR operation; statement-level
-  sugar such as `defer` touches only `parse.c` and `lower.c`. An optimisation
-  usually touches only `opt.c`. The preprocessor, `pp.c`, sits between `lex.c`
-  and `parse.c` and works on tokens, so a language feature rarely changes it.
-- IR instructions are integer ids, not pointers. Pure and effectful
-  instructions are separated; only effectful ones are pinned
-  ([docs/design.md](docs/design.md#pipeline)).
-
-## Adding a diagnostic
-
-1. **Give it a stable code** (for example `ddc.type.invalid-shift-operand`) and,
-   for a warning, a group. The code is a required parameter of `diag_error` and
-   `diag_warning`, so an uncoded diagnostic will not compile. Codes are
-   permanent once published; message text may be reworded.
-2. **Register it** with a row of its own in
-   [docs/diagnostic-codes.md](docs/diagnostic-codes.md); the
-   `ddc_diagnostic_registry` CTest check fails on any code in `src/` without
-   one. A consumer holding only the code must be able to find out what the rule
-   is and how to fix it.
-3. **Prove it.** Beyond classic warnings, report only a fault that is
-   demonstrably reachable; heuristic checks go in an opt-in group, off by
-   default ([why](docs/diagnostics.md#1-proofs-not-suspicions)).
-4. **Keep it `-O`-independent.** Analysis derived from the e-graph runs on its
-   own fixed budget, so `-O0` and `-O2` report the same set
-   ([why](docs/diagnostics.md#2-diagnostics-must-not-vary-with--o)).
-5. **Keep output deterministic.** Report through `Diagnostics`, which renders in
-   position order with emission order breaking ties
-   ([docs/diagnostics.md](docs/diagnostics.md#4-deterministic-ordering)).
-
-## Testing
-
-- `tests/unit` holds checks below the level of a whole program: every stage,
-  including the e-graph, in `unit_tests.c`; preprocessing directives in
-  `pp_directive_tests.c`; standard-mode parsing in `conformance_tests.c`;
-  object serialisation and instruction bytes in `coff_tests.c` and
-  `x64_encode_tests.c`; and the DOS target's instruction bytes, branch layout,
-  data model and library interface in `dos_tests.c`.
-- `tests/exec/*.c` are compiled, linked and run, and pass by exiting zero. An
-  optional `NAME.expected` also compares stdout, and an optional `NAME.flags`
-  (one argument per line) selects a non-default dialect such as `-fdefer`.
-  Every program is built at `-O0`, `-O2` and `-O3` and the runs compared: the
-  main defence against optimiser bugs. Backend or optimiser work should add a
-  program here.
-- Exec programs may `#include` files; a quoted path resolves relative to the
-  including file. ddc supplies no C library headers
-  ([docs/runtime-headers.md](docs/runtime-headers.md)), so programs declare the
-  CRT functions they call, such as `printf`.
-- `tests/link` and `tests/run_link_tests.ps1` cover the driver: several inputs,
-  object inputs, options applied to every input, and failure handling.
-- `tests/coff`, `tests/ir` and their runners link ddc's objects to MSVC-built
-  harnesses that check relocations, the ABI and Windows unwinding. Unsupported
-  direct-backend constructs must fail explicitly, never fall back to MASM.
-- `tests/dos/*.c` are self-checking DOS programs
-  ([docs/dos.md](docs/dos.md#tests)), built by `tests/run_dos_tests.cmake`. One
-  passes when it exits zero and prints `NAME.expected`, or `ok` without one;
-  `NAME.sources` lists further units to link and `NAME.flags` further
-  arguments. The `arith*.c` and `conversions.c` programs spell out every
-  expected value, worked out under the DOS data model. A change to `i86.c`
-  should come with a program here.
-- `bench/run_bench.ps1` compares ddc with `cl /O2` on `bench/*.c`. Use it,
-  under the measurement rules in
-  [docs/performance.md](docs/performance.md#methodology), to justify
-  optimisation work rather than guessing; single-run numbers are not evidence.
-
-## AI tools
-
-The optional project-local MCP server is configured in `.vscode/mcp.json` and
-runs on PowerShell 7.4+ with no external packages. Add `--allow-execution` to
-its arguments only after the user authorises running project code.
+| [docs/design.md](docs/design.md) | before changing how the stages, the IR or the backends fit together |
+| [docs/optimisation.md](docs/optimisation.md) | before changing `opt.c`, `egraph.c` or the backends' code selection |
+| [docs/dos.md](docs/dos.md) | before changing the DOS target, its runtime or `include/ddc.h` |
+| [docs/diagnostics.md](docs/diagnostics.md) | before adding or changing a diagnostic or a fix |
+| [docs/diagnostic-codes.md](docs/diagnostic-codes.md) | to find or register a code or a warning group |
+| [docs/c23-conformance.md](docs/c23-conformance.md) | before claiming or adding a language feature |
+| [docs/runtime-headers.md](docs/runtime-headers.md) | before touching includes, the CRT or the link step |
+| [docs/bootstrap.md](docs/bootstrap.md) | before widening the source subset or the C11 floor |
+| [docs/performance.md](docs/performance.md) | before measuring or claiming a speed-up |
+| [docs/strategy.md](docs/strategy.md) | before adding a feature that changes what ddc is for |
+| [../dd/docs/memory.md](../dd/docs/memory.md) | before changing how the library allocates or returns results |
+| [../dd/docs/build.md](../dd/docs/build.md) | for the wrappers, presets and formatting the workspace shares |

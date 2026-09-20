@@ -70,6 +70,11 @@ typedef struct
 	   enum definition: the ';' after the definition was missing, has been
 	   reported, and the declaration ends there. */
 	int declaration_ended;
+	/* How deeply the source nests at the cursor, held to DDC_MAX_NESTING. */
+	int nesting;
+	/* Set when the source nested past the limit: the parser has moved to the
+	   end of the input, and nothing may move it back. */
+	int stopped;
 	LangOptions options;
 } Parser;
 
@@ -187,6 +192,30 @@ static int accept_declaration_end(Parser* parser)
 		return 1;
 	}
 	return accept(parser, T_SEMI);
+}
+
+/* Leave the cursor at EOF so all the open constructs unwind. */
+static void stop_at_nesting_limit(Parser* parser, int offset)
+{
+	if (!parser->stopped)
+	{
+		diag_fatal(parser->diagnostics, "ddc.limit.nesting-depth", offset,
+		           "this nests more than %d levels deep, which is ddc's limit", DDC_MAX_NESTING);
+		parser->stopped = 1;
+	}
+	parser->pos = parser->tokens->count - 1;
+}
+
+/* Each call is paired with nest_leave, including on a stopped parser. */
+static void nest_enter(Parser* parser, int offset)
+{
+	parser->nesting += 1;
+	if (parser->nesting > DDC_MAX_NESTING) stop_at_nesting_limit(parser, offset);
+}
+
+static void nest_leave(Parser* parser)
+{
+	parser->nesting -= 1;
 }
 
 /* ------------------------------------------------------------------ scopes */
@@ -331,10 +360,20 @@ static Node* new_error_node(Parser* parser, int offset)
 	return node;
 }
 
+/* Parsing a flat chain need not recurse, but evaluating or lowering its tree
+   does. Check the constructed tree independently of the syntax nesting. */
+static void note_expression_child(Parser* parser, Node* node, const Node* child)
+{
+	if (child == NULL || child->expression_depth < node->expression_depth) return;
+	node->expression_depth = child->expression_depth + 1;
+	if (node->expression_depth > DDC_MAX_NESTING) stop_at_nesting_limit(parser, node->offset);
+}
+
 static Node* new_unary(Parser* parser, NodeKind kind, Node* operand, int offset)
 {
 	Node* node = new_node(parser, kind, offset);
 	node->lhs = operand;
+	note_expression_child(parser, node, operand);
 	return node;
 }
 
@@ -343,6 +382,8 @@ static Node* new_binary(Parser* parser, NodeKind kind, Node* left, Node* right, 
 	Node* node = new_node(parser, kind, offset);
 	node->lhs = left;
 	node->rhs = right;
+	note_expression_child(parser, node, left);
+	note_expression_child(parser, node, right);
 	return node;
 }
 
@@ -362,8 +403,7 @@ static Node* new_cast(Parser* parser, Node* operand, Type* target)
 {
 	Node* node;
 	if (operand == NULL || operand->type == NULL) return operand;
-	node = new_node(parser, ND_CAST, operand->offset);
-	node->lhs = operand;
+	node = new_unary(parser, ND_CAST, operand, operand->offset);
 	node->type = target;
 	return fold_floating_cast(parser, node);
 }
@@ -510,6 +550,18 @@ static Node* to_condition(Parser* parser, Node* node)
 	return node;
 }
 
+static Type* qualify(Parser* parser, Type* type, int is_const, int is_volatile)
+{
+	Type* element = type->base;
+	if (type->kind == TY_ARRAY) element = qualify(parser, element, is_const, is_volatile);
+	if ((!is_const || type->is_const) && (!is_volatile || type->is_volatile) && element == type->base) return type;
+	type = type_clone(parser->arena, type);
+	if (is_const) type->is_const = 1;
+	if (is_volatile) type->is_volatile = 1;
+	type->base = element;
+	return type;
+}
+
 static int is_lvalue(Node* node)
 {
 	if (node == NULL) return 0;
@@ -517,16 +569,31 @@ static int is_lvalue(Node* node)
 	{
 	case ND_VAR: return node->var == NULL || node->var->kind != OBJ_FUNCTION;
 	case ND_DEREF: return 1;
-	case ND_MEMBER: return 1;
+	case ND_MEMBER: return is_lvalue(node->lhs);
 	case ND_COMPOUND_LITERAL: return 1;
 	default: return 0;
 	}
 }
 
+static int contains_const(const Type* type)
+{
+	const Member* member;
+	if (type->is_const) return 1;
+	if (type->kind == TY_ARRAY) return contains_const(type->base);
+	if (!type_is_record(type)) return 0;
+	for (member = type->members; member != NULL; member = member->next)
+	{
+		if (contains_const(member->type)) return 1;
+	}
+	return 0;
+}
+
 static void require_lvalue(Parser* parser, Node* node, const char* what)
 {
 	if (node != NULL && node->is_error) return;
-	if (!is_lvalue(node))
+	if (node == NULL || !is_lvalue(node) || node->type == NULL || !node->type->is_complete ||
+	    node->type->kind == TY_VOID || node->type->kind == TY_ARRAY || node->type->kind == TY_FUNC ||
+	    contains_const(node->type))
 	{
 		diag_error(parser->diagnostics, "ddc.type.not-assignable", node != NULL ? node->offset : -1,
 		           "%s requires a modifiable lvalue", what);
@@ -1086,12 +1153,14 @@ static void parse_alignment_specifier(Parser* parser, Storage* storage)
 	int limit = target_model()->max_align;
 	long long requested = 0;
 	advance(parser);
-	if (!accept(parser, T_LPAREN))
+	if (!at(parser, T_LPAREN))
 	{
 		diag_error(parser->diagnostics, "ddc.parse.expected-token", peek(parser)->offset,
 		           "expected '(' after 'alignas'");
 		return;
 	}
+	nest_enter(parser, peek(parser)->offset);
+	advance(parser);
 	if (is_typename(parser, 0))
 	{
 		Type* type = parse_type_name(parser);
@@ -1102,6 +1171,7 @@ static void parse_alignment_specifier(Parser* parser, Storage* storage)
 		requested = parse_const_expression(parser);
 	}
 	expect(parser, T_RPAREN);
+	nest_leave(parser);
 	/* alignas(0) is required to have no effect at all. */
 	if (requested == 0) return;
 	if (requested < 0 || (requested & (requested - 1)) != 0)
@@ -1239,6 +1309,7 @@ static Type* parse_struct_or_union(Parser* parser, TypeKind kind)
 		           "expected a tag or '{' after '%s'", kind == TY_STRUCT ? "struct" : "union");
 		return type;
 	}
+	nest_enter(parser, peek(parser)->offset);
 	expect(parser, T_LBRACE);
 	{
 		Member* tail = NULL;
@@ -1309,7 +1380,7 @@ static Type* parse_struct_or_union(Parser* parser, TypeKind kind)
 				if (accept(parser, T_COLON))
 				{
 					diag_error(parser->diagnostics, "ddc.limit.bit-fields", name_offset,
-					           "bit-fields are not supported yet");
+					           "bit-fields are not supported");
 					parse_const_expression(parser);
 				}
 				member->type = member_type;
@@ -1348,6 +1419,7 @@ static Type* parse_struct_or_union(Parser* parser, TypeKind kind)
 		}
 		expect(parser, T_RBRACE);
 	}
+	nest_leave(parser);
 	type_finish_record(type);
 	if (type->member_count == 0)
 	{
@@ -1392,9 +1464,12 @@ static Type* parse_enum(Parser* parser)
 	if (at_attribute_start(parser)) parse_attribute_specifiers(parser, NULL);
 	if (at(parser, T_IDENT)) tag = advance(parser)->text;
 	/* C23 allows a fixed underlying type: `enum E : unsigned char { ... }`. */
-	if (accept(parser, T_COLON))
+	if (at(parser, T_COLON))
 	{
+		nest_enter(parser, peek(parser)->offset);
+		advance(parser);
 		fixed = parse_type_name(parser);
+		nest_leave(parser);
 		if (fixed != NULL && !type_is_integer(fixed))
 		{
 			diag_error(parser->diagnostics, "ddc.sema.enum-underlying-type", peek(parser)->offset,
@@ -1449,6 +1524,7 @@ static Type* parse_enum(Parser* parser)
 		expect_with_fix(parser, T_LBRACE, 0);
 		return type;
 	}
+	nest_enter(parser, peek(parser)->offset);
 	expect(parser, T_LBRACE);
 	{
 		long long next_value = 0;
@@ -1550,6 +1626,7 @@ static Type* parse_enum(Parser* parser)
 			expect(parser, T_RBRACE);
 		}
 	}
+	nest_leave(parser);
 	type->is_complete = 1;
 	return type;
 }
@@ -1771,7 +1848,7 @@ static Type* parse_declspec(Parser* parser, Storage* storage)
 		if (kind == T_KW_THREAD_LOCAL)
 		{
 			diag_error(parser->diagnostics, "ddc.limit.thread-local", peek(parser)->offset,
-			           "thread-local storage is not supported yet");
+			           "thread-local storage is not supported");
 			advance(parser);
 			saw_any = 1;
 			continue;
@@ -1789,6 +1866,7 @@ static Type* parse_declspec(Parser* parser, Storage* storage)
 			Type* result;
 			if (named != NULL) break;
 			advance(parser);
+			nest_enter(parser, peek(parser)->offset);
 			expect(parser, T_LPAREN);
 			if (is_typename(parser, 0))
 			{
@@ -1802,6 +1880,7 @@ static Type* parse_declspec(Parser* parser, Storage* storage)
 				result = operand != NULL ? operand->type : type_int();
 			}
 			expect(parser, T_RPAREN);
+			nest_leave(parser);
 			if (result == NULL) result = type_int();
 			if (unqualified && (result->is_const || result->is_volatile))
 			{
@@ -1951,14 +2030,7 @@ done:
 
 	if (named != NULL)
 	{
-		if (is_const || is_volatile)
-		{
-			Type* qualified = type_clone(parser->arena, named);
-			qualified->is_const = (unsigned char)is_const;
-			qualified->is_volatile = (unsigned char)is_volatile;
-			return qualified;
-		}
-		return named;
+		return qualify(parser, named, is_const, is_volatile);
 	}
 
 	{
@@ -1999,14 +2071,7 @@ done:
 		{
 			result = unsigned_count ? type_uint() : type_int();
 		}
-		if (is_const || is_volatile)
-		{
-			Type* qualified = type_clone(parser->arena, result);
-			qualified->is_const = (unsigned char)is_const;
-			qualified->is_volatile = (unsigned char)is_volatile;
-			return qualified;
-		}
-		return result;
+		return qualify(parser, result, is_const, is_volatile);
 	}
 }
 
@@ -2102,27 +2167,83 @@ static Type* parse_function_params(Parser* parser, Type* return_type)
 	return function;
 }
 
+/* One array dimension of a declarator, linked from the last one read to the
+   first, so that the type can be built from the innermost outwards. */
+typedef struct ArrayDimension
+{
+	long long length;
+	struct ArrayDimension* outer;
+} ArrayDimension;
+
 static Type* parse_type_suffix(Parser* parser, Type* base)
 {
-	if (accept(parser, T_LPAREN))
+	if (at(parser, T_LPAREN))
 	{
-		Type* function = parse_function_params(parser, base);
+		Type* function;
+		nest_enter(parser, peek(parser)->offset);
+		advance(parser);
+		function = parse_function_params(parser, base);
 		if (at_attribute_start(parser)) parse_attribute_specifiers(parser, NULL);
+		nest_leave(parser);
 		return function;
 	}
-	if (accept(parser, T_LBRACKET))
+	if (at(parser, T_LBRACKET))
 	{
-		long long length = -1;
-		if (!at(parser, T_RBRACKET)) length = parse_const_expression(parser);
-		expect(parser, T_RBRACKET);
-		if (at_attribute_start(parser)) parse_attribute_specifiers(parser, NULL);
+		/* Each dimension's element is the array the later ones make, so the
+		   dimensions are read in a loop and the type is built from the last. */
+		ArrayDimension* inner = NULL;
+		while (at(parser, T_LBRACKET))
+		{
+			ArrayDimension* dimension = (ArrayDimension*)arena_alloc(parser->arena, sizeof(ArrayDimension));
+			dimension->length = -1;
+			dimension->outer = inner;
+			advance(parser);
+			if (!at(parser, T_RBRACKET)) dimension->length = parse_const_expression(parser);
+			expect(parser, T_RBRACKET);
+			if (at_attribute_start(parser)) parse_attribute_specifiers(parser, NULL);
+			inner = dimension;
+		}
 		base = parse_type_suffix(parser, base);
-		return type_array_of(parser->arena, base, length);
+		for (; inner != NULL; inner = inner->outer)
+		{
+			base = type_array_of(parser->arena, base, inner->length);
+		}
+		return base;
 	}
 	return base;
 }
 
-static Type placeholder_type;
+/* The index after the ')' that closes the '(' at `open`, or -1 when the
+   declaration ends first: at a ';' or an unmatched '}' outside braces, or at
+   the end of the input. */
+static int find_closing_paren(Parser* parser, int open)
+{
+	int parens = 0;
+	int braces = 0;
+	int index;
+	for (index = open; index < parser->tokens->count; ++index)
+	{
+		switch (parser->tokens->tokens[index].kind)
+		{
+		case T_LPAREN: parens += 1; break;
+		case T_RPAREN:
+			parens -= 1;
+			if (parens == 0) return index + 1;
+			break;
+		case T_LBRACE: braces += 1; break;
+		case T_RBRACE:
+			if (braces == 0) return -1;
+			braces -= 1;
+			break;
+		case T_SEMI:
+			if (braces == 0) return -1;
+			break;
+		case T_EOF: return -1;
+		default: break;
+		}
+	}
+	return -1;
+}
 
 static Type* parse_declarator(Parser* parser, Type* base, const char** name, int* name_offset, Storage* attributes)
 {
@@ -2130,19 +2251,35 @@ static Type* parse_declarator(Parser* parser, Type* base, const char** name, int
 
 	if (at(parser, T_LPAREN))
 	{
-		int start = parser->pos;
-		int after_inner;
-		advance(parser);
-		placeholder_type.kind = TY_INT;
-		placeholder_type.size = 4;
-		placeholder_type.align = 4;
-		parse_declarator(parser, &placeholder_type, name, name_offset, attributes);
-		expect(parser, T_RPAREN);
-		base = parse_type_suffix(parser, base);
-		after_inner = parser->pos;
-		parser->pos = start + 1;
-		base = parse_declarator(parser, base, name, name_offset, attributes);
-		parser->pos = after_inner;
+		/* In `( inner ) suffix` the suffix applies to the base first, so it is
+		   parsed before the inner declarator, which is then parsed once. Once
+		   the parser has stopped it stays at the end of the input. */
+		int open = parser->pos;
+		int close;
+		nest_enter(parser, peek(parser)->offset);
+		close = parser->stopped ? -1 : find_closing_paren(parser, open);
+		if (close >= 0)
+		{
+			int after_suffix;
+			parser->pos = close;
+			base = parse_type_suffix(parser, base);
+			after_suffix = parser->pos;
+			if (!parser->stopped)
+			{
+				parser->pos = open + 1;
+				base = parse_declarator(parser, base, name, name_offset, attributes);
+				expect(parser, T_RPAREN);
+				if (!parser->stopped) parser->pos = after_suffix;
+			}
+		}
+		else
+		{
+			advance(parser);
+			base = parse_declarator(parser, base, name, name_offset, attributes);
+			expect(parser, T_RPAREN);
+			base = parse_type_suffix(parser, base);
+		}
+		nest_leave(parser);
 		return base;
 	}
 
@@ -2339,7 +2476,8 @@ static void fill_elided(Parser* parser, Type* type, int offset, Node* first, Ini
 		append_init(head, tail, new_init(parser, offset, type, value));
 		return;
 	}
-	for (;;)
+	nest_enter(parser, value != NULL ? value->offset : peek(parser)->offset);
+	while (!parser->stopped)
 	{
 		Type* sub_type;
 		int sub_offset;
@@ -2364,7 +2502,7 @@ static void fill_elided(Parser* parser, Type* type, int offset, Node* first, Ini
 				TokenKind next = peek_ahead(parser, 1)->kind;
 				if (!at(parser, T_COMMA) || next == T_RBRACE || next == T_DOT || next == T_LBRACKET)
 				{
-					return;
+					goto done;
 				}
 				advance(parser);
 			}
@@ -2394,13 +2532,15 @@ static void fill_elided(Parser* parser, Type* type, int offset, Node* first, Ini
 		}
 		value = NULL;
 	}
-	if (value != NULL || !started)
+	if (!parser->stopped && (value != NULL || !started))
 	{
 		diag_error(parser->diagnostics, "ddc.sema.excess-initialisers",
 		           value != NULL ? value->offset : peek(parser)->offset, "'%s' has no element for this initialiser",
 		           describe(parser, type));
 		if (value == NULL) parse_assignment(parser);
 	}
+done:
+	nest_leave(parser);
 }
 
 /* Ends a braced initialiser list at its '}'. Anything else left before it is
@@ -2480,6 +2620,7 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 	if (at(parser, T_LBRACE))
 	{
 		int index = 0;
+		nest_enter(parser, peek(parser)->offset);
 		advance(parser);
 		/* C23 empty initializer. Aggregates are already zeroed (memset for
 		   memory locals, a zeroed arena image for globals), but a scalar kept
@@ -2498,6 +2639,7 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 				type->size = 0;
 				type->is_complete = 1;
 			}
+			nest_leave(parser);
 			return;
 		}
 		if (type->kind == TY_ARRAY)
@@ -2603,6 +2745,7 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 				expect(parser, T_RBRACE);
 			}
 		}
+		nest_leave(parser);
 		return;
 	}
 
@@ -2805,8 +2948,11 @@ static Node* parse_primary(Parser* parser)
 
 	if (accept(parser, T_LPAREN))
 	{
-		Node* inner = parse_expression(parser);
+		Node* inner;
+		nest_enter(parser, token->offset);
+		inner = parse_expression(parser);
 		expect(parser, T_RPAREN);
+		nest_leave(parser);
 		return inner;
 	}
 	if (at(parser, T_INT_LIT))
@@ -2895,6 +3041,7 @@ static Node* parse_primary(Parser* parser)
 		int matched = 0;
 		int saw_default = 0;
 		advance(parser);
+		nest_enter(parser, peek(parser)->offset);
 		expect(parser, T_LPAREN);
 		{
 			Node* controlling_expr = decay(parser, parse_assignment(parser));
@@ -2944,6 +3091,7 @@ static Node* parse_primary(Parser* parser)
 			if (!accept(parser, T_COMMA)) break;
 		}
 		expect(parser, T_RPAREN);
+		nest_leave(parser);
 		if (selected == NULL) selected = fallback;
 		if (selected == NULL)
 		{
@@ -2955,9 +3103,7 @@ static Node* parse_primary(Parser* parser)
 	}
 	if (at(parser, T_KW_NULLPTR))
 	{
-		/* A null pointer constant. ddc gives it type `void *` rather than a
-		   distinct nullptr_t: without _Generic nothing can observe the
-		   difference, and every conversion and comparison behaves the same. */
+		/* ddc represents nullptr as a void-pointer constant, not a distinct nullptr_t. */
 		Node* node = new_number(parser, 0, type_pointer_to(parser->arena, type_void()), token->offset);
 		advance(parser);
 		return node;
@@ -2973,26 +3119,31 @@ static Node* parse_primary(Parser* parser)
 		int offset = token->offset;
 		Type* type;
 		advance(parser);
+		nest_enter(parser, peek(parser)->offset);
 		expect(parser, T_LPAREN);
 		type = parse_type_name(parser);
 		expect(parser, T_RPAREN);
+		nest_leave(parser);
 		return new_number(parser, type != NULL ? type->align : 1, type_size_t(), offset);
 	}
 	if (at(parser, T_KW_SIZEOF))
 	{
 		int offset = token->offset;
 		advance(parser);
+		nest_enter(parser, offset);
 		if (at(parser, T_LPAREN) && is_typename(parser, 1))
 		{
 			Type* type;
 			advance(parser);
 			type = parse_type_name(parser);
 			expect(parser, T_RPAREN);
+			nest_leave(parser);
 			return new_number(parser, type->size, type_size_t(), offset);
 		}
 		{
 			Node* operand = parse_unary(parser);
 			long long size = operand != NULL && operand->type != NULL ? operand->type->size : 0;
+			nest_leave(parser);
 			return new_number(parser, size, type_size_t(), offset);
 		}
 	}
@@ -3005,9 +3156,9 @@ static Node* parse_primary(Parser* parser)
 		{
 			return parse_args_builtin(parser);
 		}
-		/* C23 unreachable(). Provided by <stddef.h> as a macro elsewhere, but
-		   ddc has no preprocessor yet, so it is recognised directly when no
-		   declaration shadows it. */
+		/* C23 unreachable(). A macro from <stddef.h> elsewhere, but the
+		   headers ddc compiles against do not define it, so it is recognised
+		   directly when no declaration shadows it. */
 		if (entry == NULL && parser->options.standard >= LANG_C23 && strcmp(token->text, "unreachable") == 0 &&
 		    peek_ahead(parser, 1)->kind == T_LPAREN && peek_ahead(parser, 2)->kind == T_RPAREN)
 		{
@@ -3098,7 +3249,9 @@ static Node* parse_call(Parser* parser, Node* callee)
 	param = function_type->params;
 	node->lhs = callee;
 	node->type = function_type->base != NULL ? function_type->base : type_int();
+	note_expression_child(parser, node, callee);
 
+	nest_enter(parser, peek(parser)->offset);
 	expect(parser, T_LPAREN);
 	while (!at(parser, T_RPAREN) && !at(parser, T_EOF))
 	{
@@ -3132,10 +3285,12 @@ static Node* parse_call(Parser* parser, Node* callee)
 			args_tail->next = argument;
 		}
 		args_tail = argument;
+		note_expression_child(parser, node, argument);
 		index += 1;
 		if (!accept(parser, T_COMMA)) break;
 	}
 	expect(parser, T_RPAREN);
+	nest_leave(parser);
 	node->arg_count = index;
 	if (function_type->has_prototype && !function_type->is_variadic && index != function_type->param_count)
 	{
@@ -3209,11 +3364,10 @@ static Node* parse_member_access(Parser* parser, Node* base, int through_pointer
 	   access per level, so each level adds its own offset. */
 	for (;;)
 	{
-		node = new_node(parser, ND_MEMBER, offset);
-		node->lhs = base;
+		node = new_unary(parser, ND_MEMBER, base, offset);
 		node->member = member;
-		node->type = member->type;
-		if (member->name != NULL) return node;
+		node->type = qualify(parser, member->type, base->type->is_const, base->type->is_volatile);
+		if (member->name != NULL || parser->stopped) return node;
 		base = node;
 		member = type_find_member(member->type, name_token->text);
 	}
@@ -3230,9 +3384,11 @@ static Node* parse_postfix_suffixes(Parser* parser, Node* node)
 		{
 			Node* index;
 			Node* sum;
+			nest_enter(parser, offset);
 			advance(parser);
 			index = parse_expression(parser);
 			expect(parser, T_RBRACKET);
+			nest_leave(parser);
 			sum = build_add(parser, node, index, offset);
 			if (sum->type == NULL || sum->type->kind != TY_PTR)
 			{
@@ -3288,6 +3444,16 @@ static Node* parse_postfix(Parser* parser)
 	return parse_postfix_suffixes(parser, parse_primary(parser));
 }
 
+/* The operand of a unary operator or a cast at `offset`, one level deeper. */
+static Node* parse_operand(Parser* parser, int offset)
+{
+	Node* operand;
+	nest_enter(parser, offset);
+	operand = parse_cast_expression(parser);
+	nest_leave(parser);
+	return operand;
+}
+
 static Node* parse_unary(Parser* parser)
 {
 	Token* token = peek(parser);
@@ -3299,7 +3465,7 @@ static Node* parse_unary(Parser* parser)
 	{
 		Node* operand;
 		advance(parser);
-		operand = decay(parser, parse_cast_expression(parser));
+		operand = decay(parser, parse_operand(parser, offset));
 		if (operand->type != NULL && type_is_integer(operand->type))
 		{
 			operand = convert_to(parser, operand, type_promote(operand->type));
@@ -3311,7 +3477,7 @@ static Node* parse_unary(Parser* parser)
 		Node* operand;
 		Node* node;
 		advance(parser);
-		operand = decay(parser, parse_cast_expression(parser));
+		operand = decay(parser, parse_operand(parser, offset));
 		if (operand->type == NULL || !type_is_arithmetic(operand->type))
 		{
 			diag_error(parser->diagnostics, "ddc.type.invalid-negation", offset,
@@ -3328,7 +3494,7 @@ static Node* parse_unary(Parser* parser)
 		Node* operand;
 		Node* node;
 		advance(parser);
-		operand = decay(parser, parse_cast_expression(parser));
+		operand = decay(parser, parse_operand(parser, offset));
 		if (operand->type == NULL || !type_is_integer(operand->type))
 		{
 			diag_error(parser->diagnostics, "ddc.type.invalid-bitnot", offset, "'~' requires an integer operand");
@@ -3343,7 +3509,7 @@ static Node* parse_unary(Parser* parser)
 	{
 		Node* node;
 		advance(parser);
-		node = new_unary(parser, ND_NOT, to_condition(parser, parse_cast_expression(parser)), offset);
+		node = new_unary(parser, ND_NOT, to_condition(parser, parse_operand(parser, offset)), offset);
 		node->type = type_int();
 		return node;
 	}
@@ -3352,7 +3518,7 @@ static Node* parse_unary(Parser* parser)
 		Node* operand;
 		Node* node;
 		advance(parser);
-		operand = parse_cast_expression(parser);
+		operand = parse_operand(parser, offset);
 		if (operand->kind == ND_VAR && operand->type != NULL && operand->type->kind == TY_FUNC)
 		{
 			return decay(parser, operand);
@@ -3373,7 +3539,7 @@ static Node* parse_unary(Parser* parser)
 		Node* operand;
 		Node* node;
 		advance(parser);
-		operand = decay(parser, parse_cast_expression(parser));
+		operand = decay(parser, parse_operand(parser, offset));
 		if (operand->is_error) return operand;
 		if (operand->type == NULL || operand->type->kind != TY_PTR)
 		{
@@ -3392,15 +3558,16 @@ static Node* parse_unary(Parser* parser)
 		Node* target;
 		Node* node;
 		advance(parser);
+		nest_enter(parser, offset);
 		target = parse_unary(parser);
+		nest_leave(parser);
 		require_lvalue(parser, target, "'++'/'--'");
 		/* `++x` is `x += 1`: compound assignment scales a pointer operand by
 		   the element size itself, so the delta stays one element. An
 		   arithmetic operand is incremented in the promoted type and converted
 		   back, which keeps a _Bool at 0 or 1. */
-		node = new_node(parser, ND_OP_ASSIGN, offset);
+		node = new_unary(parser, ND_OP_ASSIGN, target, offset);
 		node->op = operation;
-		node->lhs = target;
 		node->rhs = new_number(parser, 1, type_ptrdiff_t(), offset);
 		node->type = target->type;
 		node->arith_type = target->type;
@@ -3419,10 +3586,13 @@ static Node* parse_cast_expression(Parser* parser)
 {
 	if (at(parser, T_LPAREN) && is_typename(parser, 1))
 	{
+		/* One level for the cast or compound literal: its type name, and its
+		   operand or initialiser list. */
 		int offset = peek(parser)->offset;
 		Type* target;
 		Node* operand;
 		Node* node;
+		nest_enter(parser, offset);
 		advance(parser);
 		target = parse_type_name(parser);
 		expect(parser, T_RPAREN);
@@ -3445,11 +3615,13 @@ static Node* parse_cast_expression(Parser* parser)
 				node = new_node(parser, ND_VAR, offset);
 				node->var = object;
 				node->type = object->type;
+				nest_leave(parser);
 				return parse_postfix_suffixes(parser, node);
 			}
 
 			{
 				Obj* object = new_local(parser, NULL, target, offset);
+				InitElem* element;
 				object->is_definition = 1;
 				object->is_compound_literal = 1;
 				parse_initializer(parser, target, 0, &elements, &elements_tail);
@@ -3458,12 +3630,17 @@ static Node* parse_cast_expression(Parser* parser)
 				node->type = object->type;
 				node->init_list = elements;
 				node->has_initializer = 1;
+				for (element = elements; element != NULL; element = element->next)
+				{
+					note_expression_child(parser, node, element->expr);
+				}
+				nest_leave(parser);
 				return parse_postfix_suffixes(parser, node);
 			}
 		}
 		operand = decay(parser, parse_cast_expression(parser));
-		node = new_node(parser, ND_CAST, offset);
-		node->lhs = operand;
+		nest_leave(parser);
+		node = new_unary(parser, ND_CAST, operand, offset);
 		node->type = target;
 		return fold_floating_cast(parser, node);
 	}
@@ -3526,6 +3703,18 @@ static Node* parse_binary_expression(Parser* parser, int minimum_precedence)
 	}
 }
 
+static int is_void_null_constant(Parser* parser, Node* node)
+{
+	const Type* base = node->type->base;
+	long long value;
+	if (base->kind != TY_VOID || base->is_const || base->is_volatile) return 0;
+	/* nullptr is represented as a number of type void*. A cast must be from
+	   an integer expression, not another pointer or a floating expression. */
+	return (node->kind == ND_NUM && node->int_value == 0) ||
+	       (node->kind == ND_CAST && type_is_integer(node->lhs->type) && eval_const(parser, node->lhs, &value) &&
+	        value == 0);
+}
+
 static Node* parse_conditional(Parser* parser)
 {
 	Node* condition = parse_binary_expression(parser, 1);
@@ -3536,9 +3725,12 @@ static Node* parse_conditional(Parser* parser)
 	advance(parser);
 	node = new_node(parser, ND_COND, offset);
 	node->cond = to_condition(parser, condition);
+	/* Each '?:' is one level, so a chain of them nests one level per operator. */
+	nest_enter(parser, offset);
 	node->then_arm = decay(parser, parse_expression(parser));
 	expect(parser, T_COLON);
 	node->else_arm = decay(parser, parse_conditional(parser));
+	nest_leave(parser);
 
 	if (node->then_arm->type != NULL && node->else_arm->type != NULL)
 	{
@@ -3555,7 +3747,22 @@ static Node* parse_conditional(Parser* parser)
 		}
 		else
 		{
-			node->type = node->then_arm->type->kind == TY_PTR ? node->then_arm->type : node->else_arm->type;
+			Type* left = node->then_arm->type;
+			Type* right = node->else_arm->type;
+			node->type = left->kind == TY_PTR ? left : right;
+			if (left->kind == TY_PTR && right->kind == TY_PTR)
+			{
+				Type* a = left->base;
+				Type* b = right->base;
+				Type* pointee = a;
+				if (is_void_null_constant(parser, node->then_arm)) pointee = b;
+				else if ((a->kind == TY_VOID || b->kind == TY_VOID) && !is_void_null_constant(parser, node->else_arm))
+				{
+					pointee = type_void();
+				}
+				pointee = qualify(parser, pointee, a->is_const || b->is_const, a->is_volatile || b->is_volatile);
+				node->type = type_pointer_to(parser->arena, pointee);
+			}
 			node->then_arm = convert_to(parser, node->then_arm, node->type);
 			node->else_arm = convert_to(parser, node->else_arm, node->type);
 		}
@@ -3564,6 +3771,9 @@ static Node* parse_conditional(Parser* parser)
 	{
 		node->type = type_int();
 	}
+	note_expression_child(parser, node, node->cond);
+	note_expression_child(parser, node, node->then_arm);
+	note_expression_child(parser, node, node->else_arm);
 	return node;
 }
 
@@ -3596,7 +3806,9 @@ static Node* parse_assignment(Parser* parser)
 		Node* value;
 		advance(parser);
 		require_lvalue(parser, left, "assignment");
+		nest_enter(parser, offset);
 		value = decay(parser, parse_assignment(parser));
+		nest_leave(parser);
 		if (left->type != NULL && type_is_record(left->type))
 		{
 			node = new_binary(parser, ND_ASSIGN, left, value, offset);
@@ -3617,13 +3829,24 @@ static Node* parse_assignment(Parser* parser)
 			Node* value;
 			advance(parser);
 			require_lvalue(parser, left, "compound assignment");
+			nest_enter(parser, offset);
 			value = decay(parser, parse_assignment(parser));
-			node = new_node(parser, ND_OP_ASSIGN, offset);
+			nest_leave(parser);
+			node = new_binary(parser, ND_OP_ASSIGN, left, value, offset);
 			node->op = operation;
-			node->lhs = left;
-			node->rhs = value;
 			node->type = left->type;
-			if (left->type != NULL && left->type->kind == TY_PTR)
+			if (operation == ND_SHL || operation == ND_SHR)
+			{
+				if (!left->is_error && !value->is_error &&
+				    (!type_is_integer(left->type) || !type_is_integer(value->type)))
+				{
+					diag_error(parser->diagnostics, "ddc.type.invalid-shift-operand", offset,
+					           "operand of shift operator is not an integer");
+					return new_error_node(parser, offset);
+				}
+				node->arith_type = type_promote(left->type);
+			}
+			else if (left->type != NULL && left->type->kind == TY_PTR)
 			{
 				node->arith_type = left->type;
 			}
@@ -4155,8 +4378,19 @@ static void check_function_control_flow(Parser* parser, Node* body)
 
 static Node* parse_secondary_block(Parser* parser)
 {
-	Node* statement = parse_statement(parser);
+	Node* statement;
 	Node* block;
+	if (at(parser, T_LBRACE))
+	{
+		/* A compound statement counts its own level. */
+		statement = parse_compound_statement(parser);
+	}
+	else
+	{
+		nest_enter(parser, peek(parser)->offset);
+		statement = parse_statement(parser);
+		nest_leave(parser);
+	}
 	if (statement->kind == ND_BLOCK) return statement;
 	block = new_node(parser, ND_BLOCK, statement->offset);
 	block->body = statement;
@@ -4167,6 +4401,7 @@ static Node* parse_compound_statement(Parser* parser)
 {
 	Node* node = new_node(parser, ND_BLOCK, peek(parser)->offset);
 	Node* tail = NULL;
+	nest_enter(parser, node->offset);
 	expect(parser, T_LBRACE);
 	scope_enter(parser);
 	while (!at(parser, T_RBRACE) && !at(parser, T_EOF))
@@ -4207,6 +4442,7 @@ static Node* parse_compound_statement(Parser* parser)
 	}
 	scope_leave(parser);
 	expect(parser, T_RBRACE);
+	nest_leave(parser);
 	return node;
 }
 
@@ -4227,8 +4463,8 @@ static long long case_value_in(const Type* type, long long value)
 }
 
 /* No two case labels of one switch may have the same value (C 6.8.4.2p3).
-   Labels register once their statement is parsed, so the later label in the
-   source may be the one seen first: the error goes to whichever comes later. */
+   Labels register as they are read; the error goes to whichever of the two
+   comes later in the source, and the note to the other. */
 static void check_duplicate_case(Parser* parser, Node* node)
 {
 	const Type* type = parser->current_switch->cond != NULL ? parser->current_switch->cond->type : NULL;
@@ -4266,19 +4502,11 @@ static void check_duplicate_case(Parser* parser, Node* node)
 	}
 }
 
-static Node* parse_statement(Parser* parser)
+/* A statement with no label or attribute before it. */
+static Node* parse_unlabeled_statement(Parser* parser)
 {
 	Token* token = peek(parser);
 	int offset = token->offset;
-
-	/* A statement may carry attributes, as in [[fallthrough]];. */
-	if (at_attribute_start(parser))
-	{
-		parse_attribute_specifiers(parser, NULL);
-		token = peek(parser);
-		offset = token->offset;
-		if (accept(parser, T_SEMI)) return new_node(parser, ND_BLOCK, offset);
-	}
 
 	switch (token->kind)
 	{
@@ -4297,14 +4525,42 @@ static Node* parse_statement(Parser* parser)
 	}
 	case T_KW_IF:
 	{
-		Node* node = new_node(parser, ND_IF, offset);
-		advance(parser);
-		expect(parser, T_LPAREN);
-		node->cond = to_condition(parser, parse_expression(parser));
-		expect(parser, T_RPAREN);
-		node->then_arm = parse_secondary_block(parser);
-		if (accept(parser, T_KW_ELSE)) node->else_arm = parse_secondary_block(parser);
-		return node;
+		/* An `else if` chain is parsed in a loop, but its else arms are
+		   nested blocks in later passes. Keep the levels open until the
+		   end of the chain, as for a series of explicit else blocks. */
+		Node* first = NULL;
+		Node* node = NULL;
+		int else_levels = 0;
+		for (;;)
+		{
+			Node* next = new_node(parser, ND_IF, peek(parser)->offset);
+			advance(parser);
+			expect(parser, T_LPAREN);
+			next->cond = to_condition(parser, parse_expression(parser));
+			expect(parser, T_RPAREN);
+			next->then_arm = parse_secondary_block(parser);
+			if (node == NULL)
+			{
+				first = next;
+			}
+			else
+			{
+				node->else_arm = new_node(parser, ND_BLOCK, next->offset);
+				node->else_arm->body = next;
+			}
+			node = next;
+			if (!accept(parser, T_KW_ELSE)) break;
+			if (!at(parser, T_KW_IF))
+			{
+				node->else_arm = parse_secondary_block(parser);
+				break;
+			}
+			nest_enter(parser, peek(parser)->offset);
+			else_levels += 1;
+			if (parser->stopped) break;
+		}
+		parser->nesting -= else_levels;
+		return first;
 	}
 	case T_KW_WHILE:
 	{
@@ -4379,62 +4635,6 @@ static Node* parse_statement(Parser* parser)
 		parser->current_switch = saved;
 		return node;
 	}
-	case T_KW_CASE:
-	{
-		Node* node = new_node(parser, ND_CASE, offset);
-		advance(parser);
-		node->int_value = parse_const_expression(parser);
-		node->case_end = node->int_value;
-		if (accept(parser, T_ELLIPSIS)) node->case_end = parse_const_expression(parser);
-		expect(parser, T_COLON);
-		node->label_id = parser->label_counter;
-		parser->label_counter += 1;
-		node->lhs = parse_statement(parser);
-		if (parser->current_switch == NULL)
-		{
-			diag_error(parser->diagnostics, "ddc.sema.case-outside-switch", offset,
-			           "'case' outside of a switch statement");
-		}
-		else
-		{
-			check_duplicate_case(parser, node);
-			node->case_next = parser->current_switch->case_next;
-			parser->current_switch->case_next = node;
-		}
-		return node;
-	}
-	case T_KW_DEFAULT:
-	{
-		Node* node = new_node(parser, ND_CASE, offset);
-		advance(parser);
-		expect(parser, T_COLON);
-		node->is_default = 1;
-		node->label_id = parser->label_counter;
-		parser->label_counter += 1;
-		node->lhs = parse_statement(parser);
-		if (parser->current_switch == NULL)
-		{
-			diag_error(parser->diagnostics, "ddc.sema.default-outside-switch", offset,
-			           "'default' outside of a switch statement");
-		}
-		else
-		{
-			Node* other = parser->current_switch->default_case;
-			if (other != NULL)
-			{
-				/* Labels register once their statement is parsed, so the later
-				   one in the source may be the one seen first. */
-				Diagnostic* diagnostic = diag_report(parser->diagnostics, DIAG_ERROR, "ddc.sema.duplicate-default",
-				                                     NULL, diag_point(other->offset > offset ? other->offset : offset),
-				                                     "a switch statement can have only one 'default' label");
-				diag_attach_note(parser->diagnostics, diagnostic,
-				                 diag_point(other->offset > offset ? offset : other->offset),
-				                 "the other 'default' is here");
-			}
-			if (other == NULL || other->offset > offset) parser->current_switch->default_case = node;
-		}
-		return node;
-	}
 	case T_KW_RETURN:
 	{
 		Node* node = new_node(parser, ND_RETURN, offset);
@@ -4490,26 +4690,6 @@ static Node* parse_statement(Parser* parser)
 	default: break;
 	}
 
-	if (at(parser, T_IDENT) && peek_ahead(parser, 1)->kind == T_COLON)
-	{
-		Node* node = new_node(parser, ND_LABEL, offset);
-		node->label = advance(parser)->text;
-		advance(parser);
-		node->label_id = parser->label_counter;
-		parser->label_counter += 1;
-		/* C23 allows a label at the end of a compound statement, with no
-		   statement following it. */
-		if (at(parser, T_RBRACE))
-		{
-			node->lhs = new_node(parser, ND_BLOCK, peek(parser)->offset);
-		}
-		else
-		{
-			node->lhs = parse_statement(parser);
-		}
-		return node;
-	}
-
 	{
 		Node* node = new_node(parser, ND_EXPR_STMT, offset);
 		int errors = parser->diagnostics->error_count;
@@ -4517,6 +4697,130 @@ static Node* parse_statement(Parser* parser)
 		expect_terminator(parser, errors);
 		return node;
 	}
+}
+
+/* A case or default label just read: it registers with the enclosing switch,
+   or is reported outside one. Of two defaults, the error goes to whichever
+   comes later in the source and the switch keeps the earlier. */
+static void register_switch_label(Parser* parser, Node* node)
+{
+	Node* other;
+	int offset = node->offset;
+	if (parser->current_switch == NULL)
+	{
+		if (node->is_default)
+		{
+			diag_error(parser->diagnostics, "ddc.sema.default-outside-switch", offset,
+			           "'default' outside of a switch statement");
+		}
+		else
+		{
+			diag_error(parser->diagnostics, "ddc.sema.case-outside-switch", offset,
+			           "'case' outside of a switch statement");
+		}
+		return;
+	}
+	if (!node->is_default)
+	{
+		check_duplicate_case(parser, node);
+		node->case_next = parser->current_switch->case_next;
+		parser->current_switch->case_next = node;
+		return;
+	}
+	other = parser->current_switch->default_case;
+	if (other != NULL)
+	{
+		Diagnostic* diagnostic = diag_report(parser->diagnostics, DIAG_ERROR, "ddc.sema.duplicate-default", NULL,
+		                                     diag_point(other->offset > offset ? other->offset : offset),
+		                                     "a switch statement can have only one 'default' label");
+		diag_attach_note(parser->diagnostics, diagnostic, diag_point(other->offset > offset ? offset : other->offset),
+		                 "the other 'default' is here");
+	}
+	if (other == NULL || other->offset > offset) parser->current_switch->default_case = node;
+}
+
+/* A statement with any labels and attributes before it. A run of labels is
+   read in a loop rather than nested: each label's statement is the next label,
+   linked through `lhs`. */
+static Node* parse_statement(Parser* parser)
+{
+	Node* first = NULL;
+	Node* last = NULL;
+	Node* statement;
+	int label_levels = 0;
+	for (;;)
+	{
+		int offset = peek(parser)->offset;
+		Node* label;
+		/* A statement may carry attributes, as in [[fallthrough]];. */
+		if (at_attribute_start(parser))
+		{
+			parse_attribute_specifiers(parser, NULL);
+			offset = peek(parser)->offset;
+			if (accept(parser, T_SEMI))
+			{
+				statement = new_node(parser, ND_BLOCK, offset);
+				break;
+			}
+		}
+		if (at(parser, T_KW_CASE))
+		{
+			label = new_node(parser, ND_CASE, offset);
+			advance(parser);
+			label->int_value = parse_const_expression(parser);
+			label->case_end = label->int_value;
+			if (accept(parser, T_ELLIPSIS)) label->case_end = parse_const_expression(parser);
+			expect(parser, T_COLON);
+		}
+		else if (at(parser, T_KW_DEFAULT))
+		{
+			label = new_node(parser, ND_CASE, offset);
+			advance(parser);
+			expect(parser, T_COLON);
+			label->is_default = 1;
+		}
+		else if (at(parser, T_IDENT) && peek_ahead(parser, 1)->kind == T_COLON)
+		{
+			label = new_node(parser, ND_LABEL, offset);
+			label->label = advance(parser)->text;
+			advance(parser);
+		}
+		else
+		{
+			statement = parse_unlabeled_statement(parser);
+			break;
+		}
+		nest_enter(parser, offset);
+		label_levels += 1;
+		if (parser->stopped)
+		{
+			statement = new_node(parser, ND_BLOCK, offset);
+			break;
+		}
+		label->label_id = parser->label_counter;
+		parser->label_counter += 1;
+		if (label->kind == ND_CASE) register_switch_label(parser, label);
+		if (last == NULL)
+		{
+			first = label;
+		}
+		else
+		{
+			last->lhs = label;
+		}
+		last = label;
+		/* C23 allows a label at the end of a compound statement, with no
+		   statement following it. */
+		if (label->kind == ND_LABEL && at(parser, T_RBRACE))
+		{
+			statement = new_node(parser, ND_BLOCK, peek(parser)->offset);
+			break;
+		}
+	}
+	parser->nesting -= label_levels;
+	if (last == NULL) return statement;
+	last->lhs = statement;
+	return first;
 }
 
 /* --------------------------------------------------------------- top level */

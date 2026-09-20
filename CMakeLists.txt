@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ddc VERSION 0.1.0 LANGUAGES C)
+project(ddc VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -8,12 +8,27 @@ set(CMAKE_C_EXTENSIONS OFF)
 # the library ddc::core (include/ddc.h) and leaves that project's output
 # directories, runtime library and tests alone; its ddc executable is built
 # only on request.
-if(PROJECT_IS_TOP_LEVEL)
+if(PROJECT_IS_TOP_LEVEL OR DD_WORKSPACE_BUILD)
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
 endif()
 
 option(DDC_PEDANTIC "Require warning-free, strictly conforming C11 with GCC or Clang" OFF)
+option(DDC_SANITIZE "Instrument ddc and its tests with ASan (and fatal UBSan with GCC)" OFF)
+if(DDC_SANITIZE)
+    if(MSVC)
+        string(REGEX REPLACE "/RTC[1csu]+" "" CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
+        set(CMAKE_MSVC_RUNTIME_CHECKS "")
+        add_compile_options(/fsanitize=address)
+        add_link_options(/INCREMENTAL:NO)
+    elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address,undefined)
+    else()
+        add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address)
+    endif()
+endif()
 if(DDC_PEDANTIC)
     if(NOT CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" OR MSVC)
         message(FATAL_ERROR "DDC_PEDANTIC requires GCC or Clang with a GNU-style command line")
@@ -25,13 +40,13 @@ if(MSVC)
     foreach(lang C CXX)
         string(REPLACE "/Ob1" "/Ob2" CMAKE_${lang}_FLAGS_RELWITHDEBINFO "${CMAKE_${lang}_FLAGS_RELWITHDEBINFO}")
     endforeach()
-    if(PROJECT_IS_TOP_LEVEL)
+    if(PROJECT_IS_TOP_LEVEL OR DD_WORKSPACE_BUILD)
         set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
-    add_compile_options(/W4)
+    add_compile_options(/W4 /WX /utf-8)
 endif()
 
-if(PROJECT_IS_TOP_LEVEL)
+if(PROJECT_IS_TOP_LEVEL OR DD_WORKSPACE_BUILD)
     include(FetchContent)
     include(ExternalProject)
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies.cmake")
@@ -125,15 +140,15 @@ endif()
 add_executable(ddc src/main.c)
 ddc_internal(ddc)
 target_link_libraries(ddc PRIVATE ddc_core)
-if(NOT PROJECT_IS_TOP_LEVEL)
+if(NOT PROJECT_IS_TOP_LEVEL AND NOT DD_WORKSPACE_BUILD)
     set_target_properties(ddc PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()
 
-if(PROJECT_IS_TOP_LEVEL)
+if(PROJECT_IS_TOP_LEVEL OR DD_WORKSPACE_BUILD)
     include(CTest)
 endif()
-if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
-    add_executable(ddc_unit_tests tests/unit/unit_tests.c tests/unit/coff_tests.c
+if((PROJECT_IS_TOP_LEVEL OR DD_WORKSPACE_BUILD) AND BUILD_TESTING)
+    add_executable(ddc_unit_tests tests/unit/test_main.c tests/unit/unit_tests.c tests/unit/coff_tests.c
                    tests/unit/x64_encode_tests.c tests/unit/conformance_tests.c
                    tests/unit/pp_directive_tests.c tests/unit/dos_tests.c)
     ddc_internal(ddc_unit_tests)
@@ -141,8 +156,21 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_test(NAME ddc_unit COMMAND ddc_unit_tests)
     set_tests_properties(ddc_unit PROPERTIES TIMEOUT 60 LABELS ddc)
 
+    # include/dd.h and tests/dd_test.h are vendored copies of dd's; this fails
+    # when they differ from a sibling dd checkout. dd_c_target is not applied,
+    # because it sets C17 and a warning set that ddc's C11 floor and its own
+    # warnings (docs/bootstrap.md) do not take.
+    add_test(NAME dd-h COMMAND "${CMAKE_COMMAND}" "-DROOT=${PROJECT_SOURCE_DIR}"
+                               -P "${PROJECT_SOURCE_DIR}/cmake/dd-h.cmake")
+    set_tests_properties(dd-h PROPERTIES TIMEOUT 30 LABELS "ddc;headless")
+
     add_test(NAME ddc_help COMMAND ddc --help)
     set_tests_properties(ddc_help PROPERTIES PASS_REGULAR_EXPRESSION "Usage:" TIMEOUT 30 LABELS ddc)
+    add_test(NAME ddc_driver
+             COMMAND "${CMAKE_COMMAND}" "-DDDC=$<TARGET_FILE:ddc>"
+                     "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/driver"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/driver_tests.cmake")
+    set_tests_properties(ddc_driver PROPERTIES TIMEOUT 30 LABELS ddc)
 
     add_test(NAME ddc_diagnostic_registry
              COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
@@ -167,13 +195,24 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     endif()
     find_program(DDC_DEMU NAMES ${ddc_demu_names} PATHS "${DDC_LIBDOS}/exe" NO_DEFAULT_PATH
                  DOC "libdos's DOS emulator, which runs the DOS tests")
+    option(DDC_REQUIRE_DEMU "Fail if the DOS execution tests cannot run" OFF)
+    if(DDC_REQUIRE_DEMU AND NOT EXISTS "${DDC_DEMU}")
+        message(FATAL_ERROR "DDC_REQUIRE_DEMU is ON; set DDC_DEMU to a built demu executable")
+    endif()
+    add_test(NAME ddc_dos_driver
+             COMMAND "${CMAKE_COMMAND}" "-DDDC=$<TARGET_FILE:ddc>"
+                     "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/dos-driver"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/dos_driver_tests.cmake")
+    set_tests_properties(ddc_dos_driver PROPERTIES TIMEOUT 30 LABELS ddc)
     add_test(NAME ddc_dos
              COMMAND "${CMAKE_COMMAND}" "-DDDC=$<TARGET_FILE:ddc>" "-DDEMU=${DDC_DEMU}"
+                     "-DREQUIRE_DEMU=${DDC_REQUIRE_DEMU}"
                      "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/dos"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_dos_tests.cmake")
     set_tests_properties(ddc_dos PROPERTIES TIMEOUT 900 LABELS ddc SKIP_REGULAR_EXPRESSION "tests skipped")
     add_test(NAME ddc_dos_libdos
              COMMAND "${CMAKE_COMMAND}" "-DDDC=$<TARGET_FILE:ddc>" "-DDEMU=${DDC_DEMU}" "-DLIBDOS=${DDC_LIBDOS}"
+                     "-DREQUIRE_DEMU=${DDC_REQUIRE_DEMU}"
                      "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/dos-libdos"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_dos_libdos_tests.cmake")
     set_tests_properties(ddc_dos_libdos PROPERTIES TIMEOUT 900 LABELS ddc SKIP_REGULAR_EXPRESSION "tests skipped")
@@ -242,5 +281,14 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
                          -Linker "${DDC_LINK}"
                          -LibraryPaths "${DDC_LIB_JOINED}")
         set_tests_properties(ddc_ir_parity PROPERTIES TIMEOUT 180 LABELS ddc)
+    endif()
+    if(DDC_SANITIZE AND MSVC)
+        # CTest can be called directly from a shell without vcvarsall; its children still need MSVC's ASan DLL.
+        if(NOT EXISTS "${DDC_MSVC_BIN}/clang_rt.asan_dynamic-x86_64.dll")
+            message(FATAL_ERROR "MSVC AddressSanitizer runtime not found in ${DDC_MSVC_BIN}")
+        endif()
+        get_property(_ddc_tests DIRECTORY PROPERTY TESTS)
+        set_tests_properties(${_ddc_tests} PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${DDC_MSVC_BIN}")
     endif()
 endif()
