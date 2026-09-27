@@ -120,10 +120,12 @@ static int value_size(Gen* gen, int value)
 	return size > 0 ? size : 2;
 }
 
+/* The words a value fills; no type is wider than PARTS. */
 static int value_parts(Gen* gen, int value)
 {
-	int size = value_size(gen, value);
-	return size <= 2 ? 1 : size / 2;
+	int parts = value_size(gen, value) / 2;
+	if (parts < 1) return 1;
+	return parts > PARTS ? PARTS : parts;
 }
 
 static int is_comparison(IrOp op)

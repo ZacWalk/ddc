@@ -22,8 +22,8 @@ Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./
 | MSVC environment in this shell | `.\dd.ps1 env` |
 
 ```sh
-# The strict C11 build. CI makes it in Release with GCC; add -DCMAKE_C_COMPILER=clang for Clang.
-cmake -S . -B build/pedantic -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDDC_PEDANTIC=ON
+# The strict C11 build, as CI makes it with GCC: Release finds warnings Debug does not. Add -DCMAKE_C_COMPILER=clang for Clang.
+cmake -S . -B build/pedantic -G Ninja -DCMAKE_BUILD_TYPE=Release -DDDC_PEDANTIC=ON
 cmake --build build/pedantic && ctest --test-dir build/pedantic --output-on-failure
 ```
 
