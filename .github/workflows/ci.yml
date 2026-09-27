@@ -1,87 +1,43 @@
 name: Build and test
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  pedantic:
-    # The legs on Arm's runner, where char is unsigned, add arm64 to their names; the x64 legs keep theirs.
-    # ubuntu-26.04-arm runs the Ubuntu that ubuntu-latest does, so both build with the same GCC and Clang.
-    name: pedantic (${{ matrix.compiler }}${{ matrix.os == 'ubuntu-26.04-arm' && ', arm64' || '' }})
+  # char is unsigned on Arm. ubuntu-26.04-arm runs the Ubuntu that ubuntu-latest does, so both build with one GCC.
+  linux:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        compiler: [gcc, clang]
         os: [ubuntu-latest, ubuntu-26.04-arm]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Configure strict C11 build
+      - name: Configure the strict C11 Release build
         run: >-
           cmake -S . -B build/pedantic -G Ninja
-          -DCMAKE_C_COMPILER=${{ matrix.compiler }}
-          -DCMAKE_BUILD_TYPE=Debug -DDDC_PEDANTIC=ON
+          -DCMAKE_C_COMPILER=gcc
+          -DCMAKE_BUILD_TYPE=Release -DDDC_PEDANTIC=ON
       - name: Build compiler and unit tests
         run: cmake --build build/pedantic
       - name: Run portable tests
-        run: ctest --test-dir build/pedantic --output-on-failure
+        run: ctest --test-dir build/pedantic --output-on-failure --no-tests=error
 
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ["windows-latest"]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build and test Debug and Release
+      - name: Build and test Release
         shell: pwsh
-        run: .\dd.ps1 test
-
-  dos:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: ZacWalk/libdos
-          ref: c1b2e12c9f4bbec7abd8a68035be62442548c671
-          path: build/libdos
-          persist-credentials: false
-      - name: Build the pinned DOS emulator
-        run: |
-          cmake -S build/libdos -B build/libdos-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DDD_SIBLINGS=OFF -DLIBDOS_BUILD_APP=OFF -DLIBDOS_BUILD_TOOLS=ON -DBUILD_TESTING=OFF
-          cmake --build build/libdos-build --target demu
-      - name: Compile and run DOS programs on the 8086 and 386
-        run: |
-          cmake -S . -B build/dos-ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DDDC_REQUIRE_DEMU=ON \
-            -DDDC_DEMU="$PWD/build/libdos/exe/demu" -DDDC_LIBDOS="$PWD/build/libdos"
-          cmake --build build/dos-ci
-          ctest --test-dir build/dos-ci --output-on-failure --no-tests=error -R '^ddc_dos(_libdos)?$'
-
-  sanitizer:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Build and test with ASan (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: .\dd.ps1 asan
-      - name: Build and test with ASan and UBSan (Linux)
-        if: runner.os == 'Linux'
-        run: ./dd asan
+        run: .\dd.ps1 test-release

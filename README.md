@@ -56,10 +56,10 @@ from your own source loader.
 
 Run `.\dd.ps1 test` on Windows or `./dd test` on Linux and macOS for Debug and
 Release. Use `asan` in place of `test` for an isolated sanitizer build; GCC
-also enables UBSan. CI checks strict C11 builds on Linux and runs the Windows
-suites and both DOS suites with a pinned emulator. Locally, the
-[DOS emulator suites](docs/dos.md#tests) skip when their prerequisites are
-missing unless configured with `-DDDC_REQUIRE_DEMU=ON`.
+also enables UBSan. CI makes one Release build on Windows, Linux x64 and Linux
+ARM64, with strict C11 on Linux; sanitizers are local. The
+[DOS emulator suites](docs/dos.md#tests) skip without their prerequisites, as
+they do in CI, unless configured with `-DDDC_REQUIRE_DEMU=ON`.
 
 ## Where it stands
 

@@ -185,7 +185,8 @@ and a call is checked against its prototype.
 
 The CTest tests `ddc_dos` and `ddc_dos_libdos` find `demu` in a sibling checkout of libdos, or where `-DDDC_DEMU`
 points, and report themselves skipped without it; they run on Windows and Linux alike. `-DDDC_REQUIRE_DEMU=ON` makes
-missing test prerequisites a failure, as it does in CI.
+missing test prerequisites a failure. CI has no `demu` and skips both tests, so run them before pushing a change to the
+DOS target.
 
 ## Where this lives
 

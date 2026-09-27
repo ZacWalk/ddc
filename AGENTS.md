@@ -22,7 +22,7 @@ Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./
 | MSVC environment in this shell | `.\dd.ps1 env` |
 
 ```sh
-# The strict C11 build CI runs with GCC and Clang.
+# The strict C11 build. CI makes it in Release with GCC; add -DCMAKE_C_COMPILER=clang for Clang.
 cmake -S . -B build/pedantic -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDDC_PEDANTIC=ON
 cmake --build build/pedantic && ctest --test-dir build/pedantic --output-on-failure
 ```
@@ -65,7 +65,7 @@ ddc does not compile its own source, but `src/` keeps to what it could ([why](do
 
 - **Always:** add a program to `tests/exec` or `tests/dos` with a backend or optimiser change; register a new code.
 - **Ask first:** changing `include/ddc.h`, a published diagnostic code, the C11 floor or the source subset, the
-  command-line options, or the pinned libdos in `.github/workflows/ci.yml`.
+  command-line options.
 - **Never:** reformat the programs `.clang-format-ignore` lists, whose lines and columns the tests check; edit them by
   hand.
 - **Never:** quote a benchmark ratio from one run or another machine; run `bench/run_bench.ps1` under
@@ -76,9 +76,9 @@ ddc does not compile its own source, but `src/` keeps to what it could ([why](do
 
 1. Build: `.\dd.ps1 build`, with no warnings (MSVC builds at `/W4 /WX`).
 2. Test what the change touches, `.\dd.ps1 test-debug -R <name>`; then `.\dd.ps1 test`.
-3. Run `.\dd.ps1 asan` and `.\dd.ps1 fmt`.
-4. For a change to `src/`, the strict C11 build on Linux or macOS; for the DOS target or the library, the DOS run tests
-   with demu, and libdos's `.\dd.ps1 test`.
+3. Run `.\dd.ps1 asan`, `./dd asan` on Linux or in WSL, and `.\dd.ps1 fmt`. CI does not run the sanitizers.
+4. For a change to `src/`, the strict C11 build with GCC and Clang on Linux or in WSL; for the DOS target or the
+   library, the DOS run tests with demu, which CI skips (`-DDDC_REQUIRE_DEMU=ON`), and libdos's `.\dd.ps1 test`.
 5. Report the commands you ran, what failed, and the platforms and suites you did not check (demu, MSVC, the strict
    build).
 

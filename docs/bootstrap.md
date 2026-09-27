@@ -31,9 +31,9 @@ deliberate, discrete steps:
 
 `CMakeLists.txt` sets `CMAKE_C_STANDARD 11` with `CMAKE_C_EXTENSIONS OFF`. With GCC or Clang, `-DDDC_PEDANTIC=ON` adds
 `-pedantic-errors -Wall -Wextra -Werror`, which refuses what ISO C11 does not allow. CI builds the compiler and its
-unit tests that way with both, on Linux x64 and ARM64, and runs the portable CTest suites. The Windows job runs
-`dd.ps1 test`, which adds the tests that assemble, link or run Windows programs and need MSVC; the DOS tests run in a
-job of their own ([dos.md](./dos.md#tests)).
+unit tests that way with GCC, in Release on Linux x64 and ARM64, and runs the portable CTest suites; the Clang build is
+run by hand. The Windows job runs `dd.ps1 test-release`, which adds the tests that assemble, link or run Windows
+programs and need MSVC. CI has no DOS emulator, so the DOS run tests skip there ([dos.md](./dos.md#tests)).
 
 The subset itself is held by review, not by a tool: ddc does not compile its own source, which passes and returns
 structures by value ([AGENTS.md](../AGENTS.md#the-source-subset)).
@@ -43,7 +43,7 @@ structures by value ([AGENTS.md](../AGENTS.md#the-source-subset)).
 | Subject | Where |
 | --- | --- |
 | The C11 floor | `CMakeLists.txt`: `CMAKE_C_STANDARD`, `CMAKE_C_EXTENSIONS` |
-| The strict build | `CMakeLists.txt`: `DDC_PEDANTIC`; `.github/workflows/ci.yml`: the `pedantic` job |
+| The strict build | `CMakeLists.txt`: `DDC_PEDANTIC`; `.github/workflows/ci.yml`: the `linux` job |
 | The Windows-only tests | `CMakeLists.txt`: the tests under `if(DDC_PWSH AND MSVC)` |
 | The constructs ddc refuses | `src/lower.c`: `lower_call`, `lower_function`; `src/parse.c` |
 | Programs for new features | `tests/exec/` |
