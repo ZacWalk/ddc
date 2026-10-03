@@ -98,8 +98,9 @@ Notes on the awkward ones:
 ## Implementation notes
 
 1. **Headers live in `include/` and are found by a built-in search path**
-   recorded in `ddc_config.h`, the same mechanism already used for library
-   paths.
+   recorded in the generated configuration header from
+   [`src/ddc_config.h.in`](../src/ddc_config.h.in), the same mechanism already
+   used for library paths.
 2. **`-nostdinc` and `-I` control** the search path for users who want
    Microsoft's headers anyway. That path is unsupported but should not be
    actively blocked.

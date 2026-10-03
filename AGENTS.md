@@ -8,7 +8,7 @@ repository.
 ```powershell
 pwsh -NoProfile -File ./dd.ps1 doctor --json
 pwsh -NoProfile -File ./dd.ps1 build --non-interactive
-pwsh -NoProfile -File ./dd.ps1 test --non-interactive
+pwsh -NoProfile -File ./dd.ps1 test --label ddc --non-interactive
 ```
 
 ## Where things are decided
@@ -78,6 +78,12 @@ recorded in [docs/bootstrap.md](docs/bootstrap.md).
 
 ## The build system
 
+- The [dd](https://github.com/ZacWalk/dd) build driver is vendored
+  unmodified — `dd.ps1` and `.dd/`, with file hashes recorded in
+  [docs/dd-upstream.json](docs/dd-upstream.json). dd's
+  [two modes](https://github.com/ZacWalk/dd/blob/main/docs/mcp.md#two-modes)
+  and [commands](https://github.com/ZacWalk/dd/blob/main/docs/cli.md#commands)
+  are documented in its own repository.
 - Project settings live in `dd.psd1` and `CMakeLists.txt`. The manifest is a
   data-only hashtable loaded with `Import-PowerShellDataFile`; preserve its
   schema and keep `targets` an array. Never dot-source or evaluate it.
@@ -96,7 +102,8 @@ recorded in [docs/bootstrap.md](docs/bootstrap.md).
 
 - Builds are Windows-only in practice. `CMakeLists.txt` locates `ml64.exe` and
   `link.exe` next to the configured `cl.exe` and bakes the paths plus the
-  library search paths into a generated `ddc_config.h`, which the driver uses to
+  library search paths into the generated configuration header from
+  [`src/ddc_config.h.in`](src/ddc_config.h.in), which the driver uses to
   assemble and link. The end-to-end test target is skipped when MSVC is absent.
 - Write C that ddc itself will eventually have to compile — see
   [The source subset](#the-source-subset) above.
@@ -174,24 +181,3 @@ are easy to erode by accident:
 The optional project-local MCP server is configured in `.vscode/mcp.json` and
 runs on PowerShell 7.4+ with no external packages. Add `--allow-execution` to its
 arguments only after the user authorises running project code.
-
-## dd modes
-
-dd has two modes, and the command line selects between them.
-
-**CLI mode** is the default and the single behavior owner. Each verb runs once,
-prints one schema 1 result envelope and exits:
-
-```pwsh
-pwsh -NoProfile -File ./dd.ps1 test --json
-pwsh -NoProfile -File ./dd.ps1 build debug
-```
-
-**MCP mode** starts with `dd mcp`. The process becomes a stdio JSON-RPC server and
-stays alive until stdin closes, adapting typed MCP requests onto CLI mode — each
-tool call runs as a child `dd` invocation and returns that command's envelope.
-
-MCP mode owns stdout for protocol messages, so it prints no result envelope,
-rejects `--json`, and sends diagnostics to stderr. Its workspace boundary is the
-project root. Register the client configuration with `dd ide --mcp`; add
-`--allow-execution` only when project-code execution is intended.
