@@ -123,11 +123,11 @@ pwsh -NoProfile -File ./dd.ps1 build    # Debug and Release
 pwsh -NoProfile -File ./dd.ps1 test     # unit tests and end-to-end programs
 ```
 
-The Windows suite runs 2,981 unit checks plus twenty-eight programs that are
+The Windows suite runs 3,124 unit checks plus thirty-five programs that are
 compiled, linked and run.
 Each program is built at both `-O0` and `-O2` and the outputs compared;
 differential testing like that caught two real backend bugs during development.
-Additional direct-COFF suites compare all twenty-eight programs against the MASM
+Additional direct-COFF suites compare all thirty-five programs against the MASM
 backend at each optimisation level, including standard output and standard
 error. Both backends' objects also link to the same MSVC-built ABI harness;
 unwind checks remain direct-only because MASM does not emit unwind metadata.

@@ -1019,6 +1019,233 @@ static void test_parse_offers_no_fix_for_an_unknown_member(void) {
     fixture_free(&fixture);
 }
 
+static int parse_error_count(const char *source, const char *code) {
+    Fixture fixture;
+    int count = 0;
+    Diagnostic *walk;
+    fixture_init(&fixture, source);
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    for (walk = fixture.diagnostics.first; walk != NULL; walk = walk->next) {
+        if (walk->severity == DIAG_ERROR && (code == NULL || strcmp(walk->code, code) == 0)) {
+            count += 1;
+        }
+    }
+    fixture_free(&fixture);
+    return count;
+}
+
+/* One mistake gives one error: a failed member, name or operand stands in as an
+   error value that later checks do not complain about again. Malformed
+   declarations always terminate, and a stray token at file scope is one error. */
+static void test_parse_recovers_without_cascades(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    CHECK(parse_error_count("struct P { int x; };\nint f(struct P p) { p.z = 1; p.z.w = 2; }\n",
+                            NULL) == 2);
+    CHECK(parse_error_count("struct P { int x; };\nint f(struct P p) { p.z = 1; return 0; }\n",
+                            "ddc.type.unknown-member") == 1);
+    CHECK(parse_error_count("int f(void) { a = 1; b.c = 2; *d = 3; &e; g[0] = 4; h(); return 0; }\n",
+                            NULL) == 5);
+    CHECK(parse_error_count("int x;\n}\n", NULL) == 1);
+    CHECK(parse_error_count("int x;\n42\n", "ddc.parse.unexpected-top-level-token") == 1);
+    CHECK(parse_error_count("struct 5 tag { int x; };\nint y;\n", NULL) > 0);
+    CHECK(parse_error_count("struct alignas(16) tag;\n", NULL) == 1);
+    CHECK(parse_error_count("struct S { 5; int x; };\n", NULL) > 0);
+    CHECK(parse_error_count("enum E : # int { A };\n", NULL) > 0);
+    CHECK(parse_error_count("enum E { A, 5, B };\nint x;\n", NULL) > 0);
+    CHECK(parse_error_count("int f(void) { goto ; goto 5; return 0; }\n", NULL) > 0);
+    CHECK(parse_error_count("struct P { int x, y; };\nstruct P p = {1, 2, 3};\n",
+                            "ddc.sema.excess-initialisers") == 1);
+    CHECK(parse_error_count("union U { int i; float f; } u = {1, 2};\n",
+                            "ddc.sema.excess-initialisers") == 1);
+    CHECK(parse_error_count("int a[3] = {1 2, 3};\n", "ddc.parse.expected-token") == 1);
+
+    /* After another error in the declaration the ';' is a guess, so it is
+       reported without a fix. */
+    fixture_init(&fixture, "int f(void) { int a = missing\n    return a; }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.parse.expected-token");
+    CHECK(diagnostic != NULL);
+    if (diagnostic != NULL) CHECK(diagnostic->fixes == NULL);
+    fixture_free(&fixture);
+}
+
+/* An enumerator must fit its enumeration: the fixed underlying type, or 32 bits.
+   Its value must be an integer constant, and evaluating it must not trap. */
+static void test_parse_checks_enumerator_values(void) {
+    CHECK(parse_error_count("enum E : unsigned char { A = 256 };\n", "ddc.sema.enum-value-range") ==
+          1);
+    CHECK(parse_error_count("enum E : unsigned { A = -1 };\n", "ddc.sema.enum-value-range") == 1);
+    CHECK(parse_error_count("enum E : signed char { A = 127, B };\n",
+                            "ddc.sema.enum-value-range") == 1);
+    CHECK(parse_error_count("enum E { A = 0xFFFFFFFF, B };\n", "ddc.sema.enum-value-range") == 1);
+    CHECK(parse_error_count("enum E { A = 0x100000000 };\n", "ddc.sema.enum-value-range") == 1);
+    CHECK(parse_error_count("enum E { A = -2147483649LL };\n", "ddc.sema.enum-value-range") == 1);
+    CHECK(parse_error_count("enum E : bool { A, B, C };\n", "ddc.sema.enum-value-range") == 1);
+    CHECK(parse_error_count("enum E : unsigned long long { A = 0xFFFFFFFFFFFFFFFF, B };\n",
+                            "ddc.sema.enum-value-range") == 1);
+    CHECK(parse_error_count("enum E : long long { A = 0xFFFFFFFFFFFFFFFF };\n",
+                            "ddc.sema.enum-value-range") == 1);
+    CHECK(parse_error_count("enum E { A = 1.5, B = (int)2.5 };\n", "ddc.sema.expected-constant") ==
+          1);
+    CHECK(parse_error_count("enum E { A = (-9223372036854775807LL - 1) / -1LL, "
+                            "B = (-9223372036854775807LL - 1) % -1LL };\n",
+                            "ddc.sema.enum-value-range") == 1);
+    CHECK(parse_error_count("enum E : unsigned char { A, B = 255 };\n"
+                            "enum F : unsigned { C = 0xFFFFFFFF, ALL = ~0u, ONE = 1, NOT_ONE = ~ONE };\n"
+                            "enum G : unsigned long long { D = 0xFFFFFFFFFFFFFFFE, E2 };\n"
+                            "enum H : long long { F = -9223372036854775807LL - 1 };\n"
+                            "enum I { G2 = -2147483647 - 1, H2 = 0x7fffffff, FLAG = 0x80000000,\n"
+                            "  NEXT, HALF = ~0u >> 1 };\n"
+                            "enum J : bool { K, L };\n"
+                            "_Static_assert(HALF == 0x7fffffff, \"~0u >> 1 is computed in unsigned int\");\n"
+                            "_Static_assert((~0u >> 1) == 2147483647 && (unsigned char)~0 == 255 &&\n"
+                            "  (-1 < 0u) == 0, \"constants keep their own type\");\n",
+                            NULL) == 0);
+}
+
+/* Two case labels of one switch may not share a value once converted to the
+   promoted controlling type, and a switch has at most one default. */
+static void test_parse_rejects_duplicate_case_labels(void) {
+    CHECK(parse_error_count("int f(int x) { switch (x) { case 1: case 1: return 0; } return 1; }\n",
+                            "ddc.sema.duplicate-case") == 1);
+    CHECK(parse_error_count("int f(int x) { switch (x) { case 1: break; case 2 - 1: break; }\n"
+                            "return 1; }\n",
+                            "ddc.sema.duplicate-case") == 1);
+    CHECK(parse_error_count("int f(int x) { switch (x) { case 'a': case 97: break; } return 1; }\n",
+                            "ddc.sema.duplicate-case") == 1);
+    CHECK(parse_error_count("int f(unsigned x) { switch (x) { case -1: case 0xFFFFFFFF: break; }\n"
+                            "return 1; }\n",
+                            "ddc.sema.duplicate-case") == 1);
+    CHECK(parse_error_count("int f(int x) { switch (x) { default: break; default: break; }\n"
+                            "return 1; }\n",
+                            "ddc.sema.duplicate-default") == 1);
+    CHECK(parse_error_count("int f(int x) { switch (x) { case 1: switch (x) { case 1: break; }\n"
+                            "break; case 2: default: break; } return 1; }\n"
+                            "int g(char c) { switch (c) { case 1: case 257: return 0; } return 1; }\n",
+                            NULL) == 0);
+}
+
+/* Type specifiers must name a type together (C 6.7.2p2). A basic type straight
+   after a struct, union or enum definition is the classic missing ';', which
+   is reported once with its fix, and the next declaration then parses. */
+static void test_parse_checks_type_specifiers(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    CHECK(parse_error_count("int char a;\n", "ddc.parse.invalid-type-specifiers") == 1);
+    CHECK(parse_error_count("unsigned float b;\n", "ddc.parse.invalid-type-specifiers") == 1);
+    CHECK(parse_error_count("long long long c;\n", "ddc.parse.invalid-type-specifiers") == 1);
+    CHECK(parse_error_count("void int d;\n", "ddc.parse.invalid-type-specifiers") == 1);
+    CHECK(parse_error_count("typedef int T;\nT int e;\n", "ddc.parse.invalid-type-specifiers") == 1);
+    CHECK(parse_error_count("long double a; unsigned long long int b; signed char c; short int d;\n"
+                            "long int long e; unsigned f; signed g; _Bool h; char i; double j;\n"
+                            "float k; int long l; long unsigned m; int short n;\n",
+                            NULL) == 0);
+    CHECK(parse_error_count("struct O { struct I { int a; } int b; } o;\nint g(void) { return o.b; }\n",
+                            NULL) == 1);
+    CHECK(parse_error_count("int f(void) { struct L { int a; } int b = 2; return b; }\n", NULL) == 1);
+    /* C23 attributes after the struct, union or enum keyword, and an enumeration
+       declared by its fixed type alone, are valid. */
+    CHECK(parse_error_count("struct [[deprecated]] T { int y; };\n"
+                            "union [[maybe_unused]] U { int z; };\n"
+                            "enum [[deprecated]] E { EA };\n"
+                            "int f(void) { struct T t = {1}; return t.y + EA; }\n",
+                            NULL) == 0);
+    CHECK(parse_error_count("enum E4 : int;\nenum E4 early;\nenum E4 : int { X4 = 4 };\n"
+                            "enum E4 early;\n"
+                            "int g(void) { return X4 + (int)sizeof(enum E4) + (int)sizeof early; }\n",
+                            NULL) == 0);
+
+    fixture_init(&fixture, "struct S { int x; }\nint main(void) { struct S s; s.x = 0; return s.x; }\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 1);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.parse.expected-token");
+    CHECK(diagnostic != NULL);
+    if (diagnostic != NULL) {
+        CHECK(diagnostic->fixes != NULL && diagnostic->fixes->edits != NULL &&
+              diagnostic->fixes->edits->span.start == 19);
+    }
+    fixture_free(&fixture);
+}
+
+/* After a malformed declaration the parser skips the rest of it quietly, so each
+   of these mistakes is one error, and the declaration after it still parses. */
+static void test_parse_resynchronises_after_errors(void) {
+    Fixture fixture;
+    Diagnostic *diagnostic;
+    CHECK(parse_error_count("struct alignas(16) S { int x; };\nint y;\nint g(void) { return y; }\n",
+                            NULL) == 1);
+    CHECK(parse_error_count("enum alignas(4) E { A };\nint y;\n", NULL) == 1);
+    CHECK(parse_error_count("struct int Q { int x; };\n", NULL) == 1);
+    CHECK(parse_error_count("enum E { A = , B };\nint g(void) { return B; }\n", NULL) == 1);
+    CHECK(parse_error_count("enum H { A = 1 = 2 };\nint y;\n", NULL) == 1);
+    CHECK(parse_error_count("int x = {1, 2};\n", "ddc.sema.excess-initialisers") == 1);
+    CHECK(parse_error_count("int x = {1, 2};\n", NULL) == 1);
+    CHECK(parse_error_count("int f(void) { int x = 1; x = x + ; return x; }\n", NULL) == 1);
+    CHECK(parse_error_count("struct R { 5 };\n", NULL) == 1);
+    CHECK(parse_error_count("int a = 1;\n} } ;\nint b = 2;\nint g(void) { return a + b; }\n",
+                            NULL) == 1);
+    /* A misspelt type name is one error, and the variable it declares exists. */
+    CHECK(parse_error_count("int f(void) { itn x = 1; return x; }\n", NULL) == 1);
+    CHECK(parse_error_count("int f(void) { itn x = 1; return x; }\n",
+                            "ddc.parse.unknown-type-name") == 1);
+    CHECK(parse_error_count("itn y = 2;\nint g(void) { return y; }\n", NULL) == 1);
+    CHECK(parse_error_count("typedef int T;\nint f(void) { T x = 1; int y = x; return y; }\n",
+                            NULL) == 0);
+
+    fixture_init(&fixture, "enum F { X Y };\n");
+    parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+                           &fixture.unit);
+    CHECK(fixture.diagnostics.error_count == 1);
+    diagnostic = find_diagnostic(&fixture.diagnostics, "ddc.parse.expected-token");
+    CHECK(diagnostic != NULL);
+    if (diagnostic != NULL) {
+        CHECK(diagnostic->fixes != NULL && diagnostic->fixes->edits != NULL &&
+              diagnostic->fixes->edits->span.start == 10 &&
+              strcmp(diagnostic->fixes->edits->replacement, ",") == 0);
+    }
+    fixture_free(&fixture);
+}
+
+/* An enumerated type is compatible with its underlying type in _Generic: the
+   fixed one, or int for any other enumeration in ddc. */
+static void test_parse_generic_enum_compatibility(void) {
+    CHECK(parse_error_count("enum EU : unsigned { BIG = 0xFFFFFFFF };\n"
+                            "enum EC : unsigned char { SMALL = 1 };\n"
+                            "enum P { PA };\n"
+                            "enum EU e; enum P p;\n"
+                            "_Static_assert(_Generic(e, unsigned: 1, default: 2) == 1, \"fixed\");\n"
+                            "_Static_assert(_Generic(BIG, unsigned: 1, default: 2) == 1, \"constant\");\n"
+                            "_Static_assert(_Generic(SMALL, unsigned char: 1, char: 3, default: 2) == 1,"
+                            " \"char\");\n"
+                            "_Static_assert(_Generic(p, int: 1, default: 2) == 1, \"plain\");\n"
+                            "_Static_assert(_Generic(e, int: 1, unsigned long: 3, default: 2) == 2,"
+                            " \"other\");\n"
+                            "_Static_assert(_Generic(&e, unsigned *: 1, default: 2) == 1, \"pointer\");\n",
+                            NULL) == 0);
+    CHECK(parse_error_count("enum P { PA }; enum P p;\nint x = _Generic(p, int: 1, enum P: 2);\n",
+                            "ddc.sema.generic-duplicate-type") == 1);
+}
+
+/* A member of incomplete type is an error, and in particular a record that
+   contains itself, which once sent brace elision into endless recursion. */
+static void test_parse_rejects_incomplete_members(void) {
+    CHECK(parse_error_count("struct R { struct R g; };\nstruct R x = {1};\n", NULL) == 1);
+    CHECK(parse_error_count("struct R { struct R g; };\nstruct R x = {1};\n",
+                            "ddc.sema.incomplete-member") == 1);
+    CHECK(parse_error_count("struct S;\nstruct T { struct S s; struct S many[2]; };\n",
+                            "ddc.sema.incomplete-member") == 2);
+    CHECK(parse_error_count("struct U { int f(void); void v; };\n", "ddc.sema.incomplete-member") ==
+          2);
+    CHECK(parse_error_count("struct F { int n; int data[]; };\n"
+                            "struct L { struct L *next; int m[2][3]; char c[4]; struct F *f; };\n"
+                            "enum E { EA }; struct M { enum E e; };\n",
+                            NULL) == 0);
+}
+
 static void test_diagnostic_error_limit(void) {
     Fixture fixture;
     Diagnostic *walk;
@@ -2745,6 +2972,13 @@ int main(void) {
     test_parse_suggests_missing_semicolon();
     test_parse_suggests_the_other_member_operator();
     test_parse_offers_no_fix_for_an_unknown_member();
+    test_parse_recovers_without_cascades();
+    test_parse_checks_enumerator_values();
+    test_parse_rejects_duplicate_case_labels();
+    test_parse_checks_type_specifiers();
+    test_parse_resynchronises_after_errors();
+    test_parse_generic_enum_compatibility();
+    test_parse_rejects_incomplete_members();
     test_macro_backtrace_records_the_chain();
     test_macro_backtrace_reports_nested_expansions();
     test_macro_backtrace_keeps_only_what_is_certain();

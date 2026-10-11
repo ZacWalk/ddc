@@ -112,6 +112,10 @@ $output = & $Ddc --direct-coff -c (Join-Path $sources 'unsupported.c') -o $rejec
 if ($LASTEXITCODE -eq 0 -or ($output -join "`n") -notmatch "direct COFF:.*unsupported signature") {
     throw "Missing explicit unsupported-instruction failure:`n$($output -join "`n")"
 }
+# The failure names the function where it is defined, not the start of the file.
+if (($output -join "`n") -notmatch 'unsupported\.c\(1,5\): error: direct COFF') {
+    throw "Unsupported signature is not located at its function:`n$($output -join "`n")"
+}
 if ((Get-FileHash $rejected).Hash -ne $hash) { throw 'Failed compilation overwrote existing output' }
 $output = & $Ddc --direct-coff -S (Join-Path $sources 'main.c') -o $rejected 2>&1
 if ($LASTEXITCODE -eq 0 -or ($output -join "`n") -notmatch 'cannot be combined') {

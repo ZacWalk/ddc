@@ -104,6 +104,7 @@ Header plan: [runtime-headers.md](./runtime-headers.md).
 - [x] `_Generic`
 - [x] Designated initialisers
 - [x] Compound literals
+- [x] Anonymous structs and unions, and brace elision in initialisers
 - [x] `_Static_assert`, `_Alignof`
 - [ ] Aggregates passed and returned by value
 - [x] Multiple translation units — separate source/object compilation and linking;

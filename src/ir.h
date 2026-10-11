@@ -179,6 +179,7 @@ struct IrFunc {
     unsigned char is_static;
     unsigned char calls_others;
     int max_call_args;
+    int source_offset; /* the C definition, for diagnostics about the whole function; -1 if none */
 
     IntVec rpo; /* reverse post-order block ids, valid after ir_analyze */
     Arena *arena;

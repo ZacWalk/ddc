@@ -414,6 +414,31 @@ static unsigned long long read_escape(Lexer *lexer, int *is_code_point) {
 #define NUMBER_INVALID_DIGIT 1
 #define NUMBER_INVALID_FORM 2
 
+#define LITERAL_UNTERMINATED_STRING 1
+#define LITERAL_UNTERMINATED_CHAR 2
+#define LITERAL_EMPTY_CHAR 3
+
+int lex_validate_literal(const Token *token, Diagnostics *diagnostics) {
+    /* The error belongs to the opening quote, after any encoding prefix. */
+    int quote = token->offset + (token->prefix == LIT_PREFIX_U8     ? 2
+                                 : token->prefix == LIT_PREFIX_NONE ? 0
+                                                                    : 1);
+    switch (token->literal_error) {
+    case LITERAL_UNTERMINATED_STRING:
+        diag_error(diagnostics, "ddc.lex.unterminated-string", quote,
+                   "unterminated string literal");
+        return 0;
+    case LITERAL_UNTERMINATED_CHAR:
+        diag_error(diagnostics, "ddc.lex.unterminated-char", quote,
+                   "unterminated character literal");
+        return 0;
+    case LITERAL_EMPTY_CHAR:
+        diag_error(diagnostics, "ddc.lex.empty-char", quote, "empty character literal");
+        return 0;
+    default: return 1;
+    }
+}
+
 int lex_validate_number(const Token *token, Diagnostics *diagnostics) {
     if (token->number_error == 0) return 1;
     if (token->number_error == NUMBER_INVALID_DIGIT) {
@@ -704,15 +729,13 @@ static unsigned long long read_source_code_point(Lexer *lexer) {
 
 static void lex_string(Lexer *lexer, Token *token, int prefix) {
     StrBuf buffer;
-    int start = lexer->pos;
     int width = lex_prefix_width(prefix);
     sb_init(&buffer);
     lexer->pos += 1;
     for (;;) {
         int c = peek_at(lexer, 0);
         if (c < 0 || c == '\n') {
-            diag_error(lexer->diagnostics, "ddc.lex.unterminated-string", lex_offset(lexer, start),
-                       "unterminated string literal");
+            token->literal_error = LITERAL_UNTERMINATED_STRING;
             break;
         }
         if (c == '"') {
@@ -743,6 +766,7 @@ static void lex_string(Lexer *lexer, Token *token, int prefix) {
     token->string_length = (int)buffer.count;
     token->string_data = arena_strndup(lexer->arena, buffer.data != NULL ? buffer.data : "", buffer.count);
     sb_free(&buffer);
+    if (!lexer->preprocessing) lex_validate_literal(token, lexer->diagnostics);
 }
 
 static void lex_char(Lexer *lexer, Token *token, int prefix) {
@@ -756,8 +780,7 @@ static void lex_char(Lexer *lexer, Token *token, int prefix) {
         unsigned long long code_point;
         int is_code_point = 0;
         if (c < 0 || c == '\n') {
-            diag_error(lexer->diagnostics, "ddc.lex.unterminated-char", lex_offset(lexer, start),
-                       "unterminated character literal");
+            token->literal_error = LITERAL_UNTERMINATED_CHAR;
             break;
         }
         if (c == '\'') {
@@ -797,9 +820,10 @@ static void lex_char(Lexer *lexer, Token *token, int prefix) {
         }
         count += 1;
     }
-    if (count == 0) diag_error(lexer->diagnostics, "ddc.lex.empty-char", lex_offset(lexer, start),
-                               "empty character literal");
-    if (count > 1 && prefix != LIT_PREFIX_NONE) {
+    /* An unterminated literal is reported as that alone, not also as empty or
+       as holding several characters. */
+    if (count == 0 && token->literal_error == 0) token->literal_error = LITERAL_EMPTY_CHAR;
+    if (count > 1 && prefix != LIT_PREFIX_NONE && token->literal_error == 0) {
         diag_error(lexer->diagnostics, "ddc.lex.multi-unit-char", lex_offset(lexer, start),
                    "a prefixed character constant holds exactly one character");
     }
@@ -807,6 +831,7 @@ static void lex_char(Lexer *lexer, Token *token, int prefix) {
     token->prefix = (unsigned char)prefix;
     token->value = (unsigned long long)value;
     token->width = LIT_INT;
+    if (!lexer->preprocessing) lex_validate_literal(token, lexer->diagnostics);
 }
 
 /* Recognises the longest matching punctuator at the cursor. */

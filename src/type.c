@@ -163,8 +163,9 @@ int type_is_record(const Type *type) {
 
 int type_is_signed(const Type *type) {
     if (type == NULL) return 0;
-    if (type->kind == TY_ENUM) return 1;
     if (type_is_float(type)) return 1;
+    /* An enumeration without a fixed underlying type is an int; one with a
+       fixed type carries that type's signedness. */
     return !type->is_unsigned;
 }
 
@@ -202,8 +203,10 @@ Type *type_promote(Type *type) {
     if (type == NULL) return NULL;
     if (type->kind == TY_ENUM) {
         /* An enumeration with a C23 fixed underlying type promotes as that
-           type does, so a wide one must not be narrowed to int. */
+           type does, so a wide one must not be narrowed to int and an
+           unsigned int one stays unsigned. */
         if (type->has_fixed_underlying && type->size > 4) return type;
+        if (type->has_fixed_underlying && type->size == 4 && type->is_unsigned) return type_uint();
         return type_int();
     }
     if (type_is_integer(type) && type->size < 4) return type_int();
@@ -275,10 +278,11 @@ Member *type_find_member(Type *type, const char *name) {
     if (type == NULL) return NULL;
     for (member = type->members; member != NULL; member = member->next) {
         if (member->name != NULL && strcmp(member->name, name) == 0) return member;
-        /* Anonymous struct or union members are searched transparently. */
-        if (member->name == NULL && type_is_record(member->type)) {
-            Member *nested = type_find_member(member->type, name);
-            if (nested != NULL) return nested;
+        /* A name inside an anonymous struct or union member is reached through
+           that member, so the anonymous member is what this level returns. */
+        if (member->name == NULL && type_is_record(member->type) &&
+            type_find_member(member->type, name) != NULL) {
+            return member;
         }
     }
     return NULL;

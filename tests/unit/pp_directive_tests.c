@@ -643,6 +643,108 @@ static void test_line_lexical_diagnostics(void) {
     fixture_free(&fixture);
 }
 
+/* An unterminated or empty literal is reported only if its token survives
+   preprocessing, so prose in a skipped group may hold an apostrophe. */
+static void test_deferred_literal_validation(void) {
+    static const char *expected[][3] = {
+        {"x = 'a\n", "(1,5): error: unterminated character literal", "ddc.lex.unterminated-char"},
+        {"x = '\n", "(1,5): error: unterminated character literal", "ddc.lex.unterminated-char"},
+        {"x = ''\n", "(1,5): error: empty character literal", "ddc.lex.empty-char"},
+        {"s = u8\"text\n", "(1,7): error: unterminated string literal",
+         "ddc.lex.unterminated-string"},
+        {"#define Q 'q\nQ\n", "(2,1): error: unterminated character literal",
+         "ddc.lex.unterminated-char"},
+    };
+    PPFixture fixture;
+    char *rendered;
+    int index;
+    fixture_init(&fixture,
+                 "#if 0\n"
+                 "don't stop: \"half a string\n"
+                 "#endif\n"
+                 "#define UNUSED 'q\n"
+                 "marker\n",
+                 "skipped-literal.c");
+    PP_CHECK(fixture.diagnostics.error_count == 0);
+    PP_CHECK(token_count(&fixture, "marker") == 1);
+    fixture_free(&fixture);
+    for (index = 0; index < (int)(sizeof(expected) / sizeof(expected[0])); index += 1) {
+        fixture_init(&fixture, expected[index][0], "literal.c");
+        PP_CHECK(fixture.diagnostics.error_count == 1);
+        PP_CHECK(fixture.diagnostics.first != NULL &&
+                 strcmp(fixture.diagnostics.first->code, expected[index][2]) == 0);
+        rendered = capture_diagnostics(&fixture.diagnostics, DIAG_FORMAT_TEXT);
+        if (rendered != NULL) {
+            PP_CHECK(strstr(rendered, expected[index][1]) != NULL);
+            free(rendered);
+        }
+        fixture_free(&fixture);
+    }
+    fixture_init(&fixture, "#line 7 \"name\nmarker\n", "line-literal.c");
+    PP_CHECK(fixture.diagnostics.error_count == 2);
+    rendered = capture_diagnostics(&fixture.diagnostics, DIAG_FORMAT_TEXT);
+    if (rendered != NULL) {
+        PP_CHECK(strstr(rendered, "unterminated string literal") != NULL);
+        PP_CHECK(strstr(rendered, "#line requires") != NULL);
+        free(rendered);
+    }
+    fixture_free(&fixture);
+}
+
+/* #if arithmetic is done in intmax_t and uintmax_t (C 6.10.1): an unsigned
+   operand makes the comparison, division or shift unsigned, and no operand
+   value may trap the compiler. */
+static void test_condition_arithmetic(void) {
+    static const char *true_conditions[] = {
+        "-1 > 0u",
+        "(0u - 1) > 0",
+        "0x8000000000000000 > 0",
+        "18446744073709551615u / 2 == 9223372036854775807",
+        "0xFFFFFFFFFFFFFFFF == -1",
+        "-1 >> 1 == -1",
+        "0xFFFFFFFFFFFFFFFF >> 63 == 1",
+        "(1 ? -1 : 0u) > 0",
+        "0xFFFFFFFF > -1",
+        "-1 < 0 && -3 / 2 == -1 && -3 % 2 == -1 && 7u % 4 == 3",
+        "(-9223372036854775807 - 1) / -1 == (-9223372036854775807 - 1)",
+        "(-9223372036854775807 - 1) % -1 == 0",
+        "9223372036854775807 + 1 < 0",
+        "'\\377' < 0 && u'\\xffff' > 0",
+    };
+    PPFixture fixture;
+    int index;
+    for (index = 0; index < (int)(sizeof(true_conditions) / sizeof(true_conditions[0]));
+         index += 1) {
+        StrBuf source;
+        sb_init(&source);
+        sb_add(&source, "#if ");
+        sb_add(&source, true_conditions[index]);
+        sb_add(&source, "\nyes\n#else\nno\n#endif\n");
+        fixture_init(&fixture, source.data, "condition.c");
+        PP_CHECK(fixture.diagnostics.error_count == 0);
+        PP_CHECK(token_count(&fixture, "yes") == 1);
+        if (token_count(&fixture, "yes") != 1) printf("  condition: %s\n", true_conditions[index]);
+        fixture_free(&fixture);
+        sb_free(&source);
+    }
+}
+
+/* #error and #warning repeat the text as written: tokens that touch, such as the
+   apostrophe in "don't" or an operator, are not pulled apart by spaces. */
+static void test_error_directive_text(void) {
+    PPFixture fixture;
+    char *rendered;
+    fixture_init(&fixture, "#warning it's a+b, f(x)\n#error don't  panic\n", "error-text.c");
+    PP_CHECK(fixture.diagnostics.error_count == 1);
+    rendered = capture_diagnostics(&fixture.diagnostics, DIAG_FORMAT_TEXT);
+    if (rendered != NULL) {
+        PP_CHECK(strstr(rendered, "warning: it's a+b, f(x)") != NULL);
+        PP_CHECK(strstr(rendered, "error: don't  panic") != NULL);
+        free(rendered);
+    }
+    fixture_free(&fixture);
+}
+
 int run_pp_directive_tests(void) {
     pp_checks_run = 0;
     pp_checks_failed = 0;
@@ -663,6 +765,9 @@ int run_pp_directive_tests(void) {
     test_once_late_recursion();
     test_line_diagnostics();
     test_line_lexical_diagnostics();
+    test_deferred_literal_validation();
+    test_condition_arithmetic();
+    test_error_directive_text();
     printf("PP directives: %d checks, %d failures\n", pp_checks_run, pp_checks_failed);
     return pp_checks_failed;
 }

@@ -827,6 +827,14 @@ static int lower_post_increment(Lower *lower, Node *node) {
         delta = emit_fconst(lower, type, 1.0);
         updated = emit(lower, node->kind == ND_POSTINC ? IR_FADD : IR_FSUB, type, old_value, delta,
                        IR_NONE);
+    } else if (node->lhs->type != NULL && node->lhs->type->kind == TY_BOOL) {
+        /* The arithmetic happens in int and the result converts back, so a
+           _Bool holds 1 after `b++` and toggles on `b--`. */
+        int widened = convert_value(lower, old_value, node->lhs->type, type_int());
+        delta = emit_const(lower, IRT_I32, 1);
+        updated = emit(lower, node->kind == ND_POSTINC ? IR_ADD : IR_SUB, IRT_I32, widened, delta,
+                       IR_NONE);
+        updated = convert_value(lower, updated, type_int(), node->lhs->type);
     } else {
         delta = emit_const(lower, type, node->int_value != 0 ? node->int_value : 1);
         updated = emit(lower, node->kind == ND_POSTINC ? IR_ADD : IR_SUB, type, old_value, delta,
@@ -1442,6 +1450,7 @@ static void lower_function(Lower *lower, IrModule *module, Obj *object) {
     lower->func = ir_func_new(module, object->name, ir_type_of(type->base), type->param_count);
     lower->func->is_variadic = type->is_variadic;
     lower->func->is_static = object->is_static;
+    lower->func->source_offset = object->offset;
 
     parse_control_flow(object->body, lower->arena, &lower->flow);
     lower->scope = NULL;

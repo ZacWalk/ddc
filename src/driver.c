@@ -341,7 +341,13 @@ static int compile_source(const DriverOptions *options, const char *input,
     if (options->stage == STAGE_ASSEMBLY) goto cleanup;
 
     if (assemble(assembly_path, object_path, options->verbose) != 0) {
-        fprintf(stderr, "ddc: assembler failed on '%s'\n", assembly_path);
+        /* ml64 writes its errors to standard output, which is discarded
+           without -v, and the .asm is deleted without --save-temps, so say
+           how to see what went wrong. */
+        fprintf(stderr, "ddc: assembler failed on '%s'%s\n", assembly_path,
+                options->verbose ? ""
+                                 : " (-v shows the assembler's messages, --save-temps keeps the "
+                                   "file)");
         status = 3;
         goto cleanup;
     }

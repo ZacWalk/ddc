@@ -159,6 +159,7 @@ IrFunc *ir_func_new(IrModule *module, const char *name, IrType return_type, int 
     function->param_count = param_count;
     function->arena = module->arena;
     function->entry = IR_NONE;
+    function->source_offset = -1;
     intvec_init(&function->extra);
     intvec_init(&function->rpo);
     if (param_count > 0) {

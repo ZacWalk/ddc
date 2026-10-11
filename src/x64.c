@@ -66,6 +66,9 @@ static const char *masm_reserved_words[] = {
     "repeat", "rept", "sbyte", "sdword", "seg", "segment", "short", "size", "sizeof", "sizestr",
     "sqword", "stack", "struct", "sword", "subtitle", "substr", "tbyte", "textequ", "this", "title",
     "type", "typedef", "union", "unknown", "uses", "while", "width", "word", "xmmword", "ymmword",
+    /* Not reserved by MASM, but the segments ddc's own output opens, so a C object of that name
+       would be a second definition of the segment. */
+    "_data", "_text",
     /* Instruction mnemonics that are plausible C identifiers. */
     "aaa", "aad", "aam", "aas", "adc", "add", "and", "bound", "bt", "btc", "btr", "bts", "call",
     "cbw", "cdq", "clc", "cld", "cli", "cmc", "cmp", "cwd", "daa", "das", "dec", "div", "enter",
@@ -74,6 +77,99 @@ static const char *masm_reserved_words[] = {
     "outs", "pop", "popa", "popf", "push", "pusha", "pushf", "rcl", "rcr", "rep", "ret", "rol",
     "ror", "sahf", "sal", "sar", "sbb", "scas", "shl", "shr", "stc", "std", "sti", "stos", "sub",
     "test", "wait", "xchg", "xlat", "xor",
+    /* Every other ml64 reserved word among the general-purpose, x87, MMX/SSE, AES/SHA and
+       system mnemonics, the register names and the remaining directives and operators: each
+       was assembled as a definition, data label, extern, call target and relocation. A false
+       positive only costs an alias, while a miss stops the assembler. VEX/EVEX-only spellings
+       are not plausible C identifiers and are left out. */
+    "adcx", "addpd", "addps", "addsd", "addss", "addsubpd", "addsubps", "adox", "aesdec",
+    "aesdeclast", "aesenc", "aesenclast", "aesimc", "aeskeygenassist", "ah", "al", "andn", "andnpd",
+    "andnps", "andpd", "andps", "ax", "bcst", "bextr", "bh", "bl", "blendpd", "blendps", "blendvpd",
+    "blendvps", "blsi", "blsmsk", "blsr", "bp", "bpl", "bsf", "bsr", "bswap", "bx", "bzhi", "cdqe",
+    "ch", "cl", "clac", "clflush", "clflushopt", "clts", "clwb", "clzero", "cmova", "cmovae",
+    "cmovb", "cmovbe", "cmovc", "cmove", "cmovg", "cmovge", "cmovl", "cmovle", "cmovna", "cmovnae",
+    "cmovnb", "cmovnbe", "cmovnc", "cmovne", "cmovng", "cmovnge", "cmovnl", "cmovnle", "cmovno",
+    "cmovnp", "cmovns", "cmovnz", "cmovo", "cmovp", "cmovpe", "cmovpo", "cmovs", "cmovz", "cmpeqpd",
+    "cmpeqps", "cmpeqsd", "cmpeqss", "cmpleps", "cmpless", "cmpltps", "cmpltss", "cmpneqps",
+    "cmpnleps", "cmpnltps", "cmpordps", "cmppd", "cmpps", "cmps", "cmpsb", "cmpsd", "cmpsq",
+    "cmpss", "cmpsw", "cmpunordps", "cmpxchg", "cmpxchg16b", "cmpxchg8b", "comisd", "comiss",
+    "cpuid", "cqo", "cr0", "cr10", "cr11", "cr12", "cr13", "cr14", "cr15", "cr2", "cr3", "cr4",
+    "cr8", "cr9", "crc32", "cs", "cvtdq2pd", "cvtdq2ps", "cvtpd2dq", "cvtpd2pi", "cvtpd2ps",
+    "cvtpi2pd", "cvtpi2ps", "cvtps2dq", "cvtps2pd", "cvtps2pi", "cvtsd2si", "cvtsd2ss", "cvtsi2sd",
+    "cvtsi2ss", "cvtss2sd", "cvtss2si", "cvttpd2dq", "cvttpd2pi", "cvttps2dq", "cvttps2pi",
+    "cvttsd2si", "cvttss2si", "cwde", "cx", "dh", "di", "dil", "divpd", "divps", "divsd", "divss",
+    "dl", "dppd", "dpps", "dr0", "dr1", "dr2", "dr3", "dr6", "dr7", "ds", "dx", "eax", "ebp", "ebx",
+    "ecx", "edi", "edx", "emms", "encls", "enclu", "endbr32", "endbr64", "es", "esi", "esp",
+    "extractps", "f2xm1", "fabs", "fadd", "faddp", "fbld", "fbstp", "fchs", "fclex", "fcmovb",
+    "fcmovbe", "fcmove", "fcmovnb", "fcmovnbe", "fcmovne", "fcmovnu", "fcmovu", "fcom", "fcomi",
+    "fcomip", "fcomp", "fcompp", "fcos", "fdecstp", "fdisi", "fdiv", "fdivp", "fdivr", "fdivrp",
+    "femms", "feni", "ffree", "ffreep", "fiadd", "ficom", "ficomp", "fidiv", "fidivr", "fild",
+    "fimul", "fincstp", "finit", "fist", "fistp", "fisttp", "fisub", "fisubr", "fld", "fld1",
+    "fldcw", "fldenv", "fldl2e", "fldl2t", "fldlg2", "fldln2", "fldpi", "fldz", "fmul", "fmulp",
+    "fnclex", "fndisi", "fneni", "fninit", "fnop", "fnsave", "fnstcw", "fnstenv", "fnstsw",
+    "fpatan", "fprem", "fprem1", "fptan", "frame", "frndint", "frstor", "fs", "fsave", "fscale",
+    "fsetpm", "fsin", "fsincos", "fsqrt", "fst", "fstcw", "fstenv", "fstp", "fstsw", "fsub",
+    "fsubp", "fsubr", "fsubrp", "ftst", "fucom", "fucomi", "fucomip", "fucomp", "fucompp", "fwait",
+    "fxam", "fxch", "fxrstor", "fxrstor64", "fxsave", "fxsave64", "fxtract", "fyl2x", "fyl2xp1",
+    "getsec", "gs", "haddpd", "haddps", "high32", "hreset", "hsubpd", "hsubps", "insb", "insd",
+    "insertps", "insw", "invd", "invept", "invlpg", "invpcid", "invvpid", "iretd", "iretq", "ja",
+    "jae", "jb", "jbe", "jc", "je", "jecxz", "jg", "jge", "jl", "jle", "jna", "jnae", "jnb", "jnbe",
+    "jnc", "jne", "jng", "jnge", "jnl", "jnle", "jno", "jnp", "jns", "jnz", "jo", "jp", "jpe",
+    "jpo", "jrcxz", "js", "jz", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "lar", "lddqu",
+    "ldmxcsr", "lfence", "lfs", "lgdt", "lgs", "lidt", "lldt", "lmsw", "lodsb", "lodsd", "lodsq",
+    "lodsw", "loope", "loopne", "loopnz", "loopz", "low32", "lsl", "lss", "ltr", "lzcnt",
+    "maskmovdqu", "maskmovq", "maxpd", "maxps", "maxsd", "maxss", "mfence", "minpd", "minps",
+    "minsd", "minss", "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7", "mmword", "mod",
+    "monitor", "movapd", "movaps", "movbe", "movd", "movddup", "movdir64b", "movdiri", "movdq2q",
+    "movdqa", "movdqu", "movhlps", "movhpd", "movhps", "movlhps", "movlpd", "movlps", "movmskpd",
+    "movmskps", "movntdq", "movntdqa", "movnti", "movntpd", "movntps", "movntq", "movq", "movq2dq",
+    "movsb", "movsd", "movshdup", "movsldup", "movsq", "movss", "movsw", "movsx", "movsxd",
+    "movupd", "movups", "movzx", "mpsadbw", "mulpd", "mulps", "mulsd", "mulss", "mulx", "mwait",
+    "orpd", "orps", "outsb", "outsd", "outsw", "pabsb", "pabsd", "pabsw", "packssdw", "packsswb",
+    "packusdw", "packuswb", "paddb", "paddd", "paddq", "paddsb", "paddsw", "paddusb", "paddusw",
+    "paddw", "palignr", "pand", "pandn", "pause", "pavgb", "pavgw", "pblendvb", "pblendw",
+    "pclmulqdq", "pcmpeqb", "pcmpeqd", "pcmpeqq", "pcmpeqw", "pcmpestri", "pcmpestrm", "pcmpgtb",
+    "pcmpgtd", "pcmpgtq", "pcmpgtw", "pcmpistri", "pcmpistrm", "pdep", "pext", "pextrb", "pextrd",
+    "pextrq", "pextrw", "pfadd", "pfsub", "phaddd", "phaddsw", "phaddw", "phminposuw", "phsubd",
+    "phsubsw", "phsubw", "pinsrb", "pinsrd", "pinsrq", "pinsrw", "pmaddubsw", "pmaddwd", "pmaxsb",
+    "pmaxsd", "pmaxsw", "pmaxub", "pmaxud", "pmaxuw", "pminsb", "pminsd", "pminsw", "pminub",
+    "pminud", "pminuw", "pmovmskb", "pmovsxbd", "pmovsxbq", "pmovsxbw", "pmovsxdq", "pmovsxwd",
+    "pmovsxwq", "pmovzxbd", "pmovzxbq", "pmovzxbw", "pmovzxdq", "pmovzxwd", "pmovzxwq", "pmuldq",
+    "pmulhrsw", "pmulhrw", "pmulhuw", "pmulhw", "pmulld", "pmullw", "pmuludq", "popcnt",
+    "popcontext", "popfq", "por", "prefetch", "prefetchnta", "prefetcht0", "prefetcht1",
+    "prefetcht2", "prefetchw", "prefetchwt1", "psadbw", "pshufb", "pshufd", "pshufhw", "pshuflw",
+    "pshufw", "psignb", "psignd", "psignw", "pslld", "pslldq", "psllq", "psllw", "psrad", "psraw",
+    "psrld", "psrldq", "psrlq", "psrlw", "psubb", "psubd", "psubq", "psubsb", "psubsw", "psubusb",
+    "psubusw", "psubw", "ptest", "punpckhbw", "punpckhdq", "punpckhqdq", "punpckhwd", "punpcklbw",
+    "punpckldq", "punpcklqdq", "punpcklwd", "pushfq", "pxor", "r10", "r10b", "r10d", "r10w", "r11",
+    "r11b", "r11d", "r11w", "r12", "r12b", "r12d", "r12w", "r13", "r13b", "r13d", "r13w", "r14",
+    "r14b", "r14d", "r14w", "r15", "r15b", "r15d", "r15w", "r8", "r8b", "r8d", "r8w", "r9", "r9b",
+    "r9d", "r9w", "rax", "rbp", "rbx", "rcpps", "rcpss", "rcx", "rdfsbase", "rdgsbase", "rdi",
+    "rdmsr", "rdpid", "rdpkru", "rdpmc", "rdrand", "rdseed", "rdtsc", "rdtscp", "rdx", "repe",
+    "repne", "repnz", "repz", "retf", "rorx", "roundpd", "roundps", "roundsd", "roundss", "rsi",
+    "rsm", "rsp", "rsqrtps", "rsqrtss", "sarx", "scasb", "scasd", "scasq", "scasw", "sectionrel",
+    "senduipi", "serialize", "seta", "setae", "setb", "setbe", "setc", "sete", "setg", "setge",
+    "setl", "setle", "setna", "setnae", "setnb", "setnbe", "setnc", "setne", "setng", "setnge",
+    "setnl", "setnle", "setno", "setnp", "setns", "setnz", "seto", "setp", "setpe", "setpo", "sets",
+    "setz", "sfence", "sgdt", "sha1msg1", "sha1msg2", "sha1nexte", "sha1rnds4", "sha256msg1",
+    "sha256msg2", "sha256rnds2", "shld", "shlx", "shrd", "shrx", "shufpd", "shufps", "si", "sidt",
+    "sil", "sldt", "smsw", "sp", "spl", "sqrtpd", "sqrtps", "sqrtsd", "sqrtss", "ss", "st", "stac",
+    "stmxcsr", "stosb", "stosd", "stosq", "stosw", "str", "struc", "subpd", "subps", "subsd",
+    "subss", "subttl", "swapgs", "syscall", "sysret", "tpause", "tzcnt", "ucomisd", "ucomiss",
+    "ud2", "umonitor", "umwait", "unpckhpd", "unpckhps", "unpcklpd", "unpcklps", "vararg", "verr",
+    "verw", "vmcall", "vmclear", "vmlaunch", "vmptrld", "vmptrst", "vmread", "vmresume", "vmwrite",
+    "vmxoff", "vmxon", "wbinvd", "wrfsbase", "wrgsbase", "wrmsr", "wrpkru", "xabort", "xadd",
+    "xbegin", "xend", "xgetbv", "xlatb", "xmm0", "xmm1", "xmm10", "xmm11", "xmm12", "xmm13",
+    "xmm14", "xmm15", "xmm16", "xmm17", "xmm18", "xmm19", "xmm2", "xmm20", "xmm21", "xmm22",
+    "xmm23", "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29", "xmm3", "xmm30", "xmm31", "xmm4",
+    "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xorpd", "xorps", "xrstor", "xsave", "xsaveopt",
+    "xsetbv", "xtest", "ymm0", "ymm1", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15",
+    "ymm16", "ymm17", "ymm18", "ymm19", "ymm2", "ymm20", "ymm21", "ymm22", "ymm23", "ymm24",
+    "ymm25", "ymm26", "ymm27", "ymm28", "ymm29", "ymm3", "ymm30", "ymm31", "ymm4", "ymm5", "ymm6",
+    "ymm7", "ymm8", "ymm9", "zmm0", "zmm1", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15",
+    "zmm16", "zmm17", "zmm18", "zmm19", "zmm2", "zmm20", "zmm21", "zmm22", "zmm23", "zmm24",
+    "zmm25", "zmm26", "zmm27", "zmm28", "zmm29", "zmm3", "zmm30", "zmm31", "zmm4", "zmm5", "zmm6",
+    "zmm7", "zmm8", "zmm9", "zmmword",
     NULL};
 
 static int is_masm_reserved(const char *name) {
@@ -93,6 +189,20 @@ static int is_masm_reserved(const char *name) {
     return 0;
 }
 
+/* ml64 rejects an identifier longer than 247 characters. A longer C name is
+   written as a short alias made from a hash of the whole name, which the
+   linker maps back to the C name exactly as it does for a reserved word. The
+   limit here leaves room for the labels ddc derives from a function's name. */
+#define MASM_LONGEST_NAME 200
+
+static int masm_name_too_long(const char *name) {
+    return name != NULL && strlen(name) > MASM_LONGEST_NAME;
+}
+
+static int needs_masm_alias(const char *name) {
+    return is_masm_reserved(name) || masm_name_too_long(name);
+}
+
 /* Returns an assembly-safe spelling of a C symbol. The rotating buffer lets
    several symbols appear in one formatted line. */
 static const char *masm_symbol(const char *name) {
@@ -100,20 +210,44 @@ static const char *masm_symbol(const char *name) {
     static int cursor = 0;
     char *slot;
     if (name == NULL) return "?";
-    if (!is_masm_reserved(name)) return name;
+    if (!needs_masm_alias(name)) return name;
     slot = buffers[cursor];
     cursor = (cursor + 1) % 8;
-    snprintf(slot, sizeof(buffers[0]), "__ddc_k_%s", name);
+    if (masm_name_too_long(name)) {
+        /* FNV-1a over the whole name: with 64 bits, two long names of one
+           program sharing an alias is vanishingly unlikely. */
+        unsigned long long hash = 14695981039346656037ull;
+        const unsigned char *byte;
+        for (byte = (const unsigned char *)name; *byte != '\0'; byte += 1) {
+            hash ^= *byte;
+            hash *= 1099511628211ull;
+        }
+        snprintf(slot, sizeof(buffers[0]), "__ddc_h%016llx", hash);
+    } else {
+        snprintf(slot, sizeof(buffers[0]), "__ddc_k_%s", name);
+    }
     return slot;
 }
 
 /* Keep the C linkage name even when MASM needs a non-keyword identifier. */
 static void emit_masm_alias(StrBuf *out, const char *name, int definition) {
     const char *symbol;
-    if (!is_masm_reserved(name)) return;
+    StrBuf directive;
+    size_t start;
+    if (!needs_masm_alias(name)) return;
     symbol = masm_symbol(name);
-    sb_addf(out, "    DB \" /alternatename:%s=%s\"\n",
-            definition ? name : symbol, definition ? symbol : name);
+    sb_init(&directive);
+    sb_addf(&directive, " /alternatename:%s=%s", definition ? name : symbol,
+            definition ? symbol : name);
+    /* A long name would exceed what ml64 takes as one string, so the directive
+       is written in pieces; the section is just their bytes in order. */
+    for (start = 0; start < directive.count; start += 100) {
+        size_t length = directive.count - start < 100 ? directive.count - start : 100;
+        sb_add(out, "    DB \"");
+        sb_addn(out, directive.data + start, length);
+        sb_add(out, "\"\n");
+    }
+    sb_free(&directive);
 }
 
 static int is_callee_saved(int reg) {
@@ -193,6 +327,7 @@ typedef struct {
     int label_counter;
     int saves_base;          /* frame offset where callee-saved slots begin */
     const char *label_prefix; /* keeps block labels unique across functions */
+    char label_alias[32];     /* label_prefix for a function whose name is too long */
     CoffObject *object;
     X64Encoder encoder;
     int needs_stack_probe;
@@ -804,7 +939,7 @@ static void line(Backend *backend, const char *format, ...) {
     va_list arguments;
     char buffer[512];
     if (backend->object != NULL) {
-        diag_error(backend->diagnostics, "ddc.coff.unsupported-assembly", 0,
+        diag_error(backend->diagnostics, "ddc.coff.unsupported-assembly", -1,
                    "direct COFF: unsupported assembly emission");
         return;
     }
@@ -1001,7 +1136,7 @@ static void emit_move(Backend *backend, Loc destination, Loc source, int size, i
         int reg = source.kind == 0 ? source.reg :
                   destination.kind == 0 ? destination.reg : is_float ? SCRATCH_XMM0 : SCRATCH_INT0;
         if (destination.kind > 1 || source.kind > 2 || (is_float && source.kind == 2)) {
-            diag_error(backend->diagnostics, "ddc.coff.unsupported-copy", 0,
+            diag_error(backend->diagnostics, "ddc.coff.unsupported-copy", -1,
                        "direct COFF: unsupported copy");
             return;
         }
@@ -1607,7 +1742,7 @@ static size_t emit_local_jump(Backend *backend, int condition, int label) {
     case XE_BELOW: mnemonic = "jb"; break;
     case XE_LESS ^ 1: mnemonic = "jge"; break;
     default:
-        diag_error(backend->diagnostics, "ddc.internal.unsupported-branch-condition", 0,
+        diag_error(backend->diagnostics, "ddc.internal.unsupported-branch-condition", -1,
                    "unsupported local branch condition");
         return 0;
     }
@@ -2120,7 +2255,7 @@ static int assign_frame(Backend *backend) {
     return 1;
 
 too_large:
-    diag_error(backend->diagnostics, "ddc.backend.stack-frame-too-large", 0,
+    diag_error(backend->diagnostics, "ddc.backend.stack-frame-too-large", function->source_offset,
                "stack frame in '%s' exceeds supported signed 32-bit offsets", function->name);
     return 0;
 }
@@ -2261,7 +2396,7 @@ static int object_symbol(Backend *backend, const char *name, int section,
                          unsigned int offset, int external, int function) {
     int id = coff_symbol(backend->object, name);
     if (!coff_define_symbol(backend->object, id, section, offset, external, function)) {
-        diag_error(backend->diagnostics, "ddc.coff.duplicate-symbol", 0,
+        diag_error(backend->diagnostics, "ddc.coff.duplicate-symbol", -1,
                    "direct COFF: cannot define symbol '%s'", name);
     }
     return id;
@@ -2270,7 +2405,7 @@ static int object_symbol(Backend *backend, const char *name, int section,
 static void object_relocation(Backend *backend, int section, unsigned int offset,
                               int symbol, int type) {
     if (!coff_add_relocation(backend->object, section, offset, symbol, type)) {
-        diag_error(backend->diagnostics, "ddc.coff.invalid-relocation", 0,
+        diag_error(backend->diagnostics, "ddc.coff.invalid-relocation", -1,
                    "direct COFF: invalid relocation");
     }
 }
@@ -2279,7 +2414,7 @@ static int direct_supported(Backend *backend) {
     IrFunc *function = backend->func;
     int cursor;
     if (backend->layout.count == 0 || function->is_variadic) {
-        diag_error(backend->diagnostics, "ddc.coff.unsupported-signature", 0,
+        diag_error(backend->diagnostics, "ddc.coff.unsupported-signature", function->source_offset,
                    "direct COFF: '%s' requires an unsupported signature or has no entry block",
                    function->name);
         return 0;
@@ -2357,7 +2492,7 @@ typedef struct {
 
 static void direct_jump(Backend *backend, DirectLabels *labels, int target) {
     if (target < 0 || target > labels->epilogue) {
-        diag_error(backend->diagnostics, "ddc.coff.invalid-branch-target", 0,
+        diag_error(backend->diagnostics, "ddc.coff.invalid-branch-target", -1,
                    "direct COFF: invalid branch target");
         return;
     }
@@ -2641,7 +2776,7 @@ static void direct_function(Backend *backend) {
     for (index = 0; index < labels.count; index += 1) {
         size_t target = labels.offsets[labels.fixups[index].target];
         if (target == (size_t)-1) {
-            diag_error(backend->diagnostics, "ddc.coff.missing-branch-target", 0,
+            diag_error(backend->diagnostics, "ddc.coff.missing-branch-target", -1,
                        "direct COFF: branch target was not emitted");
         } else {
             xe_patch_rel32(encoder, labels.fixups[index].offset, target);
@@ -2728,7 +2863,15 @@ static void generate_function(Backend *backend, IrFunc *function) {
     }
 
     sb_addf(backend->out, "%s PROC\n", masm_symbol(function->name));
-    backend->label_prefix = function->name;
+    /* Labels are built from the function's name, so a name near ml64's limit
+       would push them past it: such a function's labels use its short alias. */
+    if (masm_name_too_long(function->name)) {
+        snprintf(backend->label_alias, sizeof(backend->label_alias), "%s",
+                 masm_symbol(function->name));
+        backend->label_prefix = backend->label_alias;
+    } else {
+        backend->label_prefix = function->name;
+    }
     emit_prologue(backend);
     for (index = 0; index < backend->layout.count; index += 1) {
         int block = backend->layout.data[index];
@@ -2781,7 +2924,7 @@ int x64_generate_object(IrModule *module, TranslationUnit *unit, Diagnostics *di
         if (global->kind != OBJ_GLOBAL || !global->is_definition) continue;
         alignment = global->align > 0 ? global->align : global->type->align;
         if (alignment < 1 || alignment > 16) {
-            diag_error(diagnostics, "ddc.coff.unsupported-alignment", 0,
+            diag_error(diagnostics, "ddc.coff.unsupported-alignment", global->offset,
                        "direct COFF: unsupported global alignment");
             break;
         }
@@ -2794,7 +2937,7 @@ int x64_generate_object(IrModule *module, TranslationUnit *unit, Diagnostics *di
             int byte_index;
             unsigned long long addend = (unsigned long long)relocation->addend;
             if (relocation->offset < 0 || relocation->offset > global->init_size - 8) {
-                diag_error(diagnostics, "ddc.coff.invalid-initializer-relocation", 0,
+                diag_error(diagnostics, "ddc.coff.invalid-initializer-relocation", global->offset,
                            "direct COFF: invalid initializer relocation");
                 break;
             }
@@ -2806,12 +2949,12 @@ int x64_generate_object(IrModule *module, TranslationUnit *unit, Diagnostics *di
                               coff_symbol(&object, relocation->symbol), COFF_ADDR64);
         }
     }
-    if (backend.encoder.failed) diag_error(diagnostics, "ddc.coff.encoding-failed", 0,
+    if (backend.encoder.failed) diag_error(diagnostics, "ddc.coff.encoding-failed", -1,
                                            "direct COFF: instruction encoding failed");
     sb_init(&error);
     ok = diagnostics->error_count == 0;
     if (ok && !coff_serialize(&object, out, &error)) {
-        diag_error(diagnostics, "ddc.coff.object-write-failed", 0, "direct COFF: %s", error.data);
+        diag_error(diagnostics, "ddc.coff.object-write-failed", -1, "direct COFF: %s", error.data);
         ok = 0;
     }
     sb_free(&error);

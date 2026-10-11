@@ -30,7 +30,7 @@ static void print_usage(void) {
     printf("  -Wall -Wextra    enable the groups those sets name\n");
     printf("  -Werror          treat warnings as errors; -Werror=<group> for one group\n");
     printf("  -w               suppress all warnings\n");
-    printf("  --direct-coff    experimental integer leaf-function object emitter (no ml64)\n");
+    printf("  --direct-coff    experimental direct COFF object emitter (no ml64)\n");
     printf("  --save-temps     keep intermediate .asm and .obj files\n");
     printf("  -v               echo the assembler and linker command lines\n");
     printf("  --version        print the version and exit\n");

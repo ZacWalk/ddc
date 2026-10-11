@@ -121,6 +121,9 @@ struct Node {
     long long case_end; /* ND_CASE upper bound for GNU ranges */
     unsigned char is_default;
     unsigned char has_initializer; /* ND_VAR_DECL had '=', even if `= {}` */
+    /* Stands in for an expression already reported as an error, so checks that
+       would only restate that failure stay silent. */
+    unsigned char is_error;
     int label_id;       /* unique id for ND_CASE and ND_LABEL within a function */
 
     InitElem *init_list; /* ND_VAR_DECL */

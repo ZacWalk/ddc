@@ -99,6 +99,8 @@ one group without fixing its severity, so `-Werror` still promotes it;
 | --- | --- |
 | `ddc.parse.expected-token` | A specific token was required here |
 | `ddc.parse.expected-type-specifier` | Declaration has no type |
+| `ddc.parse.unknown-type-name` | A declaration starts with a name that is neither a type nor declared, as in `itn x`; correct the spelling or declare the type (the declaration is read with type `int` to go on) |
+| `ddc.parse.invalid-type-specifiers` | Type specifiers that name no type together, such as `int char`, `unsigned float` or `long long long`, or a basic type after a struct, union, enum or typedef name |
 | `ddc.parse.unexpected-token-in-expression` | Token cannot start or continue an expression |
 | `ddc.parse.unexpected-top-level-token` | Token cannot begin a external declaration |
 | `ddc.parse.missing-declarator-name` | Declarator declares nothing |
@@ -138,13 +140,16 @@ one group without fixing its severity, so `-Werror` still promotes it;
 | `ddc.sema.redefinition` | Function or object already defined |
 | `ddc.sema.conflicting-declaration` | Declaration disagrees with a previous one |
 | `ddc.sema.array-unknown-size` | Array size cannot be determined |
-| `ddc.sema.excess-initialisers` | More initialisers than array elements |
+| `ddc.sema.excess-initialisers` | More initialisers than the array, struct or union holds |
 | `ddc.sema.non-constant-initialiser` | Static initialiser is not a constant |
 | `ddc.sema.expected-constant` | A constant expression was required |
 | `ddc.sema.unexpected-storage-class` | Storage class not permitted here |
 | `ddc.sema.empty-record` | `struct` or `union` has no members |
+| `ddc.sema.incomplete-member` | A struct or union member has an incomplete type — a record still being defined (often its own), an undefined tag, `void` or a function; use a pointer |
 | `ddc.sema.case-outside-switch` | `case` outside a `switch` |
 | `ddc.sema.default-outside-switch` | `default` outside a `switch` |
+| `ddc.sema.duplicate-case` | Two `case` labels of one `switch` have the same value once converted to the controlling type; remove or change one |
+| `ddc.sema.duplicate-default` | A `switch` has more than one `default` label; keep one |
 | `ddc.sema.break-outside-loop` | `break` outside a loop or `switch` |
 | `ddc.sema.continue-outside-loop` | `continue` outside a loop |
 | `ddc.sema.missing-return-value` | `return;` in a function returning a value |
@@ -164,6 +169,7 @@ one group without fixing its severity, so `-Werror` still promotes it;
 | `ddc.sema.generic-duplicate-default` | More than one `_Generic` `default` |
 | `ddc.sema.constexpr-needs-initialiser` | `constexpr` declared without an initialiser |
 | `ddc.sema.enum-underlying-type` | Enumeration underlying type is not an integer type |
+| `ddc.sema.enum-value-range` | Enumerator value does not fit the enumeration's fixed underlying type, or 32 bits when it has none; give the enumeration a wide enough fixed type |
 | `ddc.sema.invalid-alignment` | `alignas` value is not a positive power of two |
 | `ddc.sema.alignment-too-weak` | `alignas` is weaker than the type's own alignment |
 | `ddc.sema.unexpected-alignas` | `alignas` on a function, parameter or typedef |

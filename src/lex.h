@@ -172,6 +172,10 @@ typedef struct {
     /* A preprocessing number is not required to be a C literal until it
        survives preprocessing. #line, # and inactive branches use its spelling. */
     unsigned char number_error;
+    /* Likewise an unterminated or empty character constant or string literal:
+       an apostrophe in a skipped group, such as "don't" under #if 0, is only
+       reported if the token reaches the parser. */
+    unsigned char literal_error;
     /* Set when the token came from a macro's replacement list: the backtrace
        from the innermost macro outwards. Its offset is then the invocation
        rather than text the user wrote, so source edits must not be suggested
@@ -203,6 +207,9 @@ int lex_preprocessing_file(SourceFile *file, Diagnostics *diagnostics, Arena *ar
                            const LangOptions *options, TokenStream *out);
 /* Reports a deferred malformed-number error, if any. Returns 0 on error. */
 int lex_validate_number(const Token *token, Diagnostics *diagnostics);
+/* Reports a deferred malformed character or string literal, if any. Returns 0
+   on error. */
+int lex_validate_literal(const Token *token, Diagnostics *diagnostics);
 
 const char *token_kind_name(TokenKind kind);
 /* The text a token kind is written as, or NULL for kinds such as an identifier

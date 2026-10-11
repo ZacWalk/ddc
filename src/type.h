@@ -62,8 +62,10 @@ struct Type {
     unsigned char is_variadic;
     unsigned char has_prototype;
     unsigned char has_fixed_underlying; /* C23 `enum E : T` */
+    unsigned char awaits_enumerators;   /* `enum E : T;` seen, its list not yet */
 
     Type *base;       /* pointee, array element, or function return type */
+    Type *underlying; /* TY_ENUM with a fixed underlying type: that type */
     long long length; /* array element count, -1 when unspecified */
 
     Param *params;
@@ -118,6 +120,9 @@ Type *type_usual_arithmetic(Type *left, Type *right);
 int type_equal(const Type *left, const Type *right);
 int type_compatible(const Type *left, const Type *right);
 
+/* Finds the member called `name`. When it lives in an anonymous struct or union
+   member, that anonymous member is returned: look again in its type for the
+   next step of the path. */
 Member *type_find_member(Type *type, const char *name);
 /* Recomputes struct/union layout after all members have been added. */
 void type_finish_record(Type *type);

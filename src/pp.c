@@ -369,7 +369,7 @@ static int paste(Preprocessor *pp, const Token *left, const Token *right, Token 
     /* lex_file appends an EOF token, so a single pasted token gives count 2. */
     if (lex_preprocessing_file(&scratch, &quiet, pp->arena, &pp->options, &tokens) &&
         tokens.count == 2 &&
-        tokens.tokens[0].kind != T_EOF) {
+        tokens.tokens[0].kind != T_EOF && tokens.tokens[0].literal_error == 0) {
         *out = tokens.tokens[0];
         out->offset = left->offset;
         out->has_space = left->has_space;
@@ -718,7 +718,12 @@ typedef struct {
     int offset;
 } CondParser;
 
-static long long cond_ternary(CondParser *cp);
+/* Every evaluation step reports through `is_unsigned` whether its value has an
+   unsigned type. In #if, signed and unsigned integer types act as intmax_t and
+   uintmax_t (C 6.10.1), so that flag decides comparisons, division and right
+   shifts. Arithmetic wraps rather than overflowing: the controlling expression
+   is the user's, and it must not be able to trap the compiler. */
+static long long cond_ternary(CondParser *cp, int *is_unsigned);
 
 static Token *cond_peek(CondParser *cp) {
     static Token eof;
@@ -737,18 +742,24 @@ static int cond_accept(CondParser *cp, TokenKind kind) {
     return 0;
 }
 
-static long long cond_primary(CondParser *cp) {
+static long long cond_primary(CondParser *cp, int *is_unsigned) {
     Token *token = cond_peek(cp);
+    *is_unsigned = 0;
     if (token->kind == T_INT_LIT) {
         cp->pos += 1;
+        /* int acts as intmax_t here, so only a 'u' suffix or a value beyond
+           intmax_t makes a constant unsigned. */
+        *is_unsigned = token->is_unsigned || token->value > 0x7fffffffffffffffull;
         return (long long)token->value;
     }
     if (token->kind == T_CHAR_LIT) {
         cp->pos += 1;
+        /* Every prefixed character constant has an unsigned type on Windows. */
+        *is_unsigned = token->prefix != LIT_PREFIX_NONE;
         return (long long)token->value;
     }
     if (cond_accept(cp, T_LPAREN)) {
-        long long value = cond_ternary(cp);
+        long long value = cond_ternary(cp, is_unsigned);
         if (!cond_accept(cp, T_RPAREN)) {
             diag_error(cp->diagnostics, "ddc.pp.malformed-condition", cp->offset,
                        "expected ')' in preprocessor condition");
@@ -774,16 +785,24 @@ static long long cond_primary(CondParser *cp) {
     return 0;
 }
 
-static long long cond_unary(CondParser *cp) {
-    if (cond_accept(cp, T_BANG)) return !cond_unary(cp);
-    if (cond_accept(cp, T_MINUS)) return -cond_unary(cp);
-    if (cond_accept(cp, T_PLUS)) return cond_unary(cp);
-    if (cond_accept(cp, T_TILDE)) return ~cond_unary(cp);
-    return cond_primary(cp);
+static long long cond_unary(CondParser *cp, int *is_unsigned) {
+    unsigned long long value;
+    if (cond_accept(cp, T_BANG)) {
+        long long operand = cond_unary(cp, is_unsigned);
+        *is_unsigned = 0;
+        return operand == 0;
+    }
+    if (cond_accept(cp, T_MINUS)) {
+        value = (unsigned long long)cond_unary(cp, is_unsigned);
+        return (long long)(0ull - value);
+    }
+    if (cond_accept(cp, T_PLUS)) return cond_unary(cp, is_unsigned);
+    if (cond_accept(cp, T_TILDE)) return ~cond_unary(cp, is_unsigned);
+    return cond_primary(cp, is_unsigned);
 }
 
-static long long cond_binary(CondParser *cp, int precedence) {
-    long long left = cond_unary(cp);
+static long long cond_binary(CondParser *cp, int precedence, int *is_unsigned) {
+    long long left = cond_unary(cp, is_unsigned);
     for (;;) {
         TokenKind kind = cond_peek(cp)->kind;
         int level;
@@ -803,19 +822,38 @@ static long long cond_binary(CondParser *cp, int precedence) {
         if (level < precedence) return left;
         cp->pos += 1;
         {
-            long long right = cond_binary(cp, level + 1);
+            int right_unsigned = 0;
+            long long right = cond_binary(cp, level + 1, &right_unsigned);
+            /* The usual arithmetic conversions, except that a shift keeps the
+               type of its left operand. */
+            int as_unsigned = *is_unsigned || right_unsigned;
+            unsigned long long ul = (unsigned long long)left;
+            unsigned long long ur = (unsigned long long)right;
             switch (kind) {
-            case T_STAR: left = left * right; break;
-            case T_SLASH: left = right != 0 ? left / right : 0; break;
-            case T_PERCENT: left = right != 0 ? left % right : 0; break;
-            case T_PLUS: left = left + right; break;
-            case T_MINUS: left = left - right; break;
-            case T_SHL: left = left << (right & 63); break;
-            case T_SHR: left = left >> (right & 63); break;
-            case T_LT: left = left < right; break;
-            case T_GT: left = left > right; break;
-            case T_LE: left = left <= right; break;
-            case T_GE: left = left >= right; break;
+            case T_STAR: left = (long long)(ul * ur); break;
+            case T_SLASH:
+            case T_PERCENT:
+                if (right == 0) {
+                    left = 0;
+                } else if (as_unsigned) {
+                    left = (long long)(kind == T_SLASH ? ul / ur : ul % ur);
+                } else if (right == -1) {
+                    /* Also the one signed quotient that overflows. */
+                    left = kind == T_SLASH ? (long long)(0ull - ul) : 0;
+                } else {
+                    left = kind == T_SLASH ? left / right : left % right;
+                }
+                break;
+            case T_PLUS: left = (long long)(ul + ur); break;
+            case T_MINUS: left = (long long)(ul - ur); break;
+            case T_SHL: left = (long long)(ul << (right & 63)); break;
+            case T_SHR:
+                left = *is_unsigned ? (long long)(ul >> (right & 63)) : left >> (right & 63);
+                break;
+            case T_LT: left = as_unsigned ? ul < ur : left < right; break;
+            case T_GT: left = as_unsigned ? ul > ur : left > right; break;
+            case T_LE: left = as_unsigned ? ul <= ur : left <= right; break;
+            case T_GE: left = as_unsigned ? ul >= ur : left >= right; break;
             case T_EQ: left = left == right; break;
             case T_NE: left = left != right; break;
             case T_AMP: left = left & right; break;
@@ -825,20 +863,30 @@ static long long cond_binary(CondParser *cp, int precedence) {
             case T_OROR: left = (left != 0) || (right != 0); break;
             default: break;
             }
+            switch (kind) {
+            case T_SHL: case T_SHR: break;
+            case T_LT: case T_GT: case T_LE: case T_GE: case T_EQ: case T_NE:
+            case T_ANDAND: case T_OROR: *is_unsigned = 0; break;
+            default: *is_unsigned = as_unsigned; break;
+            }
         }
     }
 }
 
-static long long cond_ternary(CondParser *cp) {
-    long long condition = cond_binary(cp, 1);
+static long long cond_ternary(CondParser *cp, int *is_unsigned) {
+    long long condition = cond_binary(cp, 1, is_unsigned);
     if (cond_accept(cp, T_QUESTION)) {
-        long long then_value = cond_ternary(cp);
+        int then_unsigned = 0;
+        int else_unsigned = 0;
+        long long then_value = cond_ternary(cp, &then_unsigned);
         long long else_value = 0;
         if (!cond_accept(cp, T_COLON)) {
             diag_error(cp->diagnostics, "ddc.pp.malformed-condition", cp->offset,
                        "expected ':' in preprocessor condition");
         }
-        else_value = cond_ternary(cp);
+        else_value = cond_ternary(cp, &else_unsigned);
+        /* The result has the common type of both arms, whichever is chosen. */
+        *is_unsigned = then_unsigned || else_unsigned;
         return condition != 0 ? then_value : else_value;
     }
     return condition;
@@ -890,6 +938,7 @@ static long long evaluate_condition(Preprocessor *pp, int offset) {
     long long value;
     int index;
     int valid = 1;
+    int is_unsigned = 0;
 
     buf_init(&line);
     while (!raw_at_line_end(pp)) buf_push(&line, pp->input.tokens[pp->input.pos++]);
@@ -899,6 +948,7 @@ static long long evaluate_condition(Preprocessor *pp, int offset) {
     expand_sequence(pp, line.data, line.count, &expanded);
     for (index = 0; index < expanded.count; index += 1) {
         if (!lex_validate_number(&expanded.data[index], pp->diagnostics)) valid = 0;
+        if (!lex_validate_literal(&expanded.data[index], pp->diagnostics)) valid = 0;
     }
 
     cp.tokens = expanded.data;
@@ -906,7 +956,7 @@ static long long evaluate_condition(Preprocessor *pp, int offset) {
     cp.pos = 0;
     cp.diagnostics = pp->diagnostics;
     cp.offset = offset;
-    value = valid ? cond_ternary(&cp) : 0;
+    value = valid ? cond_ternary(&cp, &is_unsigned) : 0;
 
     buf_free(&line);
     buf_free(&expanded);
@@ -1101,6 +1151,14 @@ static void handle_line(Preprocessor *pp, int offset) {
         buf_push(&operands, pp->input.tokens[pp->input.pos++]);
     }
     expand_sequence(pp, operands.data, operands.count, &expanded);
+    {
+        /* A malformed filename literal is reported here, inside the
+           directive, which makes the directive itself malformed below. */
+        int scan;
+        for (scan = 0; scan < expanded.count; scan += 1) {
+            lex_validate_literal(&expanded.data[scan], pp->diagnostics);
+        }
+    }
     valid = (expanded.count == 1 || expanded.count == 2) &&
             line_number(&expanded.data[0], &number);
     if (valid && expanded.count == 2) {
@@ -1138,6 +1196,7 @@ static char *include_name(Preprocessor *pp, int *is_system, int offset) {
     if (token->kind == T_STR_LIT) {
         size_t length = (size_t)token->string_length;
         char *name = (char *)xmalloc(length + 1);
+        lex_validate_literal(token, pp->diagnostics);
         memcpy(name, token->string_data, length);
         name[length] = '\0';
         pp->input.pos += 1;
@@ -1479,7 +1538,11 @@ static void handle_directive(Preprocessor *pp, Conditional *stack, int *depth, T
         pp->input.pos += 1;
         sb_init(&message);
         while (!raw_at_line_end(pp)) {
-            if (message.count > 0) sb_addch(&message, ' ');
+            /* The text as written: tokens that touched, as in don't or a+b,
+               stay together. */
+            if (message.count > 0 && pp->input.tokens[pp->input.pos].has_space) {
+                sb_addch(&message, ' ');
+            }
             spell_token(pp, &message, &pp->input.tokens[pp->input.pos]);
             pp->input.pos += 1;
         }
@@ -1493,7 +1556,9 @@ static void handle_directive(Preprocessor *pp, Conditional *stack, int *depth, T
         pp->input.pos += 1;
         sb_init(&message);
         while (!raw_at_line_end(pp)) {
-            if (message.count > 0) sb_addch(&message, ' ');
+            if (message.count > 0 && pp->input.tokens[pp->input.pos].has_space) {
+                sb_addch(&message, ' ');
+            }
             spell_token(pp, &message, &pp->input.tokens[pp->input.pos]);
             pp->input.pos += 1;
         }
@@ -1597,6 +1662,7 @@ int pp_run(TokenStream *input, SourceFile *primary, Diagnostics *diagnostics, Ar
         }
         for (index = 0; index < result.count; index += 1) {
             if (!lex_validate_number(&result.data[index], diagnostics)) ok = 0;
+            if (!lex_validate_literal(&result.data[index], diagnostics)) ok = 0;
         }
     }
 
