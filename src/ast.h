@@ -4,6 +4,7 @@
 #ifndef DDC_AST_H
 #define DDC_AST_H
 
+#include "lex.h"
 #include "type.h"
 #include "util.h"
 
@@ -68,7 +69,7 @@ typedef enum
 	ND_DEFER,            /* defer statement (N3199); body runs on scope exit */
 	ND_COMPOUND_LITERAL, /* (type){...}; var is the unnamed object */
 	ND_UNREACHABLE,      /* C23 unreachable(); control must not arrive here */
-	ND_ARGS_ADDR,        /* DOS __args(var): the address just past parameter `var` on the stack */
+	ND_ARGS_ADDR,        /* __args(var): the address just past parameter `var` on the stack */
 
 	ND_KIND_COUNT
 } NodeKind;
@@ -83,6 +84,7 @@ struct InitElem
 	Node* expr;
 	const char* raw;
 	int raw_length;
+	int reach; /* on the first element of a list: how far the list's elements extend */
 };
 
 struct Relocation
@@ -121,8 +123,9 @@ struct Node
 	long long int_value; /* ND_NUM, ND_CASE lower bound */
 	double float_value;  /* ND_FNUM */
 
-	const char* label; /* ND_LABEL, ND_GOTO */
-	Node* case_next;   /* ND_SWITCH: chain of ND_CASE nodes */
+	const char* label;            /* ND_LABEL, ND_GOTO */
+	struct FlowPoint* flow_point; /* where the last parse_control_flow found it */
+	Node* case_next;              /* ND_SWITCH: chain of ND_CASE nodes */
 	Node* default_case;
 	long long case_end; /* ND_CASE upper bound for GNU ranges */
 	unsigned char is_default;
@@ -173,6 +176,8 @@ struct Obj
 	char* init_bytes;
 	int init_size;
 	Relocation* relocations;
+	Relocation* last_relocation;
+	unsigned char relocations_unordered; /* one was stored below another */
 
 	/* Functions. */
 	Obj* params;
@@ -188,6 +193,7 @@ typedef struct
 {
 	Obj* globals; /* linked list in declaration order */
 	Arena* arena;
+	LinkLibrary* libraries; /* the object asks the linker for these */
 } TranslationUnit;
 
 const char* node_kind_name(NodeKind kind);

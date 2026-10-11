@@ -94,6 +94,16 @@ endif()
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/ddc_config.h.in"
                "${CMAKE_CURRENT_BINARY_DIR}/generated/ddc_config.h" @ONLY)
 
+# The headers ddc supplies are part of the compiler: crt/ as C strings.
+file(GLOB DDC_CRT_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/crt/*.h")
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/crt_headers.c"
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/crt"
+            "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/generated/crt_headers.c"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_headers.cmake"
+    DEPENDS ${DDC_CRT_HEADERS} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_headers.cmake"
+    VERBATIM)
+
 # Compiler core, kept as a library so the driver and the tests share one build.
 # Its interface is include/ddc.h; its other headers are for ddc's own programs.
 add_library(ddc_core STATIC
@@ -102,9 +112,12 @@ add_library(ddc_core STATIC
     src/constant.c
     src/target.c
     src/lex.c
+    src/crt.c
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/crt_headers.c"
     src/pp.c
     src/type.c
     src/parse.c
+    src/intrin.c
     src/ir.c
     src/lower.c
     src/egraph.c
@@ -282,6 +295,34 @@ if((PROJECT_IS_TOP_LEVEL OR DD_WORKSPACE_BUILD) AND BUILD_TESTING)
                          -Linker "${DDC_LINK}"
                          -LibraryPaths "${DDC_LIB_JOINED}")
         set_tests_properties(ddc_ir_parity PROPERTIES TIMEOUT 180 LABELS ddc)
+
+        foreach(emitter coff masm)
+            add_test(NAME ddc_bootstrap_${emitter}
+                     COMMAND "${DDC_PWSH}" -NoProfile -File
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_bootstrap_tests.ps1"
+                             -Ddc $<TARGET_FILE:ddc>
+                             -SourceDir "${CMAKE_CURRENT_SOURCE_DIR}"
+                             -GeneratedDir "${CMAKE_CURRENT_BINARY_DIR}/generated"
+                             -WorkDir "${CMAKE_CURRENT_BINARY_DIR}/bootstrap-${emitter}"
+                             -Emitter ${emitter})
+            set_tests_properties(ddc_bootstrap_${emitter} PROPERTIES TIMEOUT 900 LABELS ddc)
+        endforeach()
+
+        # In the workspace checkout only: a clone alone has no sibling to build.
+        set(_ddc_vector "${CMAKE_CURRENT_SOURCE_DIR}/../vector-experiments")
+        if(EXISTS "${_ddc_vector}/src/vx_arch_x86.c")
+            foreach(emitter coff masm)
+                add_test(NAME ddc_vector_experiments_${emitter}
+                         COMMAND "${DDC_PWSH}" -NoProfile -File
+                                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_vector_experiments_tests.ps1"
+                                 -Ddc $<TARGET_FILE:ddc>
+                                 -VectorDir "${_ddc_vector}"
+                                 -WorkDir "${CMAKE_CURRENT_BINARY_DIR}/vector-experiments-${emitter}"
+                                 -CMake "${CMAKE_COMMAND}"
+                                 -Emitter ${emitter})
+                set_tests_properties(ddc_vector_experiments_${emitter} PROPERTIES TIMEOUT 300 LABELS ddc)
+            endforeach()
+        endif()
     endif()
     if(DDC_SANITIZE AND MSVC)
         # CTest can be called directly from a shell without vcvarsall; its children still need MSVC's ASan DLL.

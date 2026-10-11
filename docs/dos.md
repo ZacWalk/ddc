@@ -81,7 +81,7 @@ A shift by a count held in a variable is the processor's: an 8086 does not mask 
   `<stdarg.h>` works unchanged: `va_start(ap, last)` is `ap = __args(last)`, and `va_arg` steps `ap` on by the size of
   the type.
 
-Structures and unions are not passed or returned by value, on any target (`ddc.limit.aggregate-argument`,
+Structures and unions are not passed or returned by value on this target (`ddc.limit.aggregate-argument`,
 `ddc.limit.aggregate-return`). ddc inlines no call on this target, so every call keeps this convention.
 
 ## Builtins and the runtime

@@ -41,11 +41,20 @@ typedef struct
 	long long const_value;
 } EClass;
 
+/* An entry of the hash table. Holding the hash here settles most lookups
+   without reading the node. */
+typedef struct
+{
+	unsigned int hash;
+	int node; /* e-node id plus one, or 0 when the slot is free */
+} ETableEntry;
+
 typedef struct
 {
 	ENode* nodes;
 	int node_count;
 	int node_capacity;
+	unsigned short* node_op;       /* e-node id -> its operator, packed for scans of a class */
 	int* node_class;               /* e-node id -> owning class id, canonicalised on rebuild */
 	unsigned char* node_canonical; /* 1 when the node is the unique canonical entry for its tuple */
 
@@ -54,7 +63,7 @@ typedef struct
 	int class_capacity;
 	int* parent; /* union-find */
 
-	int* table; /* hash table of e-node ids, offset by one */
+	ETableEntry* table;
 	int table_size;
 
 	int node_limit;

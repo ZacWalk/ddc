@@ -29,7 +29,8 @@ typedef enum
 	TY_STRUCT,
 	TY_UNION,
 	TY_ENUM,
-	TY_AUTO /* placeholder for C23 `auto`, replaced by the initialiser's type */
+	TY_VECTOR, /* the opaque 128-, 256- and 512-bit vectors of the x64 intrinsics */
+	TY_AUTO    /* placeholder for C23 `auto`, replaced by the initialiser's type */
 } TypeKind;
 
 typedef struct Type Type;
@@ -79,6 +80,12 @@ struct Type
 	const char* tag;
 	Member* members;
 	int member_count;
+
+	/* Each `const struct S`, or other variant of a record or enumeration, is
+	   a copy of the one type its tag declared. `origin` is that type, NULL in
+	   the type itself, and `next_copy` lists its copies from there. */
+	Type* origin;
+	Type* next_copy;
 };
 
 void types_init(Arena* arena);
@@ -99,6 +106,8 @@ Type* type_ullong(void);
 Type* type_float(void);
 Type* type_double(void);
 Type* type_auto(void);
+/* The vector of 16, 32 or 64 bytes. */
+Type* type_vector(int size);
 /* size_t and ptrdiff_t: the integer types as wide as a pointer. */
 Type* type_size_t(void);
 Type* type_ptrdiff_t(void);
@@ -110,7 +119,11 @@ Type* type_array_of(Arena* arena, Type* base, long long length);
 Type* type_function(Arena* arena, Type* return_type);
 Type* type_new_record(Arena* arena, TypeKind kind, const char* tag);
 Type* type_new_enum(Arena* arena, const char* tag);
+/* A copy to qualify or complete separately. A copy of a record or enumeration
+   is still the same type, and is completed with it. */
 Type* type_clone(Arena* arena, Type* source);
+/* Gives every copy of a record or enumeration the content just completed. */
+void type_complete_copies(Type* type);
 
 int type_is_integer(const Type* type);
 int type_is_float(const Type* type);
@@ -134,9 +147,10 @@ int type_compatible(const Type* left, const Type* right);
    member, that anonymous member is returned: look again in its type for the
    next step of the path. */
 Member* type_find_member(Type* type, const char* name);
-/* Recomputes struct/union layout after all members have been added. Returns 0,
+/* Recomputes struct/union layout after all members have been added. No member's
+   own alignment counts for more than `pack`, when that is not 0. Returns 0,
    leaving the record incomplete, when its size is more than an int holds. */
-int type_finish_record(Type* type);
+int type_finish_record(Type* type, int pack);
 
 /* Human readable form used in diagnostics. Result is arena owned. */
 const char* type_to_string(Arena* arena, const Type* type);

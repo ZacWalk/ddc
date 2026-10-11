@@ -10,7 +10,8 @@ enum CoffSection
 	COFF_RDATA = 3,
 	COFF_XDATA = 4,
 	COFF_PDATA = 5,
-	COFF_SECTION_COUNT = 5
+	COFF_DRECTVE = 6, /* options for the linker, not part of the image */
+	COFF_SECTION_COUNT = 6
 };
 
 enum CoffRelocationType

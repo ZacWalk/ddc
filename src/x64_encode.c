@@ -59,7 +59,9 @@ static int memory_valid(X64Encoder* encoder, X64Memory operand)
 	return !encoder->failed;
 }
 
-static void memory_address(X64Encoder* encoder, int reg, X64Memory operand)
+/* A memory operand's ModRM, SIB and displacement. An 8-bit displacement counts
+   `unit` bytes: 1, or the operand's size under EVEX. */
+static void memory_operand(X64Encoder* encoder, int reg, X64Memory operand, int unit)
 {
 	int scale;
 	int mode;
@@ -72,8 +74,10 @@ static void memory_address(X64Encoder* encoder, int reg, X64Memory operand)
 		return;
 	}
 	mode = operand.displacement == 0 && operand.base >= 0 && (operand.base & 7) != 5 ? 0
-	       : operand.displacement >= -128 && operand.displacement <= 127             ? 1
-	                                                                                 : 2;
+	       : operand.displacement % unit == 0 && operand.displacement / unit >= -128 &&
+	               operand.displacement / unit <= 127
+	           ? 1
+	           : 2;
 	if (operand.base == -1) mode = 0;
 	sib = operand.index >= 0 || operand.base == -1 || (operand.base & 7) == 4;
 	byte(encoder, (mode << 6) | ((reg & 7) << 3) | (sib ? 4 : operand.base & 7));
@@ -82,8 +86,13 @@ static void memory_address(X64Encoder* encoder, int reg, X64Memory operand)
 		byte(encoder, (scale << 6) | ((operand.index < 0 ? 4 : operand.index & 7) << 3) |
 		                  (operand.base < 0 ? 5 : operand.base & 7));
 	}
-	if (mode == 1) integer(encoder, (unsigned int)operand.displacement, 1);
+	if (mode == 1) integer(encoder, (unsigned int)(operand.displacement / unit), 1);
 	if (mode == 2 || operand.base == -1) integer(encoder, (unsigned int)operand.displacement, 4);
+}
+
+static void memory_address(X64Encoder* encoder, int reg, X64Memory operand)
+{
+	memory_operand(encoder, reg, operand, 1);
 }
 
 static void memory(X64Encoder* encoder, int opcode, int size, int reg, X64Memory operand)
@@ -587,4 +596,170 @@ void xe_fill_bytes(X64Encoder* encoder)
 {
 	byte(encoder, 0xf3);
 	byte(encoder, 0xaa);
+}
+
+/* ------------------------------------------------- VEX, EVEX and the rest */
+
+static int mandatory_code(int prefix_byte)
+{
+	return prefix_byte == 0x66 ? 1 : prefix_byte == 0xf3 ? 2 : prefix_byte == 0xf2 ? 3 : 0;
+}
+
+/* The VEX prefix, or for 64-byte vectors the EVEX one, and the opcode. `first`
+   is the operand in the prefix, or -1; `index` and `base` extend ModRM. */
+static void vector_prefix(X64Encoder* encoder, X64VectorOp op, int size, int reg, int first, int index, int base)
+{
+	int not_r = reg < 8;
+	int not_x = index < 8;
+	int not_b = base < 8;
+	int last = (first < 0 ? 15 : ~first & 15) << 3 | mandatory_code(op.prefix);
+	if (size == 64)
+	{
+		byte(encoder, 0x62);
+		byte(encoder, not_r << 7 | not_x << 6 | not_b << 5 | 0x10 | op.map);
+		byte(encoder, (op.wide ? 0x80 : 0) | last | 4);
+		byte(encoder, 0x48);
+	}
+	else if (not_x && not_b && !op.wide && op.map == 1)
+	{
+		byte(encoder, 0xc5);
+		byte(encoder, not_r << 7 | last | (size == 32 ? 4 : 0));
+	}
+	else
+	{
+		byte(encoder, 0xc4);
+		byte(encoder, not_r << 7 | not_x << 6 | not_b << 5 | op.map);
+		byte(encoder, (op.wide ? 0x80 : 0) | last | (size == 32 ? 4 : 0));
+	}
+	byte(encoder, op.opcode);
+}
+
+static int vector_valid(X64Encoder* encoder, X64VectorOp op, int size, int first)
+{
+	if ((size != 16 && size != 32 && size != 64) || op.map < 1 || op.map > 3 || first < -1 || first > 15)
+		encoder->failed = 1;
+	return !encoder->failed;
+}
+
+void xe_vector(X64Encoder* encoder, X64VectorOp op, int size, int reg, int first, int rm)
+{
+	if (!vector_valid(encoder, op, size, first) || !valid(encoder, 4, reg) || !valid(encoder, 4, rm)) return;
+	vector_prefix(encoder, op, size, reg, first, -1, rm);
+	byte(encoder, 0xc0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+void xe_vector_memory(X64Encoder* encoder, X64VectorOp op, int size, int reg, int first, X64Memory operand)
+{
+	if (!vector_valid(encoder, op, size, first) || !valid(encoder, 4, reg) || !memory_valid(encoder, operand)) return;
+	vector_prefix(encoder, op, size, reg, first, operand.index, operand.base);
+	memory_operand(encoder, reg, operand, size == 64 ? 64 : 1);
+}
+
+void xe_sse_vector(X64Encoder* encoder, X64VectorOp op, int reg, int rm)
+{
+	if (!vector_valid(encoder, op, 16, -1) || !valid(encoder, 4, reg) || !valid(encoder, 4, rm)) return;
+	prefixed_rex(encoder, op.prefix, 0, reg, -1, rm, 0);
+	byte(encoder, 0x0f);
+	if (op.map != 1) byte(encoder, op.map == 2 ? 0x38 : 0x3a);
+	byte(encoder, op.opcode);
+	byte(encoder, 0xc0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+void xe_byte_immediate(X64Encoder* encoder, int value)
+{
+	if (value < 0 || value > 255) encoder->failed = 1;
+	byte(encoder, value);
+}
+
+/* vmovdqa and vmovdqu, with the 64-bit element names EVEX requires. */
+static X64VectorOp vector_move(int size, int opcode, int aligned)
+{
+	X64VectorOp op;
+	op.prefix = aligned ? 0x66 : 0xf3;
+	op.map = 1;
+	op.wide = (unsigned char)(size == 64);
+	op.opcode = (unsigned char)opcode;
+	return op;
+}
+
+void xe_vector_move(X64Encoder* encoder, int size, int destination, int source)
+{
+	xe_vector(encoder, vector_move(size, 0x6f, 1), size, destination, -1, source);
+}
+
+void xe_vector_load(X64Encoder* encoder, int size, int destination, X64Memory operand)
+{
+	xe_vector_memory(encoder, vector_move(size, 0x6f, 0), size, destination, -1, operand);
+}
+
+void xe_vector_store(X64Encoder* encoder, int size, X64Memory operand, int source)
+{
+	xe_vector_memory(encoder, vector_move(size, 0x7f, 0), size, source, -1, operand);
+}
+
+void xe_vzeroupper(X64Encoder* encoder)
+{
+	byte(encoder, 0xc5);
+	byte(encoder, 0xf8);
+	byte(encoder, 0x77);
+}
+
+void xe_crc32(X64Encoder* encoder, int size, int destination, int source)
+{
+	if (size == 2) encoder->failed = 1;
+	if (!valid(encoder, size, destination) || !valid(encoder, size, source)) return;
+	prefixed_rex(encoder, 0xf2, size == 8, destination, -1, source, size == 1 && source >= 4);
+	byte(encoder, 0x0f);
+	byte(encoder, 0x38);
+	byte(encoder, size == 1 ? 0xf0 : 0xf1);
+	byte(encoder, 0xc0 | ((destination & 7) << 3) | (source & 7));
+}
+
+void xe_cpuid(X64Encoder* encoder)
+{
+	byte(encoder, 0x0f);
+	byte(encoder, 0xa2);
+}
+
+void xe_xgetbv(X64Encoder* encoder)
+{
+	byte(encoder, 0x0f);
+	byte(encoder, 0x01);
+	byte(encoder, 0xd0);
+}
+
+void xe_exchange(X64Encoder* encoder, int size, int address, int reg)
+{
+	X64Memory operand;
+	operand.base = address;
+	operand.index = -1;
+	operand.scale = 1;
+	operand.displacement = 0;
+	memory(encoder, 0x87, size, reg, operand);
+}
+
+static void locked(X64Encoder* encoder, int opcode, int size, int address, int reg)
+{
+	X64Memory operand;
+	if ((size != 4 && size != 8) || address < 0) encoder->failed = 1;
+	if (!valid(encoder, size, reg) || !valid(encoder, 8, address)) return;
+	operand.base = address;
+	operand.index = -1;
+	operand.scale = 1;
+	operand.displacement = 0;
+	byte(encoder, 0xf0);
+	prefix(encoder, size, reg, -1, address, 0);
+	byte(encoder, 0x0f);
+	byte(encoder, opcode);
+	memory_address(encoder, reg, operand);
+}
+
+void xe_locked_compare_exchange(X64Encoder* encoder, int size, int address, int reg)
+{
+	locked(encoder, 0xb1, size, address, reg);
+}
+
+void xe_locked_exchange_add(X64Encoder* encoder, int size, int address, int reg)
+{
+	locked(encoder, 0xc1, size, address, reg);
 }

@@ -15,12 +15,14 @@ dd's; its library follows dd's [memory rules](../../dd/docs/memory.md#the-rules)
 | Constant arithmetic | `constant.c` | integer constant arithmetic shared by `#if`, the parser's constant expressions and the e-graph's folding |
 | Lexer | `lex.c` | tokens, with the language options |
 | Preprocessor | `pp.c` | macros, conditionals, includes, `#line`, `#pragma once` |
+| Supplied headers | `crt.c`, `crt/` | the Windows headers built into the compiler |
 | Types | `type.c`, `ast.h` | the C types laid out for the selected target; the AST |
 | Parser | `parse.c` | parsing and semantic analysis into a typed AST |
 | IR | `ir.c` | SSA IR: dominators, loop depth, block layout, verifier, printer |
 | Lowering | `lower.c` | AST to SSA |
 | Optimiser | `egraph.c`, `opt.c` | the e-graph; rewrite rules, cost model, extraction, code motion, loop passes |
 | Targets | `target.c` | the data model of each target |
+| Intrinsics | `intrin.c` | the table of x64 vector, atomic and system intrinsics |
 | Win64 backend | `x64.c`, `x64_encode.c`, `coff.c` | registers and code; MASM text, or encoded instructions in COFF |
 | DOS backend | `i86.c`, `i86_encode.c` | 16-bit code generation and its encoder and assembler |
 | DOS linker | `dos_link.c` | DOS objects, the runtime, and `.COM` and MZ `.EXE` images |
@@ -89,7 +91,7 @@ with holes and clobbers, empty-trampoline pruning, loop-head alignment and frame
 [optimisation.md](optimisation.md#backend-optimisations).
 
 - R10, R11, XMM4 and XMM5 are scratch, outside the allocator.
-- Phi copies, call arguments and the fixed registers of a block copy or fill move as one parallel copy
+- Phi copies, call arguments and the fixed registers of a long block copy or fill move as one parallel copy
   (`emit_parallel_copy`), so overlapping assignments survive.
 - A frame of 4096 bytes or more is probed with the CRT's `__chkstk`. A function with no calls, frame, stack arguments,
   slots, spills or callee-saved registers has no `rbp` prologue. A frame beyond signed 32-bit offsets is
@@ -115,7 +117,7 @@ and executables still use Microsoft's linker and CRT.
 - Stack frames and nonvolatile register saves, aligned XMM saves among them, get Windows unwind records in `.pdata`
   and `.xdata`, in compact and full-size allocation forms.
 - The output is deterministic, down to a zero timestamp. Zero-filled objects stay in `.data`.
-- What it cannot emit is a `ddc.coff.*` error, never a fall back to MASM. Variadic function definitions are among them.
+- What it cannot emit is a `ddc.coff.*` error, never a fall back to MASM.
 - `-S` cannot be combined with it; `--save-temps` keeps the object, and no assembly file is written.
 
 Every program in `tests/exec` runs through both emitters at `-O0`, `-O2` and `-O3` and must print the same. Unit tests

@@ -55,7 +55,7 @@ static size_t section_header(int section)
 static void test_empty_object(void)
 {
 	static const char names[COFF_SECTION_COUNT][8] = {".text", ".data", ".rdata", ".xdata", ".pdata"};
-	static const uint32_t flags[COFF_SECTION_COUNT] = {0x60500020u, 0xc0500040u, 0x40500040u, 0x40300040u, 0x40300040u};
+	static const uint32_t flags[COFF_SECTION_COUNT] = {0x60500020u, 0xc0700040u, 0x40500040u, 0x40300040u, 0x40300040u};
 	CoffObject object;
 	StrBuf out;
 	StrBuf error;
@@ -256,7 +256,7 @@ static void test_invalid_requests(void)
 	COFF_CHECK(!coff_define_symbol(&object, -1, COFF_TEXT, 0, 1, 0));
 	COFF_CHECK(!coff_define_symbol(&object, 2, COFF_TEXT, 0, 1, 0));
 	COFF_CHECK(!coff_define_symbol(&object, defined, 0, 0, 1, 0));
-	COFF_CHECK(!coff_define_symbol(&object, defined, 6, 0, 1, 0));
+	COFF_CHECK(!coff_define_symbol(&object, defined, COFF_SECTION_COUNT + 1, 0, 1, 0));
 	COFF_CHECK(!coff_define_symbol(&object, defined, COFF_TEXT, 17, 1, 0));
 	COFF_CHECK(!coff_define_symbol(&object, defined, COFF_TEXT, UINT_MAX, 1, 0));
 	COFF_CHECK(!coff_define_symbol(&object, defined, COFF_TEXT, 0, 2, 0));
@@ -307,7 +307,7 @@ static void test_invalid_requests(void)
 	COFF_CHECK(!coff_serialize(&object, &out, &error));
 	COFF_CHECK(strstr(error.data, "outside") != NULL);
 	object.symbols.data[defined].offset = 16;
-	object.symbols.data[defined].section = 6;
+	object.symbols.data[defined].section = COFF_SECTION_COUNT + 1;
 	COFF_CHECK(!coff_serialize(&object, &out, &error));
 	COFF_CHECK(strstr(error.data, "outside") != NULL);
 	object.symbols.data[defined].section = COFF_TEXT;

@@ -1,5 +1,6 @@
 #include "ir.h"
 
+#include "intrin.h"
 #include "target.h"
 
 #include <stdio.h>
@@ -97,12 +98,14 @@ static void init_op_table(void)
 	define_op(IR_VHXOR, "vhxor", 1, 0, 0);
 	define_op(IR_VHMAX, "vhmax", 1, 0, 0);
 	define_op(IR_VHMIN, "vhmin", 1, 0, 0);
+	define_op(IR_VEC, "vec", 1, 0, 0);
 
 	define_op(IR_LOAD, "load", 0, 0, 0);
 	define_op(IR_STORE, "store", 0, 0, 0);
 	define_op(IR_CALL, "call", 0, 0, 0);
 	define_op(IR_MEMCPY, "memcpy", 0, 0, 0);
 	define_op(IR_MEMSET, "memset", 0, 0, 0);
+	define_op(IR_INTRIN, "intrin", 0, 0, 0);
 	define_op(IR_PHI, "phi", 1, 0, 0);
 
 	define_op(IR_JUMP, "jump", 0, 1, 0);
@@ -184,6 +187,8 @@ int ir_type_size(IrType type)
 	case IRT_V2I64:
 	case IRT_V4F32:
 	case IRT_V2F64: return 16;
+	case IRT_V4I64: return 32;
+	case IRT_V8I64: return 64;
 	default: return 0;
 	}
 }
@@ -195,7 +200,7 @@ int ir_type_is_float(IrType type)
 
 int ir_type_is_vector(IrType type)
 {
-	return type >= IRT_V4I32 && type <= IRT_V2F64;
+	return type >= IRT_V4I32 && type <= IRT_V8I64;
 }
 
 int ir_type_uses_xmm(IrType type)
@@ -234,6 +239,8 @@ const char* ir_type_name(IrType type)
 	case IRT_V2I64: return "v2i64";
 	case IRT_V4F32: return "v4f32";
 	case IRT_V2F64: return "v2f64";
+	case IRT_V4I64: return "v4i64";
+	case IRT_V8I64: return "v8i64";
 	default: return "?";
 	}
 }
@@ -1073,6 +1080,11 @@ void ir_print_func(IrFunc* function, StrBuf* out)
 			case IR_GLOBAL_ADDR:
 				sb_addf(out, " %s", inst->symbol != NULL ? inst->symbol : "?");
 				if (inst->imm != 0) sb_addf(out, "+%lld", inst->imm);
+				break;
+			case IR_VEC:
+			case IR_INTRIN:
+				sb_addf(out, " %s", intrinsic_table[inst->imm & 0xffff].name);
+				if (inst->imm >> 16 != 0) sb_addf(out, " #%lld", inst->imm >> 16);
 				break;
 			case IR_JUMP: sb_addf(out, " b%d", inst->target0); break;
 			case IR_BRANCH:

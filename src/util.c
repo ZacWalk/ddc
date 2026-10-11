@@ -558,12 +558,6 @@ uint32_t next_power_of_two(uint32_t value)
 	return result;
 }
 
-uint32_t hash_mix(uint32_t accumulator, uint32_t value)
-{
-	accumulator ^= value + 0x9e3779b9u + (accumulator << 6) + (accumulator >> 2);
-	return accumulator;
-}
-
 uint32_t hash_bytes(const void* data, size_t length, uint32_t seed)
 {
 	const unsigned char* bytes = (const unsigned char*)data;

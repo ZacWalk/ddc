@@ -19,32 +19,34 @@ The optimiser works in three layers:
 ```
 SSA IR from lower.c
   │
+  ├─ expand_block_calls       short memcpy and memset calls -> block operations (win64, -O1 and above)
   ├─ inline_module            once per translation unit (win64, -O1 and above)
   │
   └─ opt_function, for each function:
        1. snapshot_take          a copy of the function to return to
        2. forward_loads          redundant loads and store-to-load forwarding
-       3. if_convert             small pure triangles and diamonds -> IR_SELECT
-       4. vectorize_loops        SSE2 loop vectorisation (-msse2 at -O2 and -O3)
-       5. reduce_strength        affine loop addresses -> stepping pointer phis
-       6. unroll_loops           8x, 4x or 2x in place, or a 4x pre-loop before the original
-       7. forward_loads          the loads unrolling exposes
-       8. import                 every pure value into the e-graph
-       9. saturate               rewrite rules and congruence closure
-      10. extract_best           the cheapest node of each class
-      11. materialise            the chosen expressions, as instructions
-      12. placement              a block for each new instruction
-      13. schedule               the order within each block
-      14. verify_ssa_dominance   on failure, snapshot_restore
-      15. ir_remove_dead_code
-      16. fold_branches          constant branches and trivial phis
+       3. thread_jumps           jumps to a test already decided -> jumps to its outcome
+       4. if_convert             small pure triangles and diamonds -> IR_SELECT
+       5. vectorize_loops        SSE2 loop vectorisation (-msse2 at -O2 and -O3)
+       6. reduce_strength        affine loop addresses -> stepping pointer phis
+       7. unroll_loops           8x, 4x or 2x in place, or a 4x pre-loop before the original
+       8. forward_loads          the loads unrolling exposes
+       9. import                 every pure value into the e-graph
+      10. saturate               rewrite rules and congruence closure
+      11. extract_best           the cheapest node of each class
+      12. materialise            the chosen expressions, as instructions
+      13. placement              a block for each new instruction
+      14. schedule               the order within each block
+      15. verify_ssa_dominance   on failure, snapshot_restore
+      16. ir_remove_dead_code
+      17. fold_branches          constant branches and trivial phis
   │
   └─ x64.c for win64, i86.c for dos (Backend optimisations)
 ```
 
-Steps 3 to 6 run when their options are on ([Levels and target gating](#levels-and-target-gating)). When verification
+Steps 3 to 7 run when their options are on ([Levels and target gating](#levels-and-target-gating)). When verification
 fails, `snapshot_restore` returns the function to its state as `opt_function` began, inlined but untouched by its own
-passes, and steps 15 and 16 do not run.
+passes, and steps 16 and 17 do not run.
 
 ## Levels and target gating
 
@@ -62,6 +64,8 @@ reasons `opt_defaults` gives:
 
 - inlining (callees of up to 48 instructions) and unrolling (up to 32) trade size for speed, and a DOS `.COM` keeps
   its code and data in 64 KB;
+- jump threading and short block operations are tuned for the x86-64 backend, which moves short blocks through a
+  vector register;
 - the DOS target has no `cmov`, so an `IR_SELECT` would become branches again;
 - strength reduction widens 32-bit indices into 64-bit addresses, and division by a constant multiplies through a
   64-bit product: only a 64-bit target computes either.
@@ -84,6 +88,13 @@ such as `if (d != 0) q = a / d;`. Phis and arguments are pure, but enter the e-g
 values do, and so stay where they are.
 
 ## Pre-saturation passes
+
+### Short block calls (`expand_block_calls`)
+
+Runs first in `opt_module`. A direct call of `memcpy`, or of `memset` with a zero byte, becomes `IR_MEMCPY` or
+`IR_MEMSET` when its size is a constant from 1 to 128 (`IR_SMALL_BLOCK`), its pointers have pointer types and the
+unit does not define the function itself. The backend emits a short one in line
+([Backend optimisations](#backend-optimisations)), and the function that made the call may become a leaf.
 
 ### 1. Inlining (`inline_module`)
 
@@ -116,7 +127,22 @@ if-conversion and vectorisation and again after unrolling:
 - It removes the `IR_NOP`s it leaves, so `if_convert` and `vectorize_loops` see arms and bodies without them, and then
   removes dead code.
 
-### 3. If-conversion (`if_convert`)
+### 3. Jump threading (`thread_jumps`)
+
+`a || b` as a condition is a phi of `1` and `b` and a branch on it, and an inlined predicate returns constants that its
+caller tests again. Coming from a block that gives the phi a constant, the branch always goes the same way, so on
+win64 `thread_jumps` sends that block straight to the outcome:
+
+- The testing block (`tested_phi`) holds only phis, constants and at most one `==` or `!=` of a phi with a constant,
+  ends in a branch on it, and makes no value read outside it.
+- It is not a loop header, because going round one would give the loop a second entry.
+- A jump is not moved where it would make a second edge between the same two blocks, whose phi inputs could not be
+  told apart.
+
+It repeats up to 16 times, so a chain of `&&` and `||` threads through. It runs before if-conversion, which would turn
+the phi into an `IR_SELECT` of constants.
+
+### 4. If-conversion (`if_convert`)
 
 On win64, `if_convert` turns small pure triangles and diamonds into `IR_SELECT`, in up to 16 rounds:
 
@@ -127,7 +153,7 @@ On win64, `if_convert` turns small pure triangles and diamonds into `IR_SELECT`,
 - The backend lowers an integer `IR_SELECT` to `cmovcc`, so the branch goes; and a loop body with an `if`, such as a
   `max`, `min` or clamp, becomes the single chain of blocks that `vectorize_loops` and `unroll_loops` transform.
 
-### 4. Opt-in SSE2 auto-vectorisation (`vectorize_loops`)
+### 5. Opt-in SSE2 auto-vectorisation (`vectorize_loops`)
 
 Runs only with `-msse2` at `-O2` or `-O3` on win64. It comes before `reduce_strength` and `unroll_loops`, so array
 accesses still have their index expressions and a vectorised loop is not unrolled again.
@@ -199,7 +225,7 @@ loop that steps its pointer phis and ends when the first reaches its end. The or
 iterations, and runs the whole loop when `vec.check` fails. With a constant `init` and `bound`, `fold_branches` removes
 the tests after saturation.
 
-### 5. Strength reduction (`reduce_strength`)
+### 6. Strength reduction (`reduce_strength`)
 
 `find_counters` finds counted loops: one preheader, one back edge, and a header that tests a counter phi with
 `IR_SLT`, `IR_SLE`, `IR_ULT` or `IR_ULE`, stepping by a constant from 1 to `0x40000000`. `reduce_strength` then
@@ -214,7 +240,7 @@ replaces the loop's affine memory addresses, up to 16 of them, with stepping poi
 - **Division of a counter**: when a signed counter is proved non-negative, `counter / 2^k` and `counter % 2^k` become
   `IR_SHR` and `IR_AND`, without the rounding correction a negative value would need.
 
-### 6. Loop unrolling (`unroll_loops`)
+### 7. Loop unrolling (`unroll_loops`)
 
 Runs after strength reduction, and skips the loops `vectorize_loops` transformed. Its size is the count of
 instructions that differ between copies: those that depend on a phi or have an effect.
@@ -349,6 +375,9 @@ from `split_edges` to `i86_finish`'s branch shortening ([design.md](design.md#th
   `and`, `or`, `xor`, `imul`, or a scalar SSE `add`, `sub`, `mul` or `div`; a 1-, 2- or 4-byte load becomes that of
   `movsx`, `movzx` or `movsxd`. A 128-bit load is never folded into an SSE2 operation, whose memory operand must be
   16-byte aligned; `movdqu` loads it without that requirement.
+- **Short blocks** (`emit_block_in_pieces`): a copy of 1 to 128 bytes, or a fill of that size with zero, moves 16, 8,
+  4, 2 or 1 bytes at a time through `xmm4` or `r11`, its last piece overlapping the one before. It destroys no
+  allocated register. A block of 3 bytes, a longer one, or a fill with another byte uses `rep movsb` or `rep stosb`.
 - **Comparisons, selects and rotations**: a comparison that feeds an `IR_BRANCH` or an integer `IR_SELECT` becomes
   `cmp` with `jcc` or `cmovcc`, never a 0 or 1. A rotation `(x << c) | (x >> (w - c))`, by a constant or a variable
   count, is one `rol`.
@@ -379,7 +408,8 @@ from `split_edges` to `i86_finish`'s branch shortening ([design.md](design.md#th
 | Options for a level and target | `src/opt.c` | `opt_defaults` |
 | `-msse2` | `src/main.c`, `src/driver.c` | `enable_sse2`, `vectorize_sse2` |
 | The module and each function | `src/opt.c` | `opt_module`, `inline_module`, `opt_function` |
-| Load forwarding and if-conversion | `src/opt.c` | `forward_loads`, `if_convert` |
+| Load forwarding, jump threading and if-conversion | `src/opt.c` | `forward_loads`, `thread_jumps`, `if_convert` |
+| Short block calls | `src/opt.c`, `src/x64.c` | `expand_block_calls`, `emit_block_in_pieces` |
 | Vectorising, strength reduction, unrolling | `src/opt.c` | `vectorize_loops`, `reduce_strength`, `unroll_loops` |
 | Purity | `src/ir.c` | `ir_inst_is_pure` |
 | The e-graph | `src/egraph.c` | `egraph_add`, `egraph_union`, `egraph_rebuild` |

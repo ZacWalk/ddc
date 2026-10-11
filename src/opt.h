@@ -10,6 +10,8 @@ typedef struct
 	int node_growth;           /* and per node a function starts with; 0 leaves only max_nodes */
 	int max_iterations;        /* saturation rounds */
 	int inline_limit;          /* instructions a callee may have to be inlined; 0 disables inlining */
+	int expand_blocks;         /* do small memcpy and memset calls in place */
+	int thread_jumps;          /* send a jump past a branch whose outcome it decides */
 	int if_convert;            /* turn small pure diamonds/triangles into IR_SELECT (cmov on win64) */
 	int reduce_strength;       /* turn array addresses in counted loops into pointers that step */
 	int divide_by_multiplying; /* rewrite 32-bit division by a constant as 64-bit multiplication */

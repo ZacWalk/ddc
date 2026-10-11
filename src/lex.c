@@ -79,6 +79,7 @@ static void init_token_names(void)
 	if (token_names_ready) return;
 	for (index = 0; index < T_TOKEN_KIND_COUNT; index += 1) token_names[index] = unknown_name;
 	token_names[T_EOF] = "end of file";
+	token_names[T_OTHER] = "unknown character";
 	token_names[T_IDENT] = "identifier";
 	token_names[T_INT_LIT] = "integer literal";
 	token_names[T_FLOAT_LIT] = "floating literal";
@@ -157,6 +158,7 @@ const char* token_kind_spelling(TokenKind kind)
 	switch (kind)
 	{
 	case T_EOF:
+	case T_OTHER:
 	case T_IDENT:
 	case T_INT_LIT:
 	case T_FLOAT_LIT:
@@ -249,12 +251,31 @@ typedef struct
 	int count;
 	int capacity;
 	LangOptions options;
+	LexFault* faults; /* what is wrong with the token being read, in order */
 } Lexer;
 
 static int lex_offset(const Lexer* lexer, int position)
 {
 	if (position > lexer->length) position = lexer->length;
 	return lexer->file->base + (lexer->physical_offsets != NULL ? lexer->physical_offsets[position] : position);
+}
+
+/* Reports an error, or while preprocessing keeps it on the token: what a
+   skipped group or an unused macro holds need not be valid C. */
+static void lex_fault(Lexer* lexer, const char* code, int offset, const char* message)
+{
+	LexFault** link = &lexer->faults;
+	if (!lexer->preprocessing)
+	{
+		diag_error(lexer->diagnostics, code, offset, "%s", message);
+		return;
+	}
+	while (*link != NULL) link = &(*link)->next;
+	*link = (LexFault*)arena_alloc(lexer->arena, sizeof(LexFault));
+	(*link)->code = code;
+	(*link)->offset = offset;
+	(*link)->message = arena_strndup(lexer->arena, message, strlen(message));
+	(*link)->next = NULL;
 }
 
 static int splice_length(const char* text, int length, int position)
@@ -375,16 +396,18 @@ static unsigned long long read_universal_character(Lexer* lexer, int digits)
 	}
 	if (index != digits)
 	{
-		diag_error(lexer->diagnostics, "ddc.lex.invalid-universal-character", lex_offset(lexer, start),
-		           "\\%c needs %d hexadecimal digits", digits == 4 ? 'u' : 'U', digits);
+		lex_fault(lexer, "ddc.lex.invalid-universal-character", lex_offset(lexer, start),
+		          digits == 4 ? "\\u needs 4 hexadecimal digits" : "\\U needs 8 hexadecimal digits");
 		return 0;
 	}
 	/* C23 6.4.3: a universal character name may not name a surrogate or a code
 	   point outside Unicode. */
 	if (value > 0x10ffffull || (value >= 0xd800ull && value <= 0xdfffull))
 	{
-		diag_error(lexer->diagnostics, "ddc.lex.invalid-universal-character", lex_offset(lexer, start),
-		           "\\%c%0*llX is not a Unicode code point", digits == 4 ? 'u' : 'U', digits, value);
+		char message[64];
+		snprintf(message, sizeof(message), "\\%c%0*llX is not a Unicode code point", digits == 4 ? 'u' : 'U', digits,
+		         value);
+		lex_fault(lexer, "ddc.lex.invalid-universal-character", lex_offset(lexer, start), message);
 		return 0;
 	}
 	return value;
@@ -438,8 +461,7 @@ static unsigned long long read_escape(Lexer* lexer, int* is_code_point)
 			digits += 1;
 		}
 		if (digits == 0)
-			diag_error(lexer->diagnostics, "ddc.lex.invalid-hex-escape", lex_offset(lexer, lexer->pos),
-			           "\\x needs hex digits");
+			lex_fault(lexer, "ddc.lex.invalid-hex-escape", lex_offset(lexer, lexer->pos), "\\x needs hex digits");
 		return value;
 	}
 	case 'a': return 7;
@@ -453,13 +475,15 @@ static unsigned long long read_escape(Lexer* lexer, int* is_code_point)
 	case '?': return '?';
 	case '\n':
 	case '\r':
-		diag_error(lexer->diagnostics, "ddc.lex.unknown-escape", lex_offset(lexer, lexer->pos - 1),
-		           "newline in escape sequence");
+		lex_fault(lexer, "ddc.lex.unknown-escape", lex_offset(lexer, lexer->pos - 1), "newline in escape sequence");
 		return 0;
 	default:
-		diag_error(lexer->diagnostics, "ddc.lex.unknown-escape", lex_offset(lexer, lexer->pos - 1),
-		           "unknown escape sequence '\\%c'", c);
+	{
+		char message[40];
+		snprintf(message, sizeof(message), "unknown escape sequence '\\%c'", c);
+		lex_fault(lexer, "ddc.lex.unknown-escape", lex_offset(lexer, lexer->pos - 1), message);
 		return (unsigned long long)(c < 0 ? 0 : c);
+	}
 	}
 }
 
@@ -472,8 +496,13 @@ static unsigned long long read_escape(Lexer* lexer, int* is_code_point)
 
 int lex_validate_literal(const Token* token, Diagnostics* diagnostics)
 {
+	const LexFault* fault;
 	/* The error belongs to the opening quote, after any encoding prefix. */
 	int quote = token->offset + (token->prefix == LIT_PREFIX_U8 ? 2 : token->prefix == LIT_PREFIX_NONE ? 0 : 1);
+	for (fault = token->fault; fault != NULL; fault = fault->next)
+	{
+		diag_error(diagnostics, fault->code, fault->offset, "%s", fault->message);
+	}
 	switch (token->literal_error)
 	{
 	case LITERAL_UNTERMINATED_STRING:
@@ -483,7 +512,7 @@ int lex_validate_literal(const Token* token, Diagnostics* diagnostics)
 		diag_error(diagnostics, "ddc.lex.unterminated-char", quote, "unterminated character literal");
 		return 0;
 	case LITERAL_EMPTY_CHAR: diag_error(diagnostics, "ddc.lex.empty-char", quote, "empty character literal"); return 0;
-	default: return 1;
+	default: return token->fault == NULL;
 	}
 }
 
@@ -643,8 +672,10 @@ static void lex_number(Lexer* lexer, Token* token)
 		scratch[write] = '\0';
 		token->real = strtod(scratch, &end);
 		if (*end != '\0') valid = 0;
-		limit = token->is_float32 ? FLT_MAX : DBL_MAX;
-		if (token->real > limit || token->real < -limit) valid = 0;
+		/* Rounding comes first: FLT_MAX is usually written a little above its
+		   exact value. */
+		limit = DBL_MAX;
+		if (token->real > limit || (token->is_float32 && (double)(float)token->real > limit)) valid = 0;
 	}
 	else
 	{
@@ -836,8 +867,7 @@ static unsigned long long read_source_code_point(Lexer* lexer)
 	unsigned long long value = decode_utf8(lexer->text, lexer->length, &index, &ok);
 	if (!ok)
 	{
-		diag_error(lexer->diagnostics, "ddc.lex.invalid-utf8", lex_offset(lexer, start),
-		           "the literal is not valid UTF-8");
+		lex_fault(lexer, "ddc.lex.invalid-utf8", lex_offset(lexer, start), "the literal is not valid UTF-8");
 		lexer->pos += 1;
 		return 0;
 	}
@@ -956,8 +986,9 @@ static void lex_char(Lexer* lexer, Token* token, int prefix)
 			}
 			if (code_point > limit)
 			{
-				diag_error(lexer->diagnostics, "ddc.lex.multi-unit-char", lex_offset(lexer, start),
-				           "this character does not fit one %d-byte code unit", width);
+				char message[64];
+				snprintf(message, sizeof(message), "this character does not fit one %d-byte code unit", width);
+				lex_fault(lexer, "ddc.lex.multi-unit-char", lex_offset(lexer, start), message);
 				code_point = 0;
 			}
 			value = (long long)code_point;
@@ -969,8 +1000,8 @@ static void lex_char(Lexer* lexer, Token* token, int prefix)
 	if (count == 0 && token->literal_error == 0) token->literal_error = LITERAL_EMPTY_CHAR;
 	if (count > 1 && prefix != LIT_PREFIX_NONE && token->literal_error == 0)
 	{
-		diag_error(lexer->diagnostics, "ddc.lex.multi-unit-char", lex_offset(lexer, start),
-		           "a prefixed character constant holds exactly one character");
+		lex_fault(lexer, "ddc.lex.multi-unit-char", lex_offset(lexer, start),
+		          "a prefixed character constant holds exactly one character");
 	}
 	token->kind = T_CHAR_LIT;
 	token->prefix = (unsigned char)prefix;
@@ -1195,6 +1226,7 @@ static int lex_file_mode(SourceFile* file, Diagnostics* diagnostics, Arena* aren
 	lexer.count = 0;
 	lexer.capacity = 0;
 	lexer.options = *options;
+	lexer.faults = NULL;
 	splice_source(&lexer);
 
 	for (;;)
@@ -1212,6 +1244,7 @@ static int lex_file_mode(SourceFile* file, Diagnostics* diagnostics, Arena* aren
 		token.at_line_start = (unsigned char)lexer.line_start;
 		token.has_space = (unsigned char)(lexer.pos != before_trivia || token.at_line_start);
 		lexer.line_start = 0;
+		lexer.faults = NULL;
 
 		{
 			/* u8, u, U and L are ordinary identifier characters until a quote
@@ -1245,8 +1278,8 @@ static int lex_file_mode(SourceFile* file, Diagnostics* diagnostics, Arena* aren
 				{
 					if (quote == '\'' && prefix == LIT_PREFIX_U8 && lexer.options.standard < LANG_C23)
 					{
-						diag_error(diagnostics, "ddc.lex.u8-char-requires-c23", lex_offset(&lexer, start),
-						           "u8 character constants need --std=c23");
+						lex_fault(&lexer, "ddc.lex.u8-char-requires-c23", lex_offset(&lexer, start),
+						          "u8 character constants need --std=c23");
 					}
 					lexer.pos += prefix_length;
 					if (quote == '"')
@@ -1258,6 +1291,7 @@ static int lex_file_mode(SourceFile* file, Diagnostics* diagnostics, Arena* aren
 						lex_char(&lexer, &token, prefix);
 					}
 					token.text = literal_spelling(&lexer, start, arena);
+					token.fault = lexer.faults;
 					token.length = lex_offset(&lexer, lexer.pos - 1) + 1 - token.offset;
 					push_token(&lexer, token);
 					continue;
@@ -1290,13 +1324,17 @@ static int lex_file_mode(SourceFile* file, Diagnostics* diagnostics, Arena* aren
 			token.kind = lex_punctuator(&lexer);
 			if (token.kind == T_EOF)
 			{
-				diag_error(diagnostics, "ddc.lex.unexpected-character", lex_offset(&lexer, start),
-				           "unexpected character '%c'", c);
+				char message[32];
+				snprintf(message, sizeof(message), "unexpected character '%c'", c);
+				lex_fault(&lexer, "ddc.lex.unexpected-character", lex_offset(&lexer, start), message);
 				lexer.pos += 1;
-				continue;
+				if (!preprocessing) continue;
+				token.kind = T_OTHER;
+				token.text = arena_strndup(arena, lexer.text + start, 1);
 			}
 		}
 
+		token.fault = lexer.faults;
 		token.length = lex_offset(&lexer, lexer.pos - 1) + 1 - token.offset;
 		push_token(&lexer, token);
 	}
@@ -1309,6 +1347,7 @@ static int lex_file_mode(SourceFile* file, Diagnostics* diagnostics, Arena* aren
 	out->tokens = lexer.tokens;
 	out->count = lexer.count;
 	out->arena = arena;
+	out->libraries = NULL;
 	return diagnostics->error_count == 0;
 }
 

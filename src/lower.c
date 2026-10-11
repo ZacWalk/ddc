@@ -8,6 +8,7 @@
    work with from the very first instruction. */
 #include "lower.h"
 #include "constant.h"
+#include "intrin.h"
 #include "parse.h"
 #include "target.h"
 
@@ -76,11 +77,14 @@ typedef struct
 	int* slot_of_local; /* local slot index -> stack slot, or -1 */
 	IrType* type_of_local;
 	unsigned char* in_memory;
+	int* reference_of_local; /* local slot index -> pointer to an object the caller owns, or IR_NONE */
+	int return_pointer;      /* where a structure returned in memory goes, or IR_NONE */
 } Lower;
 
 static int lower_expression(Lower* lower, Node* node);
 static void lower_statement(Lower* lower, Node* node);
 static int lower_address(Lower* lower, Node* node);
+static int frame_address(Lower* lower, int slot);
 static void lower_initializer(Lower* lower, Obj* object, InitElem* elements);
 
 /* ------------------------------------------------------------- type mapping */
@@ -109,6 +113,7 @@ static IrType ir_type_of(Type* type)
 		return ir_integer_type(type->size);
 	case TY_FLOAT: return IRT_F32;
 	case TY_DOUBLE: return IRT_F64;
+	case TY_VECTOR: return type->size == 16 ? IRT_V2I64 : type->size == 32 ? IRT_V4I64 : IRT_V8I64;
 	case TY_PTR:
 	case TY_ARRAY:
 	case TY_FUNC: return ir_pointer_type();
@@ -125,6 +130,58 @@ static IrType int_ir(void)
 static int type_needs_memory(Type* type)
 {
 	return type != NULL && (type->kind == TY_ARRAY || type->kind == TY_STRUCT || type->kind == TY_UNION);
+}
+
+static int is_aggregate(Type* type)
+{
+	return type != NULL && (type->kind == TY_STRUCT || type->kind == TY_UNION);
+}
+
+/* The x64 convention passes a structure of 1, 2, 4 or 8 bytes as an integer of
+   that size, whatever its members, and any other by address. */
+static int passes_as_integer(Type* type)
+{
+	return is_aggregate(type) && (type->size == 1 || type->size == 2 || type->size == 4 || type->size == 8);
+}
+
+static int passes_by_reference(Type* type)
+{
+	return is_aggregate(type) && !passes_as_integer(type);
+}
+
+/* The type a value of a C type has as an argument or a result. */
+static IrType passed_type(Type* type)
+{
+	if (passes_as_integer(type)) return ir_integer_type(type->size);
+	return is_aggregate(type) ? ir_pointer_type() : ir_type_of(type);
+}
+
+static int is_vector(Type* type)
+{
+	return type != NULL && type->kind == TY_VECTOR;
+}
+
+/* As passed_type, for an argument: a vector is passed by address, although it
+   is returned in a register. */
+static IrType argument_type(Type* type)
+{
+	return is_vector(type) ? ir_pointer_type() : passed_type(type);
+}
+
+/* The instruction that makes a zero of a type, with imm 0. */
+static IrOp zero_op(IrType type)
+{
+	return ir_type_is_float(type) ? IR_FCONST : ir_type_is_vector(type) ? IR_VZERO : IR_CONST;
+}
+
+/* The DOS target has no convention for structures by value. */
+static int refuse_by_value(Lower* lower, Type* type, int offset, int is_return)
+{
+	if (!is_aggregate(type) || target_kind() != TARGET_DOS) return 0;
+	diag_error(lower->diagnostics, is_return ? "ddc.limit.aggregate-return" : "ddc.limit.aggregate-argument", offset,
+	           is_return ? "returning aggregates by value is not supported on this target"
+	                     : "passing aggregates by value is not supported on this target");
+	return 1;
 }
 
 /* ------------------------------------------------------- block bookkeeping */
@@ -317,8 +374,7 @@ static int read_variable_recursive(Lower* lower, int variable, int block)
 	{
 		/* Unreachable or entry read of an uninitialised variable. */
 		IrType local_type = lower->type_of_local[variable];
-		value = ir_make(function, ir_type_is_float(local_type) ? IR_FCONST : IR_CONST, local_type, IR_NONE, IR_NONE,
-		                IR_NONE);
+		value = ir_make(function, zero_op(local_type), local_type, IR_NONE, IR_NONE, IR_NONE);
 		function->insts[value].imm = 0;
 		ir_attach_front(function, block, value);
 		write_variable(lower, variable, block, value);
@@ -428,8 +484,8 @@ static void remove_trivial_phis(IrFunc* function)
 					int terminator = entry_block->instructions.count > 0
 					                     ? entry_block->instructions.data[entry_block->instructions.count - 1]
 					                     : IR_NONE;
-					same = ir_make(function, ir_type_is_float((IrType)inst->type) ? IR_FCONST : IR_CONST,
-					               (IrType)inst->type, IR_NONE, IR_NONE, IR_NONE);
+					same = ir_make(function, zero_op((IrType)inst->type), (IrType)inst->type, IR_NONE, IR_NONE,
+					               IR_NONE);
 					function->insts[same].imm = 0;
 					function->insts[same].block = function->entry;
 					if (terminator != IR_NONE && ir_is_terminator((IrOp)function->insts[terminator].op))
@@ -613,7 +669,7 @@ static int lower_address(Lower* lower, Node* node)
 		if (object == NULL) return IR_NONE;
 		lower_initializer(lower, object, node->init_list);
 		if (lower->current_block == IR_NONE) return IR_NONE;
-		return ir_emit_frame_addr(lower->func, open_block(lower), lower->slot_of_local[object->slot]);
+		return frame_address(lower, lower->slot_of_local[object->slot]);
 	}
 	case ND_VAR:
 	{
@@ -622,6 +678,7 @@ static int lower_address(Lower* lower, Node* node)
 		if (object->kind == OBJ_LOCAL)
 		{
 			int slot = lower->slot_of_local[object->slot];
+			if (lower->reference_of_local[object->slot] != IR_NONE) return lower->reference_of_local[object->slot];
 			if (slot < 0)
 			{
 				diag_error(lower->diagnostics, "ddc.internal.address-of-register-local", node->offset,
@@ -629,7 +686,7 @@ static int lower_address(Lower* lower, Node* node)
 				           object->name != NULL ? object->name : "?");
 				return emit_const(lower, ir_pointer_type(), 0);
 			}
-			return ir_emit_frame_addr(lower->func, open_block(lower), slot);
+			return frame_address(lower, slot);
 		}
 		return ir_emit_global_addr(lower->func, open_block(lower), object->name, 0);
 	}
@@ -644,9 +701,26 @@ static int lower_address(Lower* lower, Node* node)
 		return emit(lower, IR_ADD, ir_pointer_type(), base, offset, IR_NONE);
 	}
 	default:
+		/* The value of a structure expression is the address of an object that
+		   holds it, which is how `f().member` reads its member. */
+		if (is_aggregate(node->type)) return lower_expression(lower, node);
 		diag_error(lower->diagnostics, "ddc.type.not-addressable", node->offset, "expression is not addressable");
 		return emit_const(lower, ir_pointer_type(), 0);
 	}
+}
+
+static int frame_address(Lower* lower, int slot)
+{
+	int address = ir_emit_frame_addr(lower->func, open_block(lower), slot);
+	int align = lower->func->slots[slot].align;
+	if (align > 16)
+	{
+		int bias = emit_const(lower, ir_pointer_type(), align - 16);
+		int mask = emit_const(lower, ir_pointer_type(), -(long long)align);
+		address = emit(lower, IR_ADD, ir_pointer_type(), address, bias, IR_NONE);
+		address = emit(lower, IR_AND, ir_pointer_type(), address, mask, IR_NONE);
+	}
+	return address;
 }
 
 static int emit_typed_load(Lower* lower, Type* type, int address)
@@ -661,6 +735,13 @@ static int emit_typed_store(Lower* lower, Type* type, int address, int value)
 	int id = ir_emit_store(lower->func, open_block(lower), ir_type_of(type), address, value, 0);
 	if (type != NULL && type->is_volatile) lower->func->insts[id].flags |= IR_FLAG_VOLATILE;
 	return id;
+}
+
+/* A stack slot. The frame is 16-byte aligned, so a stricter one has room for
+   frame_address to align within it. */
+static int new_slot(Lower* lower, int size, int align, const char* name)
+{
+	return ir_slot_new(lower->func, align > 16 ? size + align - 16 : size, align, name);
 }
 
 /* Loads the value of an lvalue expression. */
@@ -873,7 +954,8 @@ static int lower_conditional(Lower* lower, Node* node)
 	pairs[1] = then_value;
 	pairs[2] = else_exit;
 	pairs[3] = else_value;
-	return ir_emit_phi(lower->func, join, ir_type_of(node->type), pairs, 2);
+	return ir_emit_phi(lower->func, join, is_aggregate(node->type) ? ir_pointer_type() : ir_type_of(node->type), pairs,
+	                   2);
 }
 
 static Obj* direct_function(Node* node)
@@ -896,6 +978,141 @@ static Obj* direct_function(Node* node)
 	return NULL;
 }
 
+static void lower_aggregate_copy(Lower* lower, int destination, int source, int size)
+{
+	if (lower->current_block == IR_NONE) return;
+	int id = emit(lower, IR_MEMCPY, IRT_VOID, destination, source, IR_NONE);
+	lower->func->insts[id].imm = size;
+}
+
+/* A stack slot for a structure passed or returned by value, aligned as the
+   convention requires of one passed by address. */
+static int aggregate_temporary(Lower* lower, Type* type)
+{
+	return new_slot(lower, type->size, type->align > 16 ? type->align : 16, NULL);
+}
+
+static int lower_argument(Lower* lower, Node* argument)
+{
+	int value;
+	if (refuse_by_value(lower, argument->type, argument->offset, 0))
+	{
+		return emit_const(lower, ir_pointer_type(), 0);
+	}
+	value = lower_expression(lower, argument);
+	if (lower->current_block != IR_NONE && is_vector(argument->type))
+	{
+		int copy = frame_address(lower, aggregate_temporary(lower, argument->type));
+		ir_emit_store(lower->func, open_block(lower), passed_type(argument->type), copy, value, 0);
+		return copy;
+	}
+	if (lower->current_block == IR_NONE || !is_aggregate(argument->type)) return value;
+	if (passes_as_integer(argument->type))
+	{
+		return ir_emit_load(lower->func, open_block(lower), passed_type(argument->type), value, 0);
+	}
+	/* The callee owns what it is given and may write to it, so it gets a copy.
+	   A call's result is one already. */
+	if (argument->kind != ND_CALL)
+	{
+		int copy = frame_address(lower, aggregate_temporary(lower, argument->type));
+		lower_aggregate_copy(lower, copy, value, argument->type->size);
+		value = copy;
+	}
+	return value;
+}
+
+static char signature_letter(IrType type)
+{
+	switch (type)
+	{
+	case IRT_VOID: return 'v';
+	case IRT_I8: return 'b';
+	case IRT_I32: return 'i';
+	case IRT_I64: return 'l';
+	case IRT_V2I64: return 'x';
+	case IRT_V4I64: return 'y';
+	case IRT_V8I64: return 'z';
+	default: return '?';
+	}
+}
+
+static int signature_accepts(char letter, Type* type)
+{
+	char given = signature_letter(ir_type_of(type));
+	if (letter == '#') return given == 'i';
+	if (letter == 'p') return type->kind == TY_PTR;
+	return given == letter;
+}
+
+/* The intrinsic a call names: one the program declares as it is, and does not
+   define. Anything else is an ordinary call. */
+static int called_intrinsic(Obj* function)
+{
+	const char* signature;
+	Param* parameter;
+	int row;
+	if (target_kind() != TARGET_WIN64 || function == NULL || function->is_definition || function->type == NULL ||
+	    !function->type->has_prototype || function->type->is_variadic)
+		return -1;
+	row = intrinsic_find(function->name);
+	if (row < 0) return -1;
+	signature = intrinsic_table[row].signature;
+	if (!signature_accepts(signature[0], function->type->base)) return -1;
+	signature += 1;
+	for (parameter = function->type->params; parameter != NULL; parameter = parameter->next)
+	{
+		if (*signature == '\0' || !signature_accepts(*signature, parameter->type)) return -1;
+		signature += 1;
+	}
+	return *signature == '\0' ? row : -1;
+}
+
+static int lower_intrinsic(Lower* lower, Node* node, int row)
+{
+	const Intrinsic* intrinsic = &intrinsic_table[row];
+	IrType type = ir_type_of(node->type);
+	Node* argument = node->args;
+	int values[3];
+	long long constant = 0;
+	int count = 0;
+	int index;
+	int id;
+	values[0] = IR_NONE;
+	values[1] = IR_NONE;
+	values[2] = IR_NONE;
+	for (index = 1; intrinsic->signature[index] != '\0' && argument != NULL; index += 1, argument = argument->next)
+	{
+		if (intrinsic->signature[index] == '#')
+		{
+			int faulted = 0;
+			if (!parse_constant_integer(argument, &constant, &faulted) || faulted || constant < 0 || constant > 255)
+			{
+				diag_error(lower->diagnostics, "ddc.sema.intrinsic-immediate", argument->offset,
+				           "argument %d of '%s' must be a constant from 0 to 255", index, intrinsic->name);
+				constant = 0;
+			}
+			continue;
+		}
+		values[count] = lower_expression(lower, argument);
+		if (lower->current_block == IR_NONE) return IR_NONE;
+		count += 1;
+	}
+	switch (intrinsic->form)
+	{
+	case INTRINSIC_ZERO: return emit(lower, IR_VZERO, type, IR_NONE, IR_NONE, IR_NONE);
+	case INTRINSIC_LOAD: return ir_emit_load(lower->func, open_block(lower), type, values[0], 0);
+	case INTRINSIC_STORE:
+		return ir_emit_store(lower->func, open_block(lower), (IrType)lower->func->insts[values[1]].type, values[0],
+		                     values[1], 0);
+	default: break;
+	}
+	id = emit(lower, intrinsic->form >= INTRINSIC_FIRST_EFFECT ? IR_INTRIN : IR_VEC, type, values[0], values[1],
+	          values[2]);
+	lower->func->insts[id].imm = row | (constant << 16);
+	return id;
+}
+
 static int lower_call(Lower* lower, Node* node)
 {
 	IntVec arguments;
@@ -904,8 +1121,12 @@ static int lower_call(Lower* lower, Node* node)
 	int callee = IR_NONE;
 	int result;
 	int is_variadic = 0;
+	int returned = IR_NONE;
 	Node* target = node->lhs;
 	Obj* function = direct_function(target);
+
+	int intrinsic = called_intrinsic(function);
+	if (intrinsic >= 0) return lower_intrinsic(lower, node, intrinsic);
 
 	intvec_init(&arguments);
 	while (target != NULL && target->kind == ND_CAST) target = target->lhs;
@@ -927,30 +1148,24 @@ static int lower_call(Lower* lower, Node* node)
 		callee = lower_expression(lower, node->lhs);
 	}
 
+	if (is_aggregate(node->type) && lower->current_block != IR_NONE)
+	{
+		refuse_by_value(lower, node->type, node->offset, 1);
+		returned = frame_address(lower, aggregate_temporary(lower, node->type));
+		if (passes_by_reference(node->type)) intvec_push(&arguments, returned);
+	}
 	for (argument = node->args; argument != NULL; argument = argument->next)
 	{
 		if (lower->current_block == IR_NONE) break;
-		if (type_needs_memory(argument->type))
-		{
-			diag_error(lower->diagnostics, "ddc.limit.aggregate-argument", argument->offset,
-			           "passing aggregates by value is not supported");
-			intvec_push(&arguments, emit_const(lower, ir_pointer_type(), 0));
-			continue;
-		}
-		intvec_push(&arguments, lower_expression(lower, argument));
+		intvec_push(&arguments, lower_argument(lower, argument));
 	}
 	if (lower->current_block == IR_NONE)
 	{
 		intvec_free(&arguments);
 		return IR_NONE;
 	}
-	if (type_needs_memory(node->type))
-	{
-		diag_error(lower->diagnostics, "ddc.limit.aggregate-return", node->offset,
-		           "returning aggregates by value is not supported");
-	}
 
-	result = ir_emit_call(lower->func, open_block(lower), ir_type_of(node->type), symbol, callee, arguments.data,
+	result = ir_emit_call(lower->func, open_block(lower), passed_type(node->type), symbol, callee, arguments.data,
 	                      arguments.count);
 	if (is_variadic) lower->func->insts[result].flags |= IR_FLAG_VARIADIC_CALL;
 	if (function != NULL && function->is_noreturn)
@@ -960,14 +1175,13 @@ static int lower_call(Lower* lower, Node* node)
 		lower->current_block = IR_NONE;
 	}
 	intvec_free(&arguments);
-	return lower->current_block != IR_NONE ? result : IR_NONE;
-}
-
-static void lower_aggregate_copy(Lower* lower, int destination, int source, int size)
-{
-	if (lower->current_block == IR_NONE) return;
-	int id = emit(lower, IR_MEMCPY, IRT_VOID, destination, source, IR_NONE);
-	lower->func->insts[id].imm = size;
+	if (lower->current_block == IR_NONE) return IR_NONE;
+	if (returned == IR_NONE) return result;
+	if (passes_as_integer(node->type))
+	{
+		ir_emit_store(lower->func, open_block(lower), passed_type(node->type), returned, result, 0);
+	}
+	return returned;
 }
 
 static int lower_compound_assign(Lower* lower, Node* node)
@@ -1076,7 +1290,7 @@ static int lower_post_increment(Lower* lower, Node* node)
 static int parameter_index(Lower* lower, Obj* parameter)
 {
 	Obj* local;
-	int index = 0;
+	int index = lower->return_pointer != IR_NONE;
 	for (local = lower->function_obj->locals; local != NULL && index < lower->func->param_count; local = local->next)
 	{
 		if (local->slot < 0) continue;
@@ -1241,14 +1455,14 @@ static void lower_initializer(Lower* lower, Obj* object, InitElem* elements)
 
 	if (type_needs_memory(object->type))
 	{
-		int base = ir_emit_frame_addr(lower->func, open_block(lower), slot);
+		int base = frame_address(lower, slot);
 		int zero = emit_const(lower, IRT_I8, 0);
 		int id = emit(lower, IR_MEMSET, IRT_VOID, base, zero, IR_NONE);
 		lower->func->insts[id].imm = object->type->size;
 	}
 	for (element = elements; element != NULL; element = element->next)
 	{
-		int base = ir_emit_frame_addr(lower->func, open_block(lower), slot);
+		int base = frame_address(lower, slot);
 		int address = base;
 		if (element->offset != 0)
 		{
@@ -1605,6 +1819,19 @@ static void lower_statement(Lower* lower, Node* node)
 		   Building SSA during this walk gives that for free. */
 		if (node->lhs != NULL) value = lower_expression(lower, node->lhs);
 		if (lower->current_block == IR_NONE) return;
+		if (node->lhs != NULL && is_aggregate(node->lhs->type))
+		{
+			Type* type = node->lhs->type;
+			if (lower->return_pointer != IR_NONE)
+			{
+				lower_aggregate_copy(lower, lower->return_pointer, value, type->size);
+				value = lower->return_pointer;
+			}
+			else
+			{
+				value = ir_emit_load(lower->func, open_block(lower), passed_type(type), value, 0);
+			}
+		}
 		defer_run_down_to(lower, 0);
 		if (lower->current_block == IR_NONE) return;
 		ir_emit_return(lower->func, open_block(lower), value);
@@ -1818,26 +2045,18 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 	int index;
 	int entry;
 	int slot_count;
+	int hidden = passes_by_reference(type->base) && target_kind() != TARGET_DOS;
 
 	lower->function_obj = object;
-	lower->func = ir_func_new(module, object->name, ir_type_of(type->base), type->param_count);
+	lower->return_pointer = IR_NONE;
+	lower->func = ir_func_new(module, object->name, passed_type(type->base), type->param_count + hidden);
 	lower->func->is_variadic = type->is_variadic;
 	lower->func->is_static = object->is_static;
 	lower->func->source_offset = object->offset;
-	/* A structure or union has no way in or out of a function by value, so a
-	   definition that takes or returns one is refused as its calls are. */
-	if (type_needs_memory(type->base))
-	{
-		diag_error(lower->diagnostics, "ddc.limit.aggregate-return", object->offset,
-		           "returning aggregates by value is not supported");
-	}
+	refuse_by_value(lower, type->base, object->offset, 1);
 	for (param = type->params; param != NULL; param = param->next)
 	{
-		if (type_needs_memory(param->type))
-		{
-			diag_error(lower->diagnostics, "ddc.limit.aggregate-argument", param->offset,
-			           "passing aggregates by value is not supported");
-		}
+		refuse_by_value(lower, param->type, param->offset, 0);
 	}
 	if (!target_model()->has_floating)
 	{
@@ -1865,7 +2084,12 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 	lower->slot_of_local = (int*)xmalloc(sizeof(int) * (size_t)slot_count);
 	lower->type_of_local = (IrType*)xmalloc(sizeof(IrType) * (size_t)slot_count);
 	lower->in_memory = (unsigned char*)xcalloc((size_t)slot_count, 1);
-	for (index = 0; index < slot_count; index += 1) lower->slot_of_local[index] = -1;
+	lower->reference_of_local = (int*)xmalloc(sizeof(int) * (size_t)slot_count);
+	for (index = 0; index < slot_count; index += 1)
+	{
+		lower->slot_of_local[index] = -1;
+		lower->reference_of_local[index] = IR_NONE;
+	}
 	for (index = object->local_count; index < lower->var_count; index += 1)
 	{
 		lower->type_of_local[index] = int_ir();
@@ -1883,32 +2107,65 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 	}
 	mark_address_taken(lower, object->body);
 
-	for (local = object->locals; local != NULL; local = local->next)
-	{
-		if (local->slot < 0 || !lower->in_memory[local->slot]) continue;
-		lower->slot_of_local[local->slot] = ir_slot_new(lower->func, local->type->size,
-		                                                local->align > 0 ? local->align : local->type->align,
-		                                                local->name);
-	}
-
 	entry = new_block(lower, "entry");
 	lower->sealed[entry] = 1;
 	lower->entered[entry] = 1;
 	lower->current_block = entry;
 
-	/* Bind incoming parameters. */
-	index = 0;
-	for (local = object->locals; local != NULL && index < type->param_count; local = local->next)
+	if (hidden)
+	{
+		lower->func->param_types[0] = ir_pointer_type();
+		lower->return_pointer = ir_emit(lower->func, entry, IR_ARG, ir_pointer_type(), IR_NONE, IR_NONE, IR_NONE);
+		lower->func->insts[lower->return_pointer].imm = 0;
+	}
+
+	/* A structure passed by address is the caller's copy, made for this call,
+	   and is the parameter itself. */
+	index = hidden;
+	for (local = object->locals; local != NULL && index < lower->func->param_count; local = local->next)
+	{
+		if (local->slot < 0) continue;
+		if (passes_by_reference(local->type))
+		{
+			int value = ir_emit(lower->func, entry, IR_ARG, ir_pointer_type(), IR_NONE, IR_NONE, IR_NONE);
+			lower->func->insts[value].imm = index;
+			lower->reference_of_local[local->slot] = value;
+		}
+		index += 1;
+	}
+
+	for (local = object->locals; local != NULL; local = local->next)
+	{
+		if (local->slot < 0 || !lower->in_memory[local->slot]) continue;
+		if (lower->reference_of_local[local->slot] != IR_NONE) continue;
+		lower->slot_of_local[local->slot] = new_slot(lower, local->type->size,
+		                                             local->align > 0 ? local->align : local->type->align, local->name);
+	}
+
+	/* Bind the other incoming parameters. */
+	index = hidden;
+	for (local = object->locals; local != NULL && index < lower->func->param_count; local = local->next)
 	{
 		int value;
+		IrType passed = argument_type(local->type);
 		if (local->slot < 0) continue;
-		lower->func->param_types[index] = ir_type_of(local->type);
-		value = ir_emit(lower->func, entry, IR_ARG, ir_type_of(local->type), IR_NONE, IR_NONE, IR_NONE);
+		lower->func->param_types[index] = passed;
+		if (lower->reference_of_local[local->slot] != IR_NONE)
+		{
+			index += 1;
+			continue;
+		}
+		value = ir_emit(lower->func, entry, IR_ARG, passed, IR_NONE, IR_NONE, IR_NONE);
 		lower->func->insts[value].imm = index;
+		if (is_vector(local->type))
+		{
+			passed = passed_type(local->type);
+			value = ir_emit_load(lower->func, entry, passed, value, 0);
+		}
 		if (lower->in_memory[local->slot])
 		{
-			int address = ir_emit_frame_addr(lower->func, entry, lower->slot_of_local[local->slot]);
-			ir_emit_store(lower->func, entry, ir_type_of(local->type), address, value, 0);
+			int address = frame_address(lower, lower->slot_of_local[local->slot]);
+			ir_emit_store(lower->func, entry, passed, address, value, 0);
 		}
 		else
 		{
@@ -1924,8 +2181,12 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 	{
 		if (type->base != NULL && type->base->kind != TY_VOID)
 		{
-			int zero = ir_type_is_float(ir_type_of(type->base)) ? emit_fconst(lower, ir_type_of(type->base), 0.0)
-			                                                    : emit_const(lower, ir_type_of(type->base), 0);
+			IrType passed = passed_type(type->base);
+			int zero = lower->return_pointer;
+			if (zero == IR_NONE)
+			{
+				zero = emit(lower, zero_op(passed), passed, IR_NONE, IR_NONE, IR_NONE);
+			}
 			ir_emit_return(lower->func, open_block(lower), zero);
 		}
 		else
@@ -1961,6 +2222,7 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 	for (index = 0; index < slot_count; index += 1) xfree(lower->defs[index].values);
 	xfree(lower->defs);
 	xfree(lower->slot_of_local);
+	xfree(lower->reference_of_local);
 	xfree(lower->type_of_local);
 	xfree(lower->in_memory);
 	xfree(lower->sealed);

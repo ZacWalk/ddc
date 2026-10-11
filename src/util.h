@@ -114,6 +114,5 @@ void util_fail_allocation_after(size_t allocations);
 /* Rounds up to the next power of two, used for hash table growth. */
 uint32_t next_power_of_two(uint32_t value);
 uint32_t hash_bytes(const void* data, size_t length, uint32_t seed);
-uint32_t hash_mix(uint32_t accumulator, uint32_t value);
 
 #endif

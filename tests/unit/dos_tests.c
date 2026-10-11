@@ -617,6 +617,14 @@ static void library_tests(void)
 	      "a program that does not fit 64 KiB is refused");
 	ddc_dos_result_free(result, &test_heap);
 
+	check(!compile_one(
+			  "char a[30000][30000];\nchar b[30000][30000];\nchar c[30000][30000];\nchar d[30000][30000];\n"
+			  "char e[30000][30000];\nint main(void) { return a[0][0] + b[0][0] + c[0][0] + d[0][0] + e[0][0]; }\n",
+			  &options, &result) &&
+	          mentions(&result->diagnostics_json, "\"ddc.dos.image-too-large\""),
+	      "sizes that would overflow an int are still too large");
+	ddc_dos_result_free(result, &test_heap);
+
 	/* Small-model MZ .EXE: separate 64 KiB code and data segments. */
 	{
 		ddc_dos_options exe_options;

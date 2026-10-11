@@ -10,7 +10,7 @@ void egraph_init(EGraph* graph, int node_limit)
 	memset(graph, 0, sizeof(*graph));
 	graph->node_limit = node_limit > 0 ? node_limit : 200000;
 	graph->table_size = 1024;
-	graph->table = (int*)xcalloc((size_t)graph->table_size, sizeof(int));
+	graph->table = (ETableEntry*)xcalloc((size_t)graph->table_size, sizeof(ETableEntry));
 }
 
 void egraph_free(EGraph* graph)
@@ -19,6 +19,7 @@ void egraph_free(EGraph* graph)
 	for (index = 0; index < graph->class_count; index += 1) intvec_free(&graph->classes[index].nodes);
 	xfree(graph->classes);
 	xfree(graph->nodes);
+	xfree(graph->node_op);
 	xfree(graph->node_class);
 	xfree(graph->node_canonical);
 	xfree(graph->parent);
@@ -56,6 +57,11 @@ int egraph_class_count(EGraph* graph)
 	return count;
 }
 
+static unsigned int hash_mix(unsigned int accumulator, unsigned int value)
+{
+	return accumulator ^ (value + 0x9e3779b9u + (accumulator << 6) + (accumulator >> 2));
+}
+
 static unsigned int node_hash(const ENode* node)
 {
 	unsigned int hash = hash_mix(2166136261u, node->op);
@@ -89,57 +95,59 @@ static int node_equal(const ENode* left, const ENode* right)
 
 static void table_grow(EGraph* graph);
 
-/* Inserts a node id into the hash table. Returns the id of an existing
-   identical node, or the inserted id. */
-static int table_insert(EGraph* graph, int node_id)
+/* Inserts a node id, whose node hashes to `hash`, into the hash table.
+   Returns the id of an existing identical node, or the inserted id. */
+static int table_insert(EGraph* graph, int node_id, unsigned int hash)
 {
-	unsigned int hash;
 	unsigned int mask;
 	unsigned int slot;
 	if ((graph->node_count + 1) * 2 >= graph->table_size) table_grow(graph);
-	hash = node_hash(&graph->nodes[node_id]);
 	mask = (unsigned int)graph->table_size - 1;
 	slot = hash & mask;
 	for (;;)
 	{
-		int entry = graph->table[slot];
-		if (entry == 0)
+		ETableEntry* entry = &graph->table[slot];
+		if (entry->node == 0)
 		{
-			graph->table[slot] = node_id + 1;
+			entry->hash = hash;
+			entry->node = node_id + 1;
 			return node_id;
 		}
-		if (node_equal(&graph->nodes[entry - 1], &graph->nodes[node_id])) return entry - 1;
+		if (entry->hash == hash && node_equal(&graph->nodes[entry->node - 1], &graph->nodes[node_id]))
+			return entry->node - 1;
 		slot = (slot + 1) & mask;
 	}
 }
 
 static void table_grow(EGraph* graph)
 {
+	ETableEntry* old = graph->table;
+	int old_size = graph->table_size;
+	unsigned int mask;
 	int index;
-	graph->table_size = graph->table_size * 2;
-	xfree(graph->table);
-	graph->table = (int*)xcalloc((size_t)graph->table_size, sizeof(int));
-	for (index = 0; index < graph->node_count; index += 1)
+	graph->table_size = old_size * 2;
+	graph->table = (ETableEntry*)xcalloc((size_t)graph->table_size, sizeof(ETableEntry));
+	mask = (unsigned int)graph->table_size - 1;
+	for (index = 0; index < old_size; index += 1)
 	{
-		unsigned int mask;
 		unsigned int slot;
-		if (!graph->node_canonical[index]) continue;
-		mask = (unsigned int)graph->table_size - 1;
-		slot = node_hash(&graph->nodes[index]) & mask;
-		while (graph->table[slot] != 0) slot = (slot + 1) & mask;
-		graph->table[slot] = index + 1;
+		if (old[index].node == 0) continue;
+		slot = old[index].hash & mask;
+		while (graph->table[slot].node != 0) slot = (slot + 1) & mask;
+		graph->table[slot] = old[index];
 	}
+	xfree(old);
 }
 
-static int table_lookup(EGraph* graph, const ENode* node)
+static int table_lookup(EGraph* graph, const ENode* node, unsigned int hash)
 {
 	unsigned int mask = (unsigned int)graph->table_size - 1;
-	unsigned int slot = node_hash(node) & mask;
+	unsigned int slot = hash & mask;
 	for (;;)
 	{
-		int entry = graph->table[slot];
-		if (entry == 0) return -1;
-		if (node_equal(&graph->nodes[entry - 1], node)) return entry - 1;
+		const ETableEntry* entry = &graph->table[slot];
+		if (entry->node == 0) return -1;
+		if (entry->hash == hash && node_equal(&graph->nodes[entry->node - 1], node)) return entry->node - 1;
 		slot = (slot + 1) & mask;
 	}
 }
@@ -279,7 +287,7 @@ int egraph_find_node(EGraph* graph, int class_id, unsigned short op)
 	for (index = 0; index < graph->classes[root].nodes.count; index += 1)
 	{
 		int node_id = graph->classes[root].nodes.data[index];
-		if (graph->nodes[node_id].op == op) return node_id;
+		if (graph->node_op[node_id] == op) return node_id;
 	}
 	return -1;
 }
@@ -288,6 +296,7 @@ int egraph_add(EGraph* graph, unsigned short op, IrType type, const int* childre
                const char* symbol)
 {
 	ENode node;
+	unsigned int hash;
 	int existing;
 	int node_id;
 	int class_id;
@@ -319,7 +328,8 @@ int egraph_add(EGraph* graph, unsigned short op, IrType type, const int* childre
 		if (node.children[index] < 0) return EG_NO_CLASS;
 	}
 
-	existing = table_lookup(graph, &node);
+	hash = node_hash(&node);
+	existing = table_lookup(graph, &node, hash);
 	if (existing >= 0) return egraph_find(graph, graph->node_class[existing]);
 	if (graph->node_count >= graph->node_limit)
 	{
@@ -330,18 +340,21 @@ int egraph_add(EGraph* graph, unsigned short op, IrType type, const int* childre
 	{
 		graph->node_capacity = graph->node_capacity != 0 ? graph->node_capacity * 2 : 256;
 		graph->nodes = (ENode*)xrealloc(graph->nodes, (size_t)graph->node_capacity * sizeof(ENode));
+		graph->node_op = (unsigned short*)xrealloc(graph->node_op,
+		                                           (size_t)graph->node_capacity * sizeof(unsigned short));
 		graph->node_class = (int*)xrealloc(graph->node_class, (size_t)graph->node_capacity * sizeof(int));
 		graph->node_canonical = (unsigned char*)xrealloc(graph->node_canonical, (size_t)graph->node_capacity);
 	}
 	node_id = graph->node_count;
 	graph->nodes[node_id] = node;
+	graph->node_op[node_id] = op;
 	graph->node_canonical[node_id] = 1;
 	graph->node_count += 1;
 
 	class_id = new_class(graph, type);
 	graph->node_class[node_id] = class_id;
 	intvec_push(&graph->classes[class_id].nodes, node_id);
-	table_insert(graph, node_id);
+	table_insert(graph, node_id, hash);
 
 	if (fold_node(graph, &node, &folded))
 	{
@@ -405,7 +418,7 @@ void egraph_rebuild(EGraph* graph)
 			graph->table_size *= 2;
 		}
 		xfree(graph->table);
-		graph->table = (int*)xcalloc((size_t)graph->table_size, sizeof(int));
+		graph->table = (ETableEntry*)xcalloc((size_t)graph->table_size, sizeof(ETableEntry));
 
 		for (index = 0; index < graph->node_count; index += 1)
 		{
@@ -417,7 +430,7 @@ void egraph_rebuild(EGraph* graph)
 				node->children[child] = egraph_find(graph, node->children[child]);
 			}
 			graph->node_class[index] = egraph_find(graph, graph->node_class[index]);
-			duplicate = table_insert(graph, index);
+			duplicate = table_insert(graph, index, node_hash(node));
 			graph->node_canonical[index] = (unsigned char)(duplicate == index);
 			if (duplicate != index)
 			{

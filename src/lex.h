@@ -9,6 +9,7 @@
 typedef enum
 {
 	T_EOF = 0,
+	T_OTHER, /* a character that starts no other preprocessing token */
 	T_IDENT,
 	T_INT_LIT,
 	T_FLOAT_LIT,
@@ -172,6 +173,17 @@ int lex_widen_literal(const char* bytes, int length, int width, StrBuf* out);
 
 typedef struct PPHideSet PPHideSet;
 
+/* An error met while lexing a preprocessing token, reported only if the token
+   survives preprocessing. */
+typedef struct LexFault LexFault;
+struct LexFault
+{
+	const char* code;
+	int offset;
+	const char* message;
+	LexFault* next;
+};
+
 typedef struct
 {
 	TokenKind kind;
@@ -191,6 +203,7 @@ typedef struct
 	unsigned char char_units;
 	unsigned char at_line_start; /* first token on its logical line */
 	unsigned char has_space;     /* whitespace preceded this token */
+	unsigned char pack;          /* #pragma pack in effect here, or 0 */
 	/* A preprocessing number is not required to be a C literal until it
 	   survives preprocessing. #line, # and inactive branches use its spelling. */
 	unsigned char number_error;
@@ -198,6 +211,9 @@ typedef struct
 	   an apostrophe in a skipped group, such as "don't" under #if 0, is only
 	   reported if the token reaches the parser. */
 	unsigned char literal_error;
+	/* What is wrong inside the literal, or that the character starts no token
+	   (T_OTHER), kept for the same reason. */
+	const LexFault* fault;
 	/* Set when the token came from a macro's replacement list: the backtrace
 	   from the innermost macro outwards. Its offset is then the invocation
 	   rather than text the user wrote, so source edits must not be suggested
@@ -216,11 +232,20 @@ typedef struct
 	const PPHideSet* hide;
 } Token;
 
+/* Libraries named by #pragma comment(lib, "name"), in order. */
+typedef struct LinkLibrary LinkLibrary;
+struct LinkLibrary
+{
+	const char* name;
+	LinkLibrary* next;
+};
+
 typedef struct
 {
 	Token* tokens;
 	int count;
 	Arena* arena;
+	LinkLibrary* libraries;
 } TokenStream;
 
 /* Tokenises the whole file. Returns 0 when a lexical error was reported. */

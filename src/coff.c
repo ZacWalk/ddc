@@ -4,12 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char* const section_names[COFF_SECTION_COUNT] = {".text", ".data", ".rdata", ".xdata", ".pdata"};
+static const char* const section_names[COFF_SECTION_COUNT] = {".text",  ".data",  ".rdata",
+                                                              ".xdata", ".pdata", ".drectve"};
 
-static const uint32_t section_flags[COFF_SECTION_COUNT] = {0x60500020u, 0xc0500040u, 0x40500040u, 0x40300040u,
-                                                           0x40300040u};
+static const uint32_t section_flags[COFF_SECTION_COUNT] = {0x60500020u, 0xc0700040u, 0x40500040u,
+                                                           0x40300040u, 0x40300040u, 0x00100a00u};
 
-static const unsigned int section_alignments[COFF_SECTION_COUNT] = {16, 16, 16, 4, 4};
+static const unsigned int section_alignments[COFF_SECTION_COUNT] = {16, 64, 16, 4, 4, 1};
 
 typedef struct
 {
@@ -22,7 +23,13 @@ typedef struct
 
 static int valid_section(int section)
 {
-	return section >= COFF_TEXT && section <= COFF_PDATA;
+	return section >= COFF_TEXT && section <= COFF_SECTION_COUNT;
+}
+
+/* .drectve is written only when there is something to ask of the linker. */
+static int written_sections(const CoffObject* object)
+{
+	return object->sections[COFF_DRECTVE - 1].count != 0 ? COFF_SECTION_COUNT : COFF_SECTION_COUNT - 1;
 }
 
 static int relocation_width(int type)
@@ -157,7 +164,7 @@ int coff_add_relocation(CoffObject* object, int section, unsigned int offset, in
 
 static int validate_layout(CoffObject* object, CoffLayout* layout, StrBuf* error)
 {
-	uint64_t position = 20u + 40u * COFF_SECTION_COUNT;
+	uint64_t position = 20u + 40u * (uint32_t)written_sections(object);
 	uint64_t string_size = 4;
 	int section;
 	int index;
@@ -191,6 +198,8 @@ static int validate_layout(CoffObject* object, CoffLayout* layout, StrBuf* error
 		}
 		if (bytes->count != 0)
 		{
+			/* The flags carry the section's alignment; in the file 16 is enough. */
+			if (alignment > 16) alignment = 16;
 			position = (position + alignment - 1) & ~((uint64_t)alignment - 1);
 			if (position > UINT32_MAX)
 			{
@@ -348,13 +357,13 @@ int coff_serialize(CoffObject* object, StrBuf* out, StrBuf* error)
 	if (!validate_layout(object, &layout, error)) return 0;
 	sb_init(&result);
 	put_u16(&result, 0x8664u);
-	put_u16(&result, COFF_SECTION_COUNT);
+	put_u16(&result, (unsigned int)written_sections(object));
 	put_u32(&result, 0);
 	put_u32(&result, layout.symbol_offset);
 	put_u32(&result, (uint32_t)object->symbols.count);
 	put_u16(&result, 0);
 	put_u16(&result, 0);
-	for (section = 0; section < COFF_SECTION_COUNT; section += 1)
+	for (section = 0; section < written_sections(object); section += 1)
 	{
 		put_name(&result, section_names[section]);
 		put_u32(&result, 0);

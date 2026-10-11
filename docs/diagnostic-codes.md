@@ -93,6 +93,8 @@ promotes it; `-Wno-error=<group>` is what pins a group to a warning.
 | `ddc.pp.malformed-define` | `#define` has no macro name, or a bad parameter list |
 | `ddc.pp.malformed-line` | `#line` needs a decimal from 1 to 2147483647, then optionally an ordinary string |
 | `ddc.pp.malformed-pragma-once` | Extra tokens follow `#pragma once`; remove them |
+| `ddc.pp.malformed-pragma-pack` | `#pragma pack` takes `()`, `(n)`, `(push)`, `(push, n)` or `(pop)`, with n 1, 2, 4, 8 or 16 |
+| `ddc.pp.malformed-pragma-comment` | `#pragma comment` takes `(lib, "name")` |
 | `ddc.pp.file-identity` | The physical identity of a `#pragma once` file cannot be read |
 | `ddc.pp.malformed-condition` | `#if` expression is not a valid constant expression, or has tokens after it |
 | `ddc.pp.unbalanced-conditional` | `#else`, `#elif` or `#endif` without `#if`, or an unterminated `#if` |
@@ -127,6 +129,7 @@ promotes it; `-Wno-error=<group>` is what pins a group to a warning.
 | `ddc.type.expected-integer` | Operator requires an integer operand |
 | `ddc.type.invalid-shift-operand` | Shift operand is not an integer |
 | `ddc.type.invalid-comparison` | Operands cannot be compared |
+| `ddc.type.invalid-conversion` | No conversion exists between the two types |
 | `ddc.type.invalid-negation` | Unary `-` needs an arithmetic operand |
 | `ddc.type.invalid-bitnot` | `~` needs an integer operand |
 | `ddc.type.invalid-switch-condition` | `switch` needs an integer condition |
@@ -157,6 +160,7 @@ promotes it; `-Wno-error=<group>` is what pins a group to a warning.
 | `ddc.sema.unexpected-storage-class` | Storage class not permitted here |
 | `ddc.sema.empty-record` | `struct` or `union` has no members |
 | `ddc.sema.incomplete-member` | Member type incomplete (an undefined tag, its own record), `void` or a function |
+| `ddc.sema.incomplete-type` | The size of an incomplete type is needed |
 | `ddc.sema.case-outside-switch` | `case` outside a `switch` |
 | `ddc.sema.default-outside-switch` | `default` outside a `switch` |
 | `ddc.sema.duplicate-case` | Two `case` labels of one `switch` are equal once converted to its controlling type |
@@ -188,7 +192,8 @@ promotes it; `-Wno-error=<group>` is what pins a group to a warning.
 | `ddc.sema.unused-variable` | A local never named after its declaration (group `unused`) |
 | `ddc.sema.unused-parameter` | A parameter never named (group `unused-parameter`) |
 | `ddc.sema.shadowed-declaration` | Declaration hides one from an enclosing scope (group `shadow`) |
-| `ddc.sema.invalid-args-builtin` | DOS: `__args` is given something other than a parameter of the function it is in |
+| `ddc.sema.intrinsic-immediate` | A vector intrinsic's immediate operand is not a constant from 0 to 255 |
+| `ddc.sema.invalid-args-builtin` | `__args`, which `va_start` uses, is given something other than a parameter of the function it is in |
 
 An enumerator must fit the enumeration's fixed underlying type, or without one an `int`, signed or unsigned: 32 bits
 for Windows and 16 for DOS. `[[maybe_unused]]` on a declaration silences either unused report; so does writing
@@ -215,8 +220,9 @@ Valid C that ddc does not accept; [c23-conformance.md](c23-conformance.md#not-su
 | Code | Meaning |
 | --- | --- |
 | `ddc.limit.bit-fields` | Bit-fields |
-| `ddc.limit.aggregate-argument` | Passing a struct or union by value |
-| `ddc.limit.aggregate-return` | Returning a struct or union by value |
+| `ddc.limit.flexible-array-initialiser` | Initialising a structure's flexible array member |
+| `ddc.limit.aggregate-argument` | DOS: passing a struct or union by value |
+| `ddc.limit.aggregate-return` | DOS: returning a struct or union by value |
 | `ddc.limit.over-alignment` | An `alignas` stricter than the target honours: 16 bytes for Windows, 2 for DOS |
 | `ddc.limit.thread-local` | `thread_local` / `_Thread_local` storage |
 | `ddc.limit.floating-point` | DOS: floating point at run time; a constant expression may still fold through `double` |

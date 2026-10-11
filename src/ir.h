@@ -29,6 +29,8 @@ typedef enum
 	IRT_V2I64,
 	IRT_V4F32,
 	IRT_V2F64,
+	IRT_V4I64, /* 256 and 512 bits, which only the intrinsics produce */
+	IRT_V8I64,
 	IRT_TYPE_COUNT
 } IrType;
 
@@ -109,6 +111,7 @@ typedef enum
 	IR_VHXOR,    /* horizontal bitwise XOR across lanes of vector arg0 -> scalar `type` */
 	IR_VHMAX,    /* horizontal signed i32 maximum across lanes of v4i32 arg0 -> i32 */
 	IR_VHMIN,    /* horizontal signed i32 minimum across lanes of v4i32 arg0 -> i32 */
+	IR_VEC,      /* a pure x64 intrinsic; imm = its row in intrin.h, plus an immediate << 16 */
 
 	/* Memory and calls. */
 	IR_LOAD,   /* arg0 = address, imm = byte offset */
@@ -116,6 +119,7 @@ typedef enum
 	IR_CALL,   /* symbol, or arg0 when indirect; extra = arguments */
 	IR_MEMCPY, /* arg0 = dst, arg1 = src, imm = size */
 	IR_MEMSET, /* arg0 = dst, arg1 = byte value, imm = size */
+	IR_INTRIN, /* an x64 intrinsic with an effect; imm = its row in intrin.h */
 
 	IR_PHI, /* extra holds (predecessor block, value) pairs */
 
@@ -129,6 +133,10 @@ typedef enum
 } IrOp;
 
 #define IR_NONE (-1)
+
+/* The largest block that x64 copies or clears without a call or a string
+   instruction. */
+#define IR_SMALL_BLOCK 128
 
 /* Instruction flags. */
 #define IR_FLAG_VOLATILE 0x0001u

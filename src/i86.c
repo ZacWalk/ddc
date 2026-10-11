@@ -1014,6 +1014,8 @@ static int try_assign(Gen* gen, Allocator* allocator, int value)
 	int part;
 	int partners[2];
 	int which;
+	int released = IR_NONE;
+	int released_owned[PARTS];
 	partners[0] = coalescing_partner(gen, value, 0);
 	partners[1] = coalescing_partner(gen, value, 1);
 
@@ -1035,6 +1037,12 @@ static int try_assign(Gen* gen, Allocator* allocator, int value)
 		}
 		if (shared > 0)
 		{
+			for (part = 0; part < PARTS; part += 1)
+			{
+				int reg = gen->regs[partner * PARTS + part];
+				released_owned[part] = reg >= 0 && allocator->owner[reg] == partner;
+			}
+			released = partner;
 			release(gen, allocator, partner);
 			break;
 		}
@@ -1066,11 +1074,17 @@ static int try_assign(Gen* gen, Allocator* allocator, int value)
 		}
 		if (choice < 0)
 		{
-			for (part = 0; part < PARTS; part += 1)
+			for (part = 0; part < PARTS; part += 1) gen->regs[value * PARTS + part] = -1;
+			/* The operand is still live up to this instruction, which reads
+			   it, so it takes back what it gave up: otherwise the caller
+			   could evict nothing and hand its registers to another value. */
+			if (released != IR_NONE)
 			{
-				int reg = gen->regs[value * PARTS + part];
-				if (reg >= 0 && allocator->owner[reg] == value) allocator->owner[reg] = -1;
-				gen->regs[value * PARTS + part] = -1;
+				for (part = 0; part < PARTS; part += 1)
+				{
+					if (released_owned[part]) allocator->owner[gen->regs[released * PARTS + part]] = released;
+				}
+				intvec_push(&allocator->active, released);
 			}
 			return 0;
 		}

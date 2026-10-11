@@ -155,9 +155,46 @@ static char store_bytes(char* out, int count)
 	return (char)(first + second + third);
 }
 
+/* A value that could take over an operand's register, but finds no second
+   register for its high word, leaves the operand's register alone. */
+static volatile unsigned long gl1 = 0x11112222UL;
+static volatile unsigned long gl2 = 0x33334444UL;
+static volatile unsigned long gl3 = 0x01010101UL;
+static volatile unsigned long gl4 = 0x00020003UL;
+static volatile unsigned long gl5;
+static volatile unsigned long gl6;
+static volatile unsigned long gl7;
+static volatile unsigned long gl8;
+static volatile int shifted;
+static volatile int divided;
+static volatile int number = 0x1234;
+static volatile int amount = 5;
+
+static int crowded_longs(void)
+{
+	int v1 = (int)identity(1);
+	int v2 = (int)identity(2);
+	int value = number;
+	unsigned long a = gl1 + gl2;
+	unsigned long c;
+	gl7 = a ^ gl3;
+	c = a - gl4;
+	if (value != 0) value = value << amount;
+	shifted = value;
+	gl5 = c;
+	gl6 = c + gl1;
+	gl8 = c ^ gl2;
+	divided = number / amount;
+	return v1 - v2;
+}
+
 int main(void)
 {
 	char text[40];
+	CHECK(crowded_longs() == -1);
+	CHECK(gl5 == 0x44426663UL);
+	CHECK(gl6 == 0x55538885UL);
+	CHECK(gl8 == 0x77712227UL);
 	CHECK(many_longs(seed) == 0xfc2eaa03UL);
 	CHECK(many_ints(seed) == 0x91e8U);
 	CHECK(across_calls(seed) == 3 + 8 + 15 + 24 + 35);

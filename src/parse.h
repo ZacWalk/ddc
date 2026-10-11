@@ -16,6 +16,8 @@ int parse_translation_unit(TokenStream* tokens, Diagnostics* diagnostics, Arena*
 int parse_constant_integer(Node* node, long long* value, int* faulted);
 int parse_constant_truth(Node* node, int* truth, int* faulted);
 
+#define FLOW_LABEL_CHAINS 64
+
 typedef struct FlowScope FlowScope;
 typedef struct FlowPoint FlowPoint;
 typedef struct FlowDefer FlowDefer;
@@ -38,6 +40,7 @@ struct FlowScope
 struct FlowPoint
 {
 	FlowPoint* next;
+	FlowPoint* next_label; /* ND_LABEL: the next in the same hash chain */
 	Node* node;
 	FlowScope* scope;
 	Node* deferred;
@@ -48,6 +51,7 @@ struct FlowPoint
 typedef struct
 {
 	FlowPoint* points;
+	FlowPoint* labels[FLOW_LABEL_CHAINS];
 	int point_count;
 	int defer_count;
 } ControlFlow;

@@ -37,6 +37,11 @@ void opt_defaults(OptOptions* options, int level)
 	/* Inlining trades size for speed. A DOS .COM keeps its calls: its code and
 	   data share 64 KB. */
 	options->inline_limit = level >= 1 && target_kind() == TARGET_WIN64 ? 48 : 0;
+	/* x64 moves small blocks in a few SSE instructions. */
+	options->expand_blocks = level >= 1 && target_kind() == TARGET_WIN64;
+	/* Jump threading lets the tests of && and || branch straight to where they
+	   lead. */
+	options->thread_jumps = level >= 1 && target_kind() == TARGET_WIN64;
 	/* If-conversion turns short-circuit branches into IR_SELECT for x64 cmov
 	   and loop vectorisation; 8086/386 DOS has no cmov and expands IR_SELECT
 	   back into branches with extra spills. */
@@ -64,7 +69,8 @@ int opt_op_cost(IrOp op, IrType type)
 	case IR_ARG:
 	case IR_PHI: return 0;
 	case IR_GLOBAL_ADDR:
-	case IR_FRAME_ADDR: return 1;
+	case IR_FRAME_ADDR:
+	case IR_ARGS_ADDR: return 1;
 
 	case IR_ADD:
 	case IR_SUB:
@@ -128,7 +134,9 @@ int opt_op_cost(IrOp op, IrType type)
 	case IR_STORE: return 2;
 	case IR_CALL: return 20;
 	case IR_MEMCPY:
-	case IR_MEMSET: return 20;
+	case IR_MEMSET:
+	case IR_INTRIN: return 20;
+	case IR_VEC: return 3;
 	default: return 1;
 	}
 }
@@ -290,7 +298,7 @@ static int collect_class_nodes(EGraph* graph, int class_id, unsigned short op, i
 	for (index = 0; index < graph->classes[root].nodes.count && count < limit; index += 1)
 	{
 		int node_id = graph->classes[root].nodes.data[index];
-		if (graph->nodes[node_id].op == op) out[count++] = node_id;
+		if (graph->node_op[node_id] == op) out[count++] = node_id;
 	}
 	return count;
 }
@@ -1262,62 +1270,80 @@ typedef struct
 	int* materialised; /* e-class -> IR instruction id */
 	IntVec created;    /* new instruction ids in topological order */
 	unsigned char* is_new;
-	int depth_guard;
 } Rebuilder;
 
-static int materialise(Rebuilder* rebuilder, int class_id);
+/* Marks a class whose operands are still being built, so a cycle is seen. */
+#define MATERIALISING (-2)
 
-static int materialise_children(Rebuilder* rebuilder, ENode* node, int* out)
-{
-	int child;
-	for (child = 0; child < node->child_count; child += 1)
-	{
-		out[child] = materialise(rebuilder, node->children[child]);
-		if (out[child] == IR_NONE) return 0;
-	}
-	return 1;
-}
-
+/* Builds the chosen expression of a class and everything it reads. A chain can
+   be as long as the function, so the walk keeps its own stack. */
 static int materialise(Rebuilder* rebuilder, int class_id)
 {
 	EGraph* graph = &rebuilder->opt->graph;
-	int owner = egraph_find(graph, class_id);
-	int node_id;
-	ENode* node;
-	int children[3];
-	int id;
+	int* materialised = rebuilder->materialised;
+	int root = egraph_find(graph, class_id);
+	IntVec pending;
+	int failed = 0;
 
-	if (rebuilder->materialised[owner] != IR_NONE) return rebuilder->materialised[owner];
-	node_id = rebuilder->extraction->class_node[owner];
-	if (node_id < 0) return IR_NONE;
-	node = &graph->nodes[node_id];
-
-	if (node->op == EOP_OPAQUE)
+	if (materialised[root] != IR_NONE) return materialised[root];
+	intvec_init(&pending);
+	intvec_push(&pending, root);
+	while (pending.count > 0 && !failed)
 	{
-		rebuilder->materialised[owner] = (int)node->imm;
-		return (int)node->imm;
-	}
+		int owner = pending.data[pending.count - 1];
+		int node_id = rebuilder->extraction->class_node[owner];
+		ENode* node;
+		int children[3];
+		int child;
+		int id;
 
-	rebuilder->depth_guard += 1;
-	if (rebuilder->depth_guard > 100000)
-	{
-		rebuilder->depth_guard -= 1;
-		return IR_NONE;
-	}
-	if (!materialise_children(rebuilder, node, children))
-	{
-		rebuilder->depth_guard -= 1;
-		return IR_NONE;
-	}
-	rebuilder->depth_guard -= 1;
+		if (materialised[owner] >= 0)
+		{
+			pending.count -= 1;
+			continue;
+		}
+		if (node_id < 0)
+		{
+			failed = 1;
+			break;
+		}
+		node = &graph->nodes[node_id];
+		if (node->op == EOP_OPAQUE)
+		{
+			materialised[owner] = (int)node->imm;
+			pending.count -= 1;
+			continue;
+		}
+		materialised[owner] = MATERIALISING;
+		for (child = 0; child < node->child_count; child += 1)
+		{
+			int operand = egraph_find(graph, node->children[child]);
+			children[child] = materialised[operand];
+			if (children[child] >= 0) continue;
+			if (children[child] == MATERIALISING) failed = 1;
+			else intvec_push(&pending, operand);
+			break;
+		}
+		if (child < node->child_count) continue;
 
-	id = ir_make(rebuilder->func, (IrOp)node->op, (IrType)node->type, node->child_count > 0 ? children[0] : IR_NONE,
-	             node->child_count > 1 ? children[1] : IR_NONE, node->child_count > 2 ? children[2] : IR_NONE);
-	rebuilder->func->insts[id].imm = node->imm;
-	rebuilder->func->insts[id].symbol = node->symbol;
-	rebuilder->materialised[owner] = id;
-	intvec_push(&rebuilder->created, id);
-	return id;
+		id = ir_make(rebuilder->func, (IrOp)node->op, (IrType)node->type, node->child_count > 0 ? children[0] : IR_NONE,
+		             node->child_count > 1 ? children[1] : IR_NONE, node->child_count > 2 ? children[2] : IR_NONE);
+		rebuilder->func->insts[id].imm = node->imm;
+		rebuilder->func->insts[id].symbol = node->symbol;
+		materialised[owner] = id;
+		intvec_push(&rebuilder->created, id);
+		pending.count -= 1;
+	}
+	while (pending.count > 0)
+	{
+		pending.count -= 1;
+		if (materialised[pending.data[pending.count]] == MATERIALISING)
+		{
+			materialised[pending.data[pending.count]] = IR_NONE;
+		}
+	}
+	intvec_free(&pending);
+	return materialised[root];
 }
 
 /* ---------------------------------------------------------------- placement */
@@ -1765,6 +1791,17 @@ static void replace_inst_uses(IrFunc* function, int from, int to)
 	}
 }
 
+static void replace_arguments(IrFunc* function, int id, const int* replaced)
+{
+	int count = ir_arg_count(function, id);
+	int argument;
+	for (argument = 0; argument < count; argument += 1)
+	{
+		int value = ir_arg(function, id, argument);
+		if (value >= 0 && replaced[value] != value) ir_set_arg(function, id, argument, replaced[value]);
+	}
+}
+
 static int same_address_expr(IrFunc* function, int left, int right, int depth)
 {
 	IrInst* a;
@@ -1819,6 +1856,7 @@ typedef struct
 static void forward_loads(IrFunc* function)
 {
 	LoadCache* caches;
+	int* replaced;
 	unsigned char* visited;
 	int changed = 0;
 	int order;
@@ -1826,6 +1864,10 @@ static void forward_loads(IrFunc* function)
 	if (function->rpo.count == 0) return;
 	caches = (LoadCache*)xcalloc((size_t)(function->block_count > 0 ? function->block_count : 1), sizeof(LoadCache));
 	visited = (unsigned char*)xcalloc((size_t)(function->block_count > 0 ? function->block_count : 1), 1);
+	/* The value that stands in for each forwarded load. A value already seen
+	   has been replaced itself, so one step always reaches the final value. */
+	replaced = (int*)xmalloc(sizeof(int) * (size_t)function->inst_count);
+	for (order = 0; order < function->inst_count; order += 1) replaced[order] = order;
 
 	for (order = 0; order < function->rpo.count; order += 1)
 	{
@@ -1842,12 +1884,13 @@ static void forward_loads(IrFunc* function)
 		{
 			int id = info->instructions.data[cursor];
 			IrInst* inst = &function->insts[id];
+			replace_arguments(function, id, replaced);
 			if ((inst->flags & IR_FLAG_VOLATILE) != 0)
 			{
 				cache->count = 0;
 				continue;
 			}
-			if (inst->op == IR_CALL || inst->op == IR_MEMCPY || inst->op == IR_MEMSET)
+			if (inst->op == IR_CALL || inst->op == IR_MEMCPY || inst->op == IR_MEMSET || inst->op == IR_INTRIN)
 			{
 				cache->count = 0;
 				continue;
@@ -1880,7 +1923,7 @@ static void forward_loads(IrFunc* function)
 				}
 				if (found != -1)
 				{
-					replace_inst_uses(function, id, found);
+					replaced[id] = found;
 					inst->op = IR_NOP;
 					inst->type = IRT_VOID;
 					inst->arg0 = IR_NONE;
@@ -1903,6 +1946,12 @@ static void forward_loads(IrFunc* function)
 	}
 	xfree(visited);
 	xfree(caches);
+	if (changed)
+	{
+		/* A phi can read a value from further on. */
+		for (order = 0; order < function->inst_count; order += 1) replace_arguments(function, order, replaced);
+	}
+	xfree(replaced);
 	if (changed)
 	{
 		for (order = 0; order < function->rpo.count; order += 1)
@@ -1940,7 +1989,8 @@ static int block_is_pure_arm(IrFunc* function, int pred, int arm, int* target_ou
 		int id = info->instructions.data[cursor];
 		IrInst* inst = &function->insts[id];
 		if (inst->op == IR_NOP) continue;
-		if (!ir_inst_is_pure(function, id) || inst->op == IR_PHI) return 0;
+		/* An intrinsic may be there for a processor the branch has checked for. */
+		if (!ir_inst_is_pure(function, id) || inst->op == IR_PHI || inst->op == IR_VEC) return 0;
 	}
 	*target_out = last->target0;
 	return 1;
@@ -2033,7 +2083,7 @@ static void if_convert(IrFunc* function)
 				int v_true;
 				int v_false;
 				if (pinst->op != IR_PHI) break;
-				if (pinst->type < IRT_I8 || pinst->type >= IRT_TYPE_COUNT)
+				if (pinst->type < IRT_I8 || ir_type_is_vector((IrType)pinst->type))
 				{
 					ok = 0;
 					break;
@@ -2126,6 +2176,227 @@ static void if_convert(IrFunc* function)
 	ir_analyze(function);
 }
 
+/* A constant of `type`, sign extended from its own width as the e-graph keeps
+   it. */
+static long long wrap_constant(IrType type, unsigned long long value)
+{
+	int bits = ir_type_size(type) * 8;
+	if (bits > 0 && bits < 64)
+	{
+		unsigned long long mask = (1ull << bits) - 1ull;
+		value &= mask;
+		if ((value & (1ull << (bits - 1))) != 0) value |= ~mask;
+	}
+	return (long long)value;
+}
+
+/* Drops the phi inputs that come from blocks no longer predecessors, and
+   collapses the phis left with a single value. */
+static void prune_phis(IrFunc* function)
+{
+	int order;
+	ir_analyze(function);
+	for (order = 0; order < function->rpo.count; order += 1)
+	{
+		int block = function->rpo.data[order];
+		IrBlock* info = &function->blocks[block];
+		int write = 0;
+		int cursor;
+		for (cursor = 0; cursor < info->instructions.count; cursor += 1)
+		{
+			int id = info->instructions.data[cursor];
+			if (function->insts[id].op == IR_PHI)
+			{
+				IntVec pairs;
+				int input;
+				int same = IR_NONE;
+				int trivial = 1;
+				intvec_init(&pairs);
+				for (input = 0; input < ir_arg_count(function, id); input += 1)
+				{
+					int pred = ir_phi_pred(function, id, input);
+					int val = ir_arg(function, id, input);
+					if (!intvec_contains(&info->preds, pred)) continue;
+					intvec_push(&pairs, pred);
+					intvec_push(&pairs, val);
+					if (val != id)
+					{
+						if (same == IR_NONE) same = val;
+						else if (same != val) trivial = 0;
+					}
+				}
+				if (trivial && same != IR_NONE)
+				{
+					replace_inst_uses(function, id, same);
+					function->insts[id].op = IR_NOP;
+					function->insts[id].type = IRT_VOID;
+					intvec_free(&pairs);
+					continue;
+				}
+				ir_set_extra(function, id, pairs.data, pairs.count);
+				intvec_free(&pairs);
+			}
+			info->instructions.data[write] = id;
+			write += 1;
+		}
+		info->instructions.count = write;
+	}
+	ir_remove_dead_code(function);
+	ir_analyze(function);
+}
+
+static IrInst* block_terminator(IrFunc* function, int block)
+{
+	IntVec* list = &function->blocks[block].instructions;
+	return list->count > 0 ? &function->insts[list->data[list->count - 1]] : NULL;
+}
+
+/* Finds what a block that only tests a phi tests: it holds phis, constants
+   and at most one comparison of a phi with a constant, and ends in a branch on
+   the phi or the comparison. `escapes` marks the values read outside their
+   block, which such a block may not make. */
+static int tested_phi(IrFunc* function, int block, const unsigned char* escapes, int* comparison)
+{
+	IntVec* list = &function->blocks[block].instructions;
+	IrInst* branch = block_terminator(function, block);
+	int cursor;
+	int condition;
+	*comparison = IR_NONE;
+	if (branch == NULL || branch->op != IR_BRANCH || branch->target0 == branch->target1) return IR_NONE;
+	/* Going round a loop's header would give the loop a second way in. */
+	for (cursor = 0; cursor < function->blocks[block].preds.count; cursor += 1)
+	{
+		if (ir_dominates(function, block, function->blocks[block].preds.data[cursor])) return IR_NONE;
+	}
+	condition = branch->arg0;
+	for (cursor = 0; cursor < list->count - 1; cursor += 1)
+	{
+		int id = list->data[cursor];
+		IrInst* inst = &function->insts[id];
+		if (escapes[id]) return IR_NONE;
+		if (inst->op == IR_PHI || inst->op == IR_CONST) continue;
+		if (id != condition || (inst->op != IR_NE && inst->op != IR_EQ)) return IR_NONE;
+		if (function->insts[inst->arg1].op != IR_CONST) return IR_NONE;
+		*comparison = id;
+		condition = inst->arg0;
+	}
+	if (function->insts[condition].op != IR_PHI || function->insts[condition].block != block) return IR_NONE;
+	return condition;
+}
+
+/* Where a value whose block `pred` ends by going to a block of tested_phi
+   comes from there: a phi of that block gives its input. */
+static int value_along(IrFunc* function, int value, int block, int pred)
+{
+	if (function->insts[value].op != IR_PHI || function->insts[value].block != block) return value;
+	return phi_input_from(function, value, pred);
+}
+
+/* Jump threading. `a || b` as a condition makes a phi of 1 and b, and a branch
+   on it. Coming from a, that branch always goes the same way, so a's block can
+   go there itself; the phi is then b alone, and nothing is made into 0 or 1 to
+   be tested. The same goes for the constants an inlined function returns. */
+static void thread_jumps(IrFunc* function)
+{
+	int pass;
+	int changed = 1;
+	for (pass = 0; pass < 16 && changed; pass += 1)
+	{
+		unsigned char* escapes = (unsigned char*)xcalloc((size_t)function->inst_count + 1, 1);
+		int order;
+		int index;
+		changed = 0;
+		for (order = 0; order < function->rpo.count; order += 1)
+		{
+			int block = function->rpo.data[order];
+			IntVec* list = &function->blocks[block].instructions;
+			int cursor;
+			for (cursor = 0; cursor < list->count; cursor += 1)
+			{
+				int id = list->data[cursor];
+				int is_phi = function->insts[id].op == IR_PHI;
+				for (index = 0; index < ir_arg_count(function, id); index += 1)
+				{
+					int value = ir_arg(function, id, index);
+					int home;
+					if (value == IR_NONE) continue;
+					home = function->insts[value].block;
+					/* A phi in a successor reads another phi along an edge that
+					   a threaded jump takes the place of. */
+					if (is_phi && function->insts[value].op == IR_PHI && ir_phi_pred(function, id, index) == home &&
+					    home != block)
+						continue;
+					if (is_phi || home != block) escapes[value] = 1;
+				}
+			}
+		}
+		for (order = 0; order < function->rpo.count; order += 1)
+		{
+			int block = function->rpo.data[order];
+			int comparison;
+			int phi = tested_phi(function, block, escapes, &comparison);
+			int input;
+			if (phi == IR_NONE) continue;
+			for (input = 0; input < ir_arg_count(function, phi); input += 1)
+			{
+				int pred = ir_phi_pred(function, phi, input);
+				IrInst* value = &function->insts[ir_arg(function, phi, input)];
+				IrInst* jump = block_terminator(function, pred);
+				IrInst* branch = block_terminator(function, block);
+				IrBlock* successor;
+				long long taken;
+				int target;
+				int cursor;
+				if (value->op != IR_CONST || jump == NULL) continue;
+				/* Two edges between the same two blocks would leave a phi unable
+				   to tell them apart. */
+				if (jump->op != IR_JUMP && jump->op != IR_BRANCH) continue;
+				if ((jump->target0 == block) == (jump->op == IR_BRANCH && jump->target1 == block)) continue;
+				taken = wrap_constant((IrType)value->type, (unsigned long long)value->imm);
+				if (comparison != IR_NONE)
+				{
+					IrInst* bound = &function->insts[function->insts[comparison].arg1];
+					taken = taken == wrap_constant((IrType)bound->type, (unsigned long long)bound->imm);
+					if (function->insts[comparison].op == IR_NE) taken = !taken;
+				}
+				target = taken != 0 ? branch->target0 : branch->target1;
+				if (target == pred || (jump->op == IR_BRANCH && (jump->target0 == target || jump->target1 == target)))
+					continue;
+				successor = &function->blocks[target];
+				/* Nor may a phi keep an input from an edge this pass has moved. */
+				if (successor->instructions.count > 0 &&
+				    function->insts[successor->instructions.data[0]].op == IR_PHI &&
+				    phi_input_from(function, successor->instructions.data[0], pred) != IR_NONE)
+					continue;
+				for (cursor = 0; cursor < successor->instructions.count; cursor += 1)
+				{
+					int id = successor->instructions.data[cursor];
+					IntVec pairs;
+					int moved;
+					if (function->insts[id].op != IR_PHI) break;
+					intvec_init(&pairs);
+					for (index = 0; index < ir_arg_count(function, id); index += 1)
+					{
+						intvec_push(&pairs, ir_phi_pred(function, id, index));
+						intvec_push(&pairs, ir_arg(function, id, index));
+					}
+					moved = value_along(function, phi_input_from(function, id, block), block, pred);
+					intvec_push(&pairs, pred);
+					intvec_push(&pairs, moved);
+					ir_set_extra(function, id, pairs.data, pairs.count);
+					intvec_free(&pairs);
+					if (function->insts[moved].op != IR_PHI || function->insts[moved].block != pred) escapes[moved] = 1;
+				}
+				if (jump->target0 == block) jump->target0 = target;
+				else jump->target1 = target;
+				changed = 1;
+			}
+		}
+		xfree(escapes);
+		if (changed) prune_phis(function);
+	}
+}
+
 /* Folds branches with constant or identical targets, prunes unreachable phi
    predecessors and collapses trivial phis. */
 static void fold_branches(IrFunc* function)
@@ -2163,54 +2434,7 @@ static void fold_branches(IrFunc* function)
 			changed = 1;
 		}
 		if (!changed) break;
-		ir_analyze(function);
-		for (order = 0; order < function->rpo.count; order += 1)
-		{
-			int block = function->rpo.data[order];
-			IrBlock* info = &function->blocks[block];
-			int write = 0;
-			int cursor;
-			for (cursor = 0; cursor < info->instructions.count; cursor += 1)
-			{
-				int id = info->instructions.data[cursor];
-				if (function->insts[id].op == IR_PHI)
-				{
-					IntVec pairs;
-					int input;
-					int same = IR_NONE;
-					int trivial = 1;
-					intvec_init(&pairs);
-					for (input = 0; input < ir_arg_count(function, id); input += 1)
-					{
-						int pred = ir_phi_pred(function, id, input);
-						int val = ir_arg(function, id, input);
-						if (!intvec_contains(&info->preds, pred)) continue;
-						intvec_push(&pairs, pred);
-						intvec_push(&pairs, val);
-						if (val != id)
-						{
-							if (same == IR_NONE) same = val;
-							else if (same != val) trivial = 0;
-						}
-					}
-					if (trivial && same != IR_NONE)
-					{
-						replace_inst_uses(function, id, same);
-						function->insts[id].op = IR_NOP;
-						function->insts[id].type = IRT_VOID;
-						intvec_free(&pairs);
-						continue;
-					}
-					ir_set_extra(function, id, pairs.data, pairs.count);
-					intvec_free(&pairs);
-				}
-				info->instructions.data[write] = id;
-				write += 1;
-			}
-			info->instructions.count = write;
-		}
-		ir_remove_dead_code(function);
-		ir_analyze(function);
+		prune_phis(function);
 	}
 }
 
@@ -2814,20 +3038,6 @@ static void reduce_strength(IrFunc* function)
 
 /* --------------------------------------------------------------- unrolling */
 
-/* A constant of `type`, sign extended from its own width as the e-graph keeps
-   it. */
-static long long wrap_constant(IrType type, unsigned long long value)
-{
-	int bits = ir_type_size(type) * 8;
-	if (bits > 0 && bits < 64)
-	{
-		unsigned long long mask = (1ull << bits) - 1ull;
-		value &= mask;
-		if ((value & (1ull << (bits - 1))) != 0) value |= ~mask;
-	}
-	return (long long)value;
-}
-
 /* Copies `original` before the terminator of `block`, its operands renamed
    through `map`. A constant added to the sum of a value and a constant is
    added to that constant instead, so each copy's counter and pointers step
@@ -2927,6 +3137,7 @@ typedef struct
 	int group;
 	long long group_disp;
 	int needs_alias_check;
+	int before_store;
 } VecMemAccess;
 
 static IrType vec_type_for(IrType scalar, int* out_vf, int* out_elem_size)
@@ -3656,6 +3867,7 @@ static void vectorize_loops(IrFunc* function, unsigned char** out_skip, int* out
 		int inv_load_count = 0;
 		VecMemAccess store_access;
 		int has_store = 0;
+		int store_seen = 0;
 		IrType scalar_type = IRT_VOID;
 		IrType vec_type = IRT_VOID;
 		int vf = 0;
@@ -3863,6 +4075,7 @@ static void vectorize_loops(IrFunc* function, unsigned char** out_skip, int* out
 			int id = body_insts.data[cursor];
 			IrInst* inst = &function->insts[id];
 			Affine aff;
+			if (inst->op == IR_STORE) store_seen = 1;
 			if (inst->op != IR_LOAD) continue;
 			if (vec_is_invariant(function, counter, inst->arg0, 0))
 			{
@@ -3899,6 +4112,7 @@ static void vectorize_loops(IrFunc* function, unsigned char** out_skip, int* out
 			stride_loads[stride_load_count].group = -1;
 			stride_loads[stride_load_count].group_disp = 0;
 			stride_loads[stride_load_count].needs_alias_check = 0;
+			stride_loads[stride_load_count].before_store = has_store && !store_seen;
 			if (has_store)
 			{
 				if (same_shape(function, &aff, &store_access.affine))
@@ -4192,7 +4406,14 @@ static void vectorize_loops(IrFunc* function, unsigned char** out_skip, int* out
 
 					if (has_store)
 					{
-						int sval = vec_emit_expr(&em, function->insts[store_access.id].arg1);
+						int sval;
+						/* A load the loop makes before the store must not see
+						   the stored value, whatever reads it. */
+						for (i = 0; i < stride_load_count; i += 1)
+						{
+							if (stride_loads[i].before_store) vec_emit_expr(&em, stride_loads[i].id);
+						}
+						sval = vec_emit_expr(&em, function->insts[store_access.id].arg1);
 						append_value(function, vec_body, IR_STORE, vec_type, group_phi[store_group], sval,
 						             store_group_disp + (long long)(u * 16));
 					}
@@ -4762,6 +4983,7 @@ void opt_function(IrFunc* function, const OptOptions* options, OptStats* stats)
 	}
 	/* Before the e-graph, which then simplifies and places what they add. */
 	forward_loads(function);
+	if (options->thread_jumps) thread_jumps(function);
 	if (options->if_convert) if_convert(function);
 	{
 		unsigned char* skip_unroll = NULL;
@@ -5116,6 +5338,19 @@ static int inline_size(IrFunc* callee)
 	return returns > 0 ? size : -1;
 }
 
+/* Whether a function has instructions a processor may lack. Such a function is
+   only inlined into another one: elsewhere the call may be guarded by a check
+   of the processor, and its instructions could move above that. */
+static int uses_intrinsics(IrFunc* function)
+{
+	int id;
+	for (id = 0; id < function->inst_count; id += 1)
+	{
+		if (function->insts[id].op == IR_VEC || ir_type_size((IrType)function->insts[id].type) > 16) return 1;
+	}
+	return 0;
+}
+
 /* A direct, non-variadic call whose arguments and result have exactly the
    callee's types. */
 static int call_matches(IrFunc* caller, int call, IrFunc* callee)
@@ -5327,7 +5562,9 @@ static void inline_module(IrModule* module, const OptOptions* options)
 		int limit;
 		int index;
 		int inlined = 0;
+		int caller_has_intrinsics;
 		if (caller->entry == IR_NONE) continue;
+		caller_has_intrinsics = uses_intrinsics(caller);
 		ir_analyze(caller);
 		intvec_init(&calls);
 		for (index = 0; index < caller->rpo.count; index += 1)
@@ -5349,6 +5586,7 @@ static void inline_module(IrModule* module, const OptOptions* options)
 			if (callee == NULL || callee == caller) continue;
 			size = inline_size(callee);
 			if (size < 0 || size > options->inline_limit || !call_matches(caller, call, callee)) continue;
+			if (!caller_has_intrinsics && uses_intrinsics(callee)) continue;
 			if (caller->inst_count + size > limit) break;
 			inline_call(caller, call, callee);
 			inlined = 1;
@@ -5375,9 +5613,48 @@ static void inline_module(IrModule* module, const OptOptions* options)
 	}
 }
 
+/* Makes a call to memcpy with a small constant size, or to memset clearing
+   that much, the instruction that does the same. */
+static void expand_block_calls(IrModule* module, IrFunc* function)
+{
+	int id;
+	for (id = 0; id < function->inst_count; id += 1)
+	{
+		IrInst* inst = &function->insts[id];
+		int copying;
+		int args[3];
+		int index;
+		if (inst->op != IR_CALL || inst->block == IR_NONE || inst->symbol == NULL || inst->arg0 != IR_NONE) continue;
+		copying = strcmp(inst->symbol, "memcpy") == 0;
+		if (!copying && strcmp(inst->symbol, "memset") != 0) continue;
+		if (inst->extra_count != 3 || defined_function(module, inst->symbol) != NULL) continue;
+		for (index = 0; index < 3; index += 1) args[index] = ir_arg(function, id, index);
+		if (function->insts[args[0]].type != ir_pointer_type()) continue;
+		if (inst->type != IRT_VOID && inst->type != ir_pointer_type()) continue;
+		if (function->insts[args[2]].op != IR_CONST) continue;
+		if (function->insts[args[2]].imm < 1 || function->insts[args[2]].imm > IR_SMALL_BLOCK) continue;
+		if (copying && function->insts[args[1]].type != ir_pointer_type()) continue;
+		if (!copying && (function->insts[args[1]].op != IR_CONST || (function->insts[args[1]].imm & 0xff) != 0))
+			continue;
+		if (inst->type != IRT_VOID) replace_inst_uses(function, id, args[0]);
+		inst->op = copying ? IR_MEMCPY : IR_MEMSET;
+		inst->type = IRT_VOID;
+		inst->symbol = NULL;
+		inst->arg0 = args[0];
+		inst->arg1 = args[1];
+		inst->imm = function->insts[args[2]].imm;
+		inst->extra_count = 0;
+	}
+}
+
 void opt_module(IrModule* module, const OptOptions* options, OptStats* stats)
 {
 	IrFunc* function;
+	if (options->level > 0 && options->expand_blocks)
+	{
+		for (function = module->functions; function != NULL; function = function->next)
+			expand_block_calls(module, function);
+	}
 	if (options->level > 0 && options->inline_limit > 0) inline_module(module, options);
 	for (function = module->functions; function != NULL; function = function->next)
 	{

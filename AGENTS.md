@@ -51,13 +51,12 @@ unless `-DDDC_REQUIRE_DEMU=ON`. The Windows back-end execution tests need MSVC a
 
 ### The source subset
 
-ddc does not compile its own source, but `src/` keeps to what it could ([why](docs/bootstrap.md)):
+ddc compiles its own source, and the `ddc_bootstrap_*` tests fail when it cannot ([why](docs/bootstrap.md)):
 
 - No VLAs, `_Generic`, compound literals, designated initialisers or bit-fields.
 - Macros are simple object-like and function-like ones: no variadic macros, no `#` or `##`.
-- No new structure passed or returned by value. ddc does not compile them, and the ones in `src/` (`Token` in `lex.c`
-  and `pp.c`, `DiagSpan` from `diag_span`, `Loc` in `x64.c`, `X64Memory` in `x64.c` and `x64_encode.c`) keep ddc from
-  compiling itself.
+- No new structure passed or returned by value beyond small ones such as `Token`, `DiagSpan` and `X64Memory`.
+- A library function new to `src/` needs its declaration in `crt/`, as a new intrinsic needs a row in `src/intrin.c`.
 - A feature ddc gains is used in `tests/exec`, never in `src/`; keep this section and
   [docs/bootstrap.md](docs/bootstrap.md) in sync.
 
@@ -68,8 +67,8 @@ ddc does not compile its own source, but `src/` keeps to what it could ([why](do
   command-line options.
 - **Never:** reformat the programs `.clang-format-ignore` lists, whose lines and columns the tests check; edit them by
   hand.
-- **Never:** quote a benchmark ratio from one run or another machine; run `bench/run_bench.ps1` under
-  [the methodology](docs/performance.md#methodology).
+- **Never:** quote a benchmark ratio from one run or another machine; run `bench/run_bench.ps1` or
+  `bench/run_self_bench.ps1` under [the methodology](docs/performance.md#methodology).
 - **Never:** let `--direct-coff` fall back to MASM; report a `ddc.coff.*` error.
 
 ## Before finishing

@@ -28,6 +28,7 @@ From C11 and earlier:
 
 - structures, unions, enumerations, typedefs, arrays, pointers, function pointers and nested declarators, with
   anonymous structure and union members and `volatile`-qualified accesses;
+- on Windows, structures and unions passed and returned by value, and variadic function definitions;
 - the expression grammar with C's conversion rules, including `float` and `double` arithmetic, which the DOS target
   refuses at run time ([dos.md](./dos.md#floating-point));
 - every statement, including `switch` fall-through, GNU `case lo ... hi:` ranges and `goto`;
@@ -56,8 +57,8 @@ Old-style (K&R) function definitions are rejected, as C23 requires.
 
 The preprocessor supports object-like and function-like macros, `#` and `##`, `__VA_ARGS__` and `__VA_OPT__`; `#if`,
 `#ifdef`, `#ifndef`, `#elif`, `#else` and `#endif` with `defined`; `#include` with `-I` search paths, `#undef`,
-`#error`, `#warning`, `#pragma once` and `#line`; and the predefined `__STDC__`, `__STDC_VERSION__`, `__ddc__`,
-`__FILE__` and `__LINE__`, with `_WIN32`, `_WIN64` and `__x86_64__` for Windows or `__DOS__`, `_M_I86` and
+`#error`, `#warning`, `#pragma` and `#line`; and the predefined `__STDC__`, `__STDC_VERSION__`, `__ddc__`,
+`__STDC_HOSTED__`, `__FILE__` and `__LINE__`, with `_WIN32`, `_WIN64`, `__x86_64__`, `_M_X64` and `_M_AMD64` for Windows or `__DOS__`, `_M_I86` and
 `__LIBDOS__` for DOS. A macro may take a keyword's name, as `#define bool int` does, since keywords exist only after
 preprocessing. `#pragma once` recognises one file reached by different paths, by its physical identity, and `#line`
 changes the presumed file and line without moving physical offsets
@@ -71,7 +72,7 @@ changes the presumed file and line without moving physical offsets
 | `constexpr` | An integer object becomes a named constant; on any other type it only makes the object `const` |
 | `alignas` | Honoured up to 16 bytes on Windows and 2 on DOS; a stricter request is `ddc.limit.over-alignment` |
 | `long double` | Read as `double`, as MSVC does |
-| `#pragma` | Only `once` has an effect; other pragmas, including `pack`, are ignored |
+| `#pragma` | `once`, `pack` and, for a Windows link, `comment(lib, "name")` have an effect; others are ignored |
 | Nesting | 256 levels; deeper is `ddc.limit.nesting-depth`, which is fatal. `#include` nests 32 deep; conditional directives nest 256 deep, even in skipped branches |
 | Object size | An array, structure or union holds at most 2147483647 bytes; a larger one is `ddc.limit.object-size` |
 
@@ -89,15 +90,15 @@ do not count in a declarator, but descending into a subaggregate whose initializ
 | Feature | Reported as |
 | --- | --- |
 | Bit-fields | `ddc.limit.bit-fields` |
-| A structure or union passed or returned by value | `ddc.limit.aggregate-argument` or `ddc.limit.aggregate-return` |
+| On DOS, a structure or union passed or returned by value | `ddc.limit.aggregate-argument` or `ddc.limit.aggregate-return` |
 | `float` and `double` at run time on DOS | `ddc.limit.floating-point` ([dos.md](./dos.md#floating-point)) |
 | `thread_local` and `_Thread_local` | `ddc.limit.thread-local`, never ordinary static storage |
 | Variable-length arrays | `ddc.sema.expected-constant`: an array bound must be a constant expression |
 | `#embed` | `ddc.pp.unknown-directive` |
-| The standard headers, including `<stdbit.h>` and `<stdckdint.h>` | `ddc.pp.include-not-found` |
+| `<stdbit.h>`, `<stdckdint.h>`, and on DOS every standard header | `ddc.pp.include-not-found` |
 | `_BitInt`, `_Complex`, `_Atomic` and the decimal floating types | An error; none is a keyword |
 
-The aggregate limits apply at each call and at each definition that takes or returns one.
+The DOS aggregate limits apply at each call and at each definition that takes or returns one.
 [runtime-headers.md](./runtime-headers.md) says which headers a program can include.
 
 ## Constant operations

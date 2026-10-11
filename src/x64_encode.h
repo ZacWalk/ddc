@@ -79,6 +79,16 @@ enum
 	XE_PSRLDQ = 5
 };
 
+/* An instruction on vectors: its mandatory prefix (0, 0x66, 0xf3 or 0xf2), its
+   opcode map (1 for 0f, 2 for 0f38, 3 for 0f3a), its W bit and its opcode. */
+typedef struct
+{
+	unsigned char prefix;
+	unsigned char map;
+	unsigned char wide;
+	unsigned char opcode;
+} X64VectorOp;
+
 void xe_init(X64Encoder* encoder, StrBuf* bytes);
 void xe_mov(X64Encoder* encoder, int size, int destination, int source);
 void xe_immediate(X64Encoder* encoder, int size, int destination, unsigned long long value);
@@ -142,5 +152,24 @@ void xe_call_register(X64Encoder* encoder, int reg);
 void xe_trap(X64Encoder* encoder);
 void xe_copy_bytes(X64Encoder* encoder);
 void xe_fill_bytes(X64Encoder* encoder);
+/* Vector instructions on 16, 32 or 64 bytes: VEX up to 32 and EVEX at 64.
+   `first` is the source in the prefix, or -1. An immediate byte follows with
+   xe_byte_immediate. xe_sse_vector is the legacy two-operand form. */
+void xe_vector(X64Encoder* encoder, X64VectorOp op, int size, int reg, int first, int rm);
+void xe_vector_memory(X64Encoder* encoder, X64VectorOp op, int size, int reg, int first, X64Memory memory);
+void xe_sse_vector(X64Encoder* encoder, X64VectorOp op, int reg, int rm);
+void xe_byte_immediate(X64Encoder* encoder, int value);
+void xe_vector_move(X64Encoder* encoder, int size, int destination, int source);
+void xe_vector_load(X64Encoder* encoder, int size, int destination, X64Memory memory);
+void xe_vector_store(X64Encoder* encoder, int size, X64Memory memory, int source);
+void xe_vzeroupper(X64Encoder* encoder);
+/* CRC-32C of a 1, 4 or 8-byte source. */
+void xe_crc32(X64Encoder* encoder, int size, int destination, int source);
+void xe_cpuid(X64Encoder* encoder);
+void xe_xgetbv(X64Encoder* encoder);
+/* Atomic operations on the memory a register points at. */
+void xe_exchange(X64Encoder* encoder, int size, int address, int reg);
+void xe_locked_compare_exchange(X64Encoder* encoder, int size, int address, int reg);
+void xe_locked_exchange_add(X64Encoder* encoder, int size, int address, int reg);
 
 #endif

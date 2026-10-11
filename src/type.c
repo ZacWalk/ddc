@@ -7,6 +7,7 @@
 #include <string.h>
 
 static Type basic_types[TY_AUTO + 1];
+static Type vector_types[3];
 
 /* A scalar's alignment: its size, up to what the target aligns anything to. */
 static int scalar_align(int size)
@@ -30,6 +31,7 @@ static void set_basic(TypeKind kind, int size, int is_unsigned)
 void types_init(Arena* arena)
 {
 	const TargetModel* model = target_model();
+	int index;
 	(void)arena;
 	set_basic(TY_VOID, 1, 0);
 	set_basic(TY_AUTO, 1, 0);
@@ -47,6 +49,12 @@ void types_init(Arena* arena)
 	set_basic(TY_ULLONG, 8, 1);
 	set_basic(TY_FLOAT, 4, 0);
 	set_basic(TY_DOUBLE, 8, 0);
+	for (index = 0; index < 3; index += 1)
+	{
+		set_basic(TY_VECTOR, 16 << index, 0);
+		vector_types[index] = basic_types[TY_VECTOR];
+		vector_types[index].align = 16 << index;
+	}
 }
 
 // clang-format off
@@ -67,6 +75,11 @@ Type* type_float(void) { return &basic_types[TY_FLOAT]; }
 Type* type_double(void) { return &basic_types[TY_DOUBLE]; }
 Type* type_auto(void) { return &basic_types[TY_AUTO]; }
 // clang-format on
+
+Type* type_vector(int size)
+{
+	return &vector_types[size == 16 ? 0 : size == 32 ? 1 : 2];
+}
 
 /* The integer type of a given size: int, long or long long in that order, so
    the choice follows the data model rather than naming one. */
@@ -96,7 +109,31 @@ Type* type_clone(Arena* arena, Type* source)
 {
 	Type* copy = (Type*)arena_alloc(arena, sizeof(Type));
 	*copy = *source;
+	if (source->kind == TY_STRUCT || source->kind == TY_UNION || source->kind == TY_ENUM)
+	{
+		Type* origin = source->origin != NULL ? source->origin : source;
+		copy->origin = origin;
+		copy->next_copy = origin->next_copy;
+		origin->next_copy = copy;
+	}
 	return copy;
+}
+
+void type_complete_copies(Type* type)
+{
+	Type* copy;
+	for (copy = type->next_copy; copy != NULL; copy = copy->next_copy)
+	{
+		copy->size = type->size;
+		copy->align = type->align;
+		copy->is_unsigned = type->is_unsigned;
+		copy->is_complete = type->is_complete;
+		copy->has_fixed_underlying = type->has_fixed_underlying;
+		copy->awaits_enumerators = type->awaits_enumerators;
+		copy->underlying = type->underlying;
+		copy->members = type->members;
+		copy->member_count = type->member_count;
+	}
 }
 
 Type* type_pointer_to(Arena* arena, Type* base)
@@ -349,7 +386,8 @@ int type_equal(const Type* left, const Type* right)
 	}
 	case TY_STRUCT:
 	case TY_UNION:
-	case TY_ENUM: return left == right;
+	case TY_ENUM:
+		return (left->origin != NULL ? left->origin : left) == (right->origin != NULL ? right->origin : right);
 	default: return left->is_unsigned == right->is_unsigned && left->size == right->size;
 	}
 }
@@ -392,17 +430,18 @@ Member* type_find_member(Type* type, const char* name)
 	return NULL;
 }
 
-int type_finish_record(Type* type)
+int type_finish_record(Type* type, int pack)
 {
 	Member* member;
 	long long offset = 0;
 	int align = 1;
-	int pack = target_model()->record_pack;
+	int target_pack = target_model()->record_pack;
+	if (pack == 0 || (target_pack > 0 && target_pack < pack)) pack = target_pack;
 	for (member = type->members; member != NULL; member = member->next)
 	{
 		/* alignas on a member strengthens where it sits, and with it the
-		   alignment of the record that contains it. A packing target caps a
-		   member's own alignment, but not one it asked for. */
+		   alignment of the record that contains it. Packing caps a member's
+		   own alignment, but not one it asked for. */
 		int member_align = member->type->align > 0 ? member->type->align : 1;
 		if (pack > 0 && member_align > pack) member_align = pack;
 		if (member->align > 0) member_align = member->align;
@@ -430,6 +469,7 @@ int type_finish_record(Type* type)
 	}
 	type->size = (int)offset;
 	type->is_complete = 1;
+	type_complete_copies(type);
 	return 1;
 }
 
@@ -457,6 +497,7 @@ static void append_type(Arena* arena, StrBuf* buffer, const Type* type)
 	case TY_ULLONG: sb_add(buffer, "unsigned long long"); break;
 	case TY_FLOAT: sb_add(buffer, "float"); break;
 	case TY_DOUBLE: sb_add(buffer, "double"); break;
+	case TY_VECTOR: sb_addf(buffer, "__m%di", type->size * 8); break;
 	case TY_PTR:
 		append_type(arena, buffer, type->base);
 		sb_add(buffer, "*");

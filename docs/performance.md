@@ -33,11 +33,38 @@ reported, or that justify optimisation work, follow these rules:
 
 The script applies the first rule by default, and the second and fifth always.
 
+## Compiling ddc
+
+`bench/run_self_bench.ps1` compares ddc with `cl` on a real program, ddc's own source, and answers two questions:
+
+- **How fast does each compile?** Each compiler turns every file into an object, in one process on one thread, with
+  the same definitions and include folders.
+- **How fast is the code each makes?** The same linker and libraries turn each set of objects into a ddc, and each of
+  those compiles the source again at `-O2 --direct-coff`. The work is the same, so only the generated code differs.
+
+It follows the rules above. In place of a checksum, every ddc must write the same objects on every run. One run of each
+command comes first and is not counted. The MSVC environment is loaded once, outside the timings:
+
+```powershell
+pwsh -NoProfile -File bench/run_self_bench.ps1 -Ddc ./build/x64-windows/release/bin/ddc.exe `
+  -GeneratedDir ./build/x64-windows/release/generated
+```
+
+Three things to know when reading the [results](../README.md#compiling-itself):
+
+- **The headers are not the same.** `cl` reads the Windows SDK's and the C library's, which bring its input to about
+  254,000 lines; ddc reads [its own](./runtime-headers.md), about 1,500 lines in all. Parsing alone (`cl /Zs`) takes
+  `cl` about 1.1 s, a quarter of its `/O2` time, so equal times do not mean equal speed per line.
+- **ddc's optimiser gains less here than on the benchmark set.** A ddc built at `-O2` takes 19% less time than one
+  built at `-O0`, where `cl /O2` takes 50% less than `cl /Od`. The compiler is mostly
+  branches, calls and memory accesses, not the arithmetic loops the benchmark set measures.
+- **`--direct-coff` saves the assembler's time**, about 0.7 s of the 4.5 s that `-O2` takes through MASM.
+
 ## What the results depend on
 
 - **Vectorisation is opt-in.** `-O2` emits scalar code, and `-msse2` vectorises loops in baseline SSE2 alone, so the
   code runs on every x86-64 processor
-  ([optimisation.md](./optimisation.md#4-opt-in-sse2-auto-vectorisation-vectorize_loops)). SSE2 has no single
+  ([optimisation.md](./optimisation.md#5-opt-in-sse2-auto-vectorisation-vectorize_loops)). SSE2 has no single
   instruction for a 32-bit lane multiply, or for a signed 32-bit lane minimum or maximum, so ddc builds each from
   several ([optimisation.md](./optimisation.md#backend-optimisations)).
 - **Alias analysis is conservative.** Loads stay out of the e-graph. `forward_loads` forwards a load only from a small
@@ -63,6 +90,7 @@ a microbenchmark.
 | Subject | Where |
 | --- | --- |
 | The harness | `bench/run_bench.ps1`: `Find-Cl`, `Build-WithDdc`, `Build-WithCl`, `Invoke-Once`, `Get-Median` |
+| Compiling ddc | `bench/run_self_bench.ps1`: `Measure-Entries`, `New-Entry` |
 | The benchmarks | `bench/hashmix.c`, `bench/matmul.c`, `bench/reduce.c` |
 | The cost model | `src/opt.c`: `opt_op_cost` |
 | Load forwarding and vectorisation | `src/opt.c`: `forward_loads`, `vectorize_loops`; `src/x64.c`: `emit_vector` |

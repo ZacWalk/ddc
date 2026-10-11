@@ -1078,7 +1078,6 @@ static void test_direct_coff_scope(void)
 		"int f(int x, ...) { return x; }",
 		"int f(int x) { int a[2048]; a[x] = 3; return a[x]; }",
 	};
-	const int accepted[] = {1, 1, 0, 1, 0, 1};
 	int index;
 	for (index = 0; index < 6; index += 1)
 	{
@@ -1086,10 +1085,9 @@ static void test_direct_coff_scope(void)
 		StrBuf object;
 		pipeline_run(&pipeline, sources[index], 0);
 		sb_init(&object);
-		CHECK(x64_generate_object(&pipeline.module, &pipeline.fixture.unit, &pipeline.fixture.diagnostics, &object) ==
-		      accepted[index]);
-		CHECK((pipeline.fixture.diagnostics.error_count == 0) == accepted[index]);
-		CHECK((object.count != 0) == accepted[index]);
+		CHECK(x64_generate_object(&pipeline.module, &pipeline.fixture.unit, &pipeline.fixture.diagnostics, &object));
+		CHECK(pipeline.fixture.diagnostics.error_count == 0);
+		CHECK(object.count != 0);
 		sb_free(&object);
 		pipeline_free(&pipeline);
 	}
@@ -1639,6 +1637,13 @@ static void test_parse_recovers_without_cascades(void)
 	CHECK(parse_error_count("enum E : # int { A };\n", NULL) > 0);
 	CHECK(parse_error_count("enum E { A, 5, B };\nint x;\n", NULL) > 0);
 	CHECK(parse_error_count("int f(void) { goto ; goto 5; return 0; }\n", NULL) > 0);
+
+	CHECK(parse_error_count("struct S { int x; } s;\nint *p;\nvoid f(void) { p = s; }\n",
+	                        "ddc.type.invalid-conversion") == 1);
+	CHECK(parse_error_count("struct S;\nstruct S s;\n", "ddc.sema.incomplete-type") == 1);
+	CHECK(parse_error_count("struct S;\nvoid f(void) { struct S s; }\n", "ddc.sema.incomplete-type") == 1);
+	CHECK(parse_error_count("enum { A, A };\n", "ddc.sema.redeclaration") == 1);
+	CHECK(parse_error_count("int a[1.5];\n", "ddc.sema.expected-constant") == 1);
 	CHECK(parse_error_count("struct P { int x, y; };\nstruct P p = {1, 2, 3};\n", "ddc.sema.excess-initialisers") == 1);
 	CHECK(parse_error_count("union U { int i; float f; } u = {1, 2};\n", "ddc.sema.excess-initialisers") == 1);
 	CHECK(parse_error_count("int a[3] = {1 2, 3};\n", "ddc.parse.expected-token") == 1);
@@ -2823,6 +2828,35 @@ static void test_noreturn_rejects_invalid_attributes(void)
 	for (index = 0; index < (int)(sizeof(sources) / sizeof(sources[0])); index++)
 	{
 		check_defer_error(sources[index], "ddc.sema.invalid-noreturn");
+	}
+}
+
+static void test_intrinsic_immediates(void)
+{
+	static const char* arguments[] = {"count", "256", "-1", "0x4e"};
+	int index;
+	for (index = 0; index < (int)(sizeof(arguments) / sizeof(arguments[0])); index += 1)
+	{
+		Fixture fixture;
+		IrModule module;
+		Diagnostic* diagnostic;
+		char source[256];
+		int found = 0;
+		snprintf(source, sizeof(source),
+		         "__ddc_vector128 _mm_shuffle_epi32(__ddc_vector128 value, int order);"
+		         "void run(__ddc_vector128* value, int count) { *value = _mm_shuffle_epi32(*value, %s); (void)count; }",
+		         arguments[index]);
+		fixture_init(&fixture, source);
+		CHECK(parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options,
+		                             &fixture.unit));
+		lower_translation_unit(&fixture.unit, &fixture.diagnostics, &fixture.arena, &module);
+		for (diagnostic = fixture.diagnostics.first; diagnostic != NULL; diagnostic = diagnostic->next)
+		{
+			if (strcmp(diagnostic->code, "ddc.sema.intrinsic-immediate") == 0) found = 1;
+		}
+		CHECK(found == (index != 3));
+		ir_module_free(&module);
+		fixture_free(&fixture);
 	}
 }
 
@@ -4087,6 +4121,7 @@ static void run_core_tests(dd_test* t)
 	test_defer_allows_loops_inside_the_body();
 	test_noreturn_declarations();
 	test_noreturn_rejects_invalid_attributes();
+	test_intrinsic_immediates();
 	test_noreturn_expression_control_flow();
 	test_noreturn_reachable_alternatives();
 	test_noreturn_redeclarations_and_pointers();

@@ -14,8 +14,9 @@ offsets, and machine-applicable fixes where available.
 
 ddc implements a [documented subset of C](docs/c23-conformance.md), with
 `--std=c11`, `--std=c17` and `--std=c23` (default). The `defer` statement is
-an opt-in extension (`-fdefer`), not part of C23. ddc does not ship
-[standard library headers](docs/runtime-headers.md).
+an opt-in extension (`-fdefer`), not part of C23. For Windows, ddc supplies the
+[C library, SDK and SIMD intrinsic headers](docs/runtime-headers.md) that its
+own source and tests use, and it [compiles itself](docs/bootstrap.md#enforcement).
 
 ## Quick start
 
@@ -45,7 +46,7 @@ and link them as separate translation units. `--emit-ir` prints optimised SSA
 without linking, and `--diagnostics=json` selects structured diagnostics.
 
 `-O2` is the default. On Windows, `-msse2` opts into
-[loop auto-vectorisation](docs/optimisation.md#4-opt-in-sse2-auto-vectorisation-vectorize_loops)
+[loop auto-vectorisation](docs/optimisation.md#5-opt-in-sse2-auto-vectorisation-vectorize_loops)
 at `-O2` and `-O3`; `--direct-coff` selects the
 [experimental object emitter](docs/design.md#direct-coff-output) instead of
 MASM. For DOS builds, use `--cpu=386` or `--format=exe` to change the target
@@ -70,17 +71,17 @@ Default `ddc -O2` (scalar) against `cl /O2`:
 
 | Benchmark | ddc `-O2` | `cl /O2` | ratio | stresses |
 | --- | --- | --- | --- | --- |
-| hashmix | 112.6 ms | 111.6 ms | 1.01 | scalar integer and bit manipulation |
-| matmul | 35.4 ms | 47.1 ms | **0.75** | loop nests, array addressing |
-| reduce | 27.8 ms | 16.7 ms | 1.66 | loop invariant work, array reduction |
+| hashmix | 111.0 ms | 113.3 ms | **0.98** | scalar integer and bit manipulation |
+| matmul | 34.7 ms | 48.2 ms | **0.72** | loop nests, array addressing |
+| reduce | 27.7 ms | 16.2 ms | 1.71 | loop invariant work, array reduction |
 
 Opt-in `ddc -O2 -msse2` (baseline SSE2) against `cl /O2`:
 
 | Benchmark | ddc `-O2 -msse2` | `cl /O2` | ratio | stresses |
 | --- | --- | --- | --- | --- |
-| hashmix | 111.5 ms | 111.0 ms | **1.00** | scalar integer and bit manipulation |
-| matmul | 35.3 ms | 47.7 ms | **0.74** | loop nests, array addressing |
-| reduce | 13.9 ms | 16.9 ms | **0.82** | loop invariant work, array reduction |
+| hashmix | 113.4 ms | 109.6 ms | 1.03 | scalar integer and bit manipulation |
+| matmul | 35.7 ms | 47.8 ms | **0.75** | loop nests, array addressing |
+| reduce | 13.2 ms | 16.5 ms | **0.80** | loop invariant work, array reduction |
 
 [docs/performance.md](docs/performance.md) explains the differences and how
 these numbers are measured; [docs/optimisation.md](docs/optimisation.md)
@@ -90,6 +91,33 @@ describes the optimisation passes behind them. To compare on your machine:
 pwsh -NoProfile -File bench/run_bench.ps1 -Ddc ./build/x64-windows/release/bin/ddc.exe
 pwsh -NoProfile -File bench/run_bench.ps1 -Ddc ./build/x64-windows/release/bin/ddc.exe -DdcFlags "-O2 -msse2"
 ```
+
+### Compiling itself
+
+ddc's own source, 24 files and about 36,000 lines, compiled to objects by one
+process on one thread. The same machine, medians of 15 runs, against
+`cl` 19.52:
+
+| Compiler | Optimised | Unoptimised |
+| --- | --- | --- |
+| `cl` (`/O2`, `/Od`) | 4.48 s | 1.24 s |
+| `ddc --direct-coff` (`-O2`, `-O0`) | 3.82 s | 1.03 s |
+| `ddc` through MASM (`-O2`) | 4.55 s | not measured |
+
+How fast the resulting ddc runs, compiling that source again at
+`-O2 --direct-coff`. Every build writes the same objects, byte for byte:
+
+| ddc built by | Time | ratio | Size |
+| --- | --- | --- | --- |
+| `cl /O2` | 3.91 s | 1.00 | 780 KB |
+| `ddc -O2` | 4.84 s | 1.24 | 1,026 KB |
+| `ddc -O0` | 5.99 s | 1.53 | 960 KB |
+| `cl /Od` | 7.75 s | 1.98 | 896 KB |
+
+ddc compiles in 15% less time than `cl`, helped by much smaller headers; its
+code is slower on this program. [How this is measured](docs/performance.md#compiling-ddc).
+
+### DOS
 
 For DOS, libdos's benchmark `examples/bench/bench.c`, counted in emulated cycles by
 libdos's `demu --run PROGRAM --state` (the same on every run), takes 26,833,440

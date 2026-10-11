@@ -1089,11 +1089,20 @@ void dos_image_free(DosImage* image)
 	memset(image, 0, sizeof(*image));
 }
 
+/* Sizes stop growing here, far beyond any image that fits, so that adding up
+   huge objects cannot wrap round to a total that looks small. */
+#define PLACE_LIMIT 0x3fffffff
+
+static int add_size(int total, int size)
+{
+	return size > PLACE_LIMIT - total ? PLACE_LIMIT : total + size;
+}
+
 static int place(DosAtom* atom, int address)
 {
-	if (atom->align > 1 && address % 2 != 0) address += 1;
+	if (atom->align > 1 && address % 2 != 0) address = add_size(address, 1);
 	atom->address = address;
-	return address + atom->size;
+	return add_size(address, atom->size);
 }
 
 static void put16(StrBuf* image, int at, int value)
@@ -1170,7 +1179,7 @@ int dos_link(DosObject** objects, int count, const DosLinkOptions* options, I86C
 			for (index = 0; index < linker.objects[object]->atom_count; index += 1)
 			{
 				const DosAtom* atom = &linker.objects[object]->atoms[index];
-				if (atom->reachable && atom->section == DOS_BSS) zeroed += atom->size;
+				if (atom->reachable && atom->section == DOS_BSS) zeroed = add_size(zeroed, atom->size);
 			}
 		}
 		if (exe)

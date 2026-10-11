@@ -285,7 +285,7 @@ static void test_line_includes(void)
 	check_location(&fixture, "outer_after", 0, 32, "nonexistent/outer.c");
 	check_location(&fixture, "child_physical", 0, 1, child);
 	check_location(&fixture, "child_remapped", 0, 80, "child-logical.c");
-	PP_CHECK(fixture.diagnostics.file_count == 5);
+	PP_CHECK(fixture.diagnostics.file_count == 6);
 	PP_CHECK(fixture.diagnostics.files[1]->base != fixture.diagnostics.files[3]->base);
 	free(outer);
 	free(child);
@@ -314,7 +314,7 @@ static void test_pragma_once(void)
 	PP_CHECK(token_count(&fixture, "once_marker") == 1);
 	PP_CHECK(token_count(&fixture, "inactive_marker") == 2);
 	PP_CHECK(token_count(&fixture, "ordinary_marker") == 2);
-	PP_CHECK(fixture.diagnostics.file_count == 6);
+	PP_CHECK(fixture.diagnostics.file_count == 7);
 	PP_CHECK(fixture_run(&fixture, NULL));
 	PP_CHECK(token_count(&fixture, "once_marker") == 1);
 	PP_CHECK(token_count(&fixture, "inactive_marker") == 2);
@@ -334,7 +334,7 @@ static void test_primary_once_and_search_paths(void)
 	fixture_init(&fixture, text, "once_primary.h");
 	PP_CHECK(fixture.diagnostics.error_count == 0);
 	PP_CHECK(token_count(&fixture, "primary_marker") == 1);
-	PP_CHECK(fixture.diagnostics.file_count == 1);
+	PP_CHECK(fixture.diagnostics.file_count == 2);
 	fixture_free(&fixture);
 	free(text);
 	free(path);
@@ -994,6 +994,35 @@ static void test_error_directive_text(void)
 	fixture_free(&fixture);
 }
 
+/* A directive that is not C is an error, not a guess at what was meant. */
+static void test_malformed_directives(void)
+{
+	static const struct
+	{
+		const char* source;
+		const char* code;
+	} cases[] = {
+		{"#define F(a b) a\n", "ddc.pp.malformed-define"},
+		{"#define F(a, a) a\n", "ddc.pp.malformed-define"},
+		{"#define F(a,) a\n", "ddc.pp.malformed-define"},
+		{"#define F(1) 1\n", "ddc.pp.malformed-define"},
+		{"#if 0\n#else\n#else\n#endif\n", "ddc.pp.unbalanced-conditional"},
+		{"#if 0\n#else\n#elif 1\n#endif\n", "ddc.pp.unbalanced-conditional"},
+		{"#if 1\n#else\n#else\n#endif\n", "ddc.pp.unbalanced-conditional"},
+		{"#if defined(F\n#endif\n", "ddc.pp.malformed-condition"},
+		{"#define F 1\n#include F\n", "ddc.pp.malformed-include"},
+	};
+	int index;
+	for (index = 0; index < (int)(sizeof(cases) / sizeof(cases[0])); index += 1)
+	{
+		PPFixture fixture;
+		fixture_init(&fixture, cases[index].source, "directive.c");
+		PP_CHECK(diagnostic_count(&fixture, cases[index].code) == 1);
+		if (diagnostic_count(&fixture, cases[index].code) != 1) printf("  source: %s", cases[index].source);
+		fixture_free(&fixture);
+	}
+}
+
 int run_pp_directive_tests(void)
 {
 	pp_checks_run = 0;
@@ -1022,6 +1051,7 @@ int run_pp_directive_tests(void)
 	test_condition_character_constants();
 	test_macro_argument_count();
 	test_error_directive_text();
+	test_malformed_directives();
 	printf("PP directives: %d checks, %d failures\n", pp_checks_run, pp_checks_failed);
 	return pp_checks_failed;
 }
