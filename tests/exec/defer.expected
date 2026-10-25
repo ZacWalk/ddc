@@ -1,0 +1,11 @@
+reverse: 3 2 1
+nested: 3 90 2 91 1
+early1: 11 10
+early0: 12 10
+break: 20 21 22
+continue: 0 30 31 2 32
+while: 41 42 43
+switch: 51 50
+innerloop: 59 60 61
+captured 5
+indirect 5
