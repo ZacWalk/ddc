@@ -6,7 +6,6 @@
 #include "ir.h"
 
 /* Translates the typed AST into SSA IR. Returns 1 on success. */
-int lower_translation_unit(TranslationUnit *unit, Diagnostics *diagnostics, Arena *arena,
-                           IrModule *module);
+int lower_translation_unit(TranslationUnit* unit, Diagnostics* diagnostics, Arena* arena, IrModule* module);
 
 #endif

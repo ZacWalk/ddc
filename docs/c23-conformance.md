@@ -1,137 +1,149 @@
 # C23 conformance and `defer`
 
-## Scope
+This is ddc's conformance claim. Everything it lists as supported has tests;
+treat anything it does not list as unsupported. ddc does not conform to ISO C23
+and runs no external conformance suite, so the claim is this list, not a pass
+rate.
 
-Two separate claims, deliberately kept distinct:
+Two claims are kept apart, because conflating them would make the C23 one
+dishonest:
 
-- **C23** (ISO/IEC 9899:2024) — the target standard.
-- **`defer`** — *not* C23. It is [N3199][n3199], a Technical Specification
-  targeting C2y. ddc implements it as a documented extension, enabled with
-  `-fdefer` and reported as an extension by conformance-checking modes.
-
-Conflating the two would make the conformance claim dishonest. They are tracked
-separately below.
+- **C23** (ISO/IEC 9899:2024) is the target standard.
+- **`defer`** is [N3199][n3199], a Technical Specification targeting C2y, *not*
+  C23. ddc implements it as an extension enabled by `-fdefer`.
 
 [n3199]: https://www.open-std.org/jtc1/sc22/wg14/www/docs/n3199.htm
 
-## Scope of the C23 work
+## Language standards
 
-C23 is a large standard and ddc does not implement all of it. Three groups are
-worth separating, because they have different costs and different blockers:
+`--std=c11`, `c17` or `c23` selects the standard; `c23` is the default. Under
+`c11` and `c17` the C23 keywords (`bool`, `true`, `static_assert`, `typeof`,
+`nullptr` and the rest) are ordinary identifiers, so sources that use them as
+names still compile; `auto` stays a storage class, `unreachable` is an ordinary
+name and digit separators are not recognised. The C11 spellings such as
+`_Bool`, `_Static_assert` and `_Alignof` work in every mode.
 
-- **Syntax and keywords** — cheap. Keywords are gated on the standard that
-  introduced them, so `--std=c11` keeps `bool`, `true` and
-  `static_assert` as ordinary identifiers, and existing sources that use
-  those spellings as names still compile.
-- **Typed-AST features** — `typeof`, `auto`, `nullptr` and attributes are
-  cheap here because every AST node already carries a fully resolved
-  `Type *`.
-- **Library features** — `<stdbit.h>` and `<stdckdint.h>` are type-generic
-  macros, so they now depend on [runtime-headers.md](./runtime-headers.md)
-  rather than on further language work.
+`__STDC_VERSION__` is `202311L` under `c23`, `201710L` under `c17` and `201112L`
+under `c11`, although ddc does not implement all of C23.
 
-Deliberately out of scope:
+## Supported
 
-| Feature | Why |
+From C11 and earlier:
+
+- structures, unions, enumerations, typedefs, arrays, pointers, function
+  pointers and nested declarators, with anonymous structure and union members;
+- the expression grammar with C's conversion rules, including `float` and
+  `double` arithmetic;
+- every statement, including `switch` fall-through and `goto`;
+- nested and designated initialisers, brace elision, compound literals, and
+  `static` objects at file and function scope;
+- `_Generic`, `_Static_assert`, `_Alignof`, `_Alignas` and `_Noreturn`;
+- string literals and character constants with the `u8`, `u`, `U` and `L`
+  prefixes, and `\u`/`\U` universal character names;
+- several translation units, compiled separately and linked.
+
+From C23:
+
+- `bool`, `true`, `false`, `static_assert` with or without a message, `alignof`
+  and `alignas`;
+- binary literals and digit separators;
+- `typeof`, `typeof_unqual` and `auto` type inference;
+- `nullptr`, `constexpr` and `unreachable()`, within the [limits](#limits)
+  below;
+- enumerations with a fixed underlying type;
+- empty initialisers `= {}` and labels at the end of a compound statement;
+- unnamed parameters in function definitions;
+- `u8` character constants;
+- `[[noreturn]]` and `[[maybe_unused]]`. `[[deprecated]]` and `[[nodiscard]]`
+  are accepted without effect, a vendor-prefixed attribute is ignored, and an
+  unknown one is a warning in the `attributes` group.
+
+Old-style (K&R) function definitions are rejected, as C23 requires.
+
+The preprocessor supports object-like and function-like macros, `#` and `##`,
+`__VA_ARGS__` and `__VA_OPT__`; `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`
+and `#endif` with `defined`; `#include` with `-I` search paths, `#undef`,
+`#error`, `#warning`, `#pragma once` and `#line`; and the predefined
+`__STDC__`, `__STDC_VERSION__`, `__FILE__` and `__LINE__`. `#pragma once`
+recognises one file reached by different paths, and `#line` changes the presumed
+file and line without moving physical offsets
+([diagnostics.md](./diagnostics.md#presumed-locations-from-line)).
+
+## Limits
+
+| Feature | What ddc does |
 | --- | --- |
-| `_BitInt(N)` for N > 64 | Touches the type system, the IR, the cost model and both backends |
-| `_Decimal32/64/128` | Optional in C23, and not shipped by the compilers ddc is measured against |
+| `nullptr` | A null pointer constant of type `void *`; there is no distinct `nullptr_t` |
+| `constexpr` | An integer object becomes a named constant; on any other type it only makes the object `const` |
+| `alignas` | Honoured up to 16 bytes, the alignment both backends guarantee; stricter is `ddc.limit.over-alignment` |
+| `long double` | Read as `double`, which has the same representation under MSVC |
+| `#pragma` | Only `once` has an effect; other pragmas, including `pack`, are ignored |
 
-**Status for every individual feature lives in [todo.md](./todo.md).**
+## Not supported
 
-## `thread_local` requires TLS backend support
+| Feature | Reported as |
+| --- | --- |
+| Bit-fields | `ddc.limit.bit-fields` |
+| Passing or returning a structure or union by value | `ddc.limit.aggregate-argument` or `ddc.limit.aggregate-return`, at the call |
+| `thread_local` and `_Thread_local` | `ddc.limit.thread-local`, never ordinary static storage |
+| Variable-length arrays | `ddc.sema.expected-constant`: an array bound must be a constant expression |
+| `#embed` | `ddc.pp.unknown-directive` |
+| The standard headers, including `<stdbit.h>` and `<stdckdint.h>` | `ddc.pp.include-not-found`; see [runtime-headers.md](./runtime-headers.md) |
+| `_BitInt`, `_Complex`, `_Atomic` and the decimal floating types | an error; none is a keyword |
 
-`thread_local` requires storage and addressing semantics below the front end,
-not just a keyword or an object flag.
-
-Windows gives each thread a copy of any data placed in a section named `.tls$*`;
-the linker gathers those sections, the CRT's `tlssup.obj` supplies `_tls_index`
-and the TLS directory, and an access compiles to a lookup through the thread
-environment block followed by a section-relative reference to the variable.
-
-MASM can express both the placement and the access. `OPTION DOTNAME`, also
-emitted by ddc's assembly generator, permits a segment named `.tls$`:
-
-```asm
-OPTION DOTNAME
-.tls$ SEGMENT ALIGN(8)
-tls_object DD 0
-.tls$ ENDS
-```
-
-`ml64` also provides `SECTIONREL` for section-relative references. An `_TLS`
-segment is not interchangeable with `.tls$`: it creates ordinary data rather
-than a thread-local template.
-
-Both backend paths must agree on the TLS template, relocations, `_tls_index`
-lookup and CRT directory integration. Tests must distinguish per-thread
-initialization and mutation from shared static storage. Direct-COFF becoming
-the default is not a requirement of the ABI.
-
-An unsupported TLS path is diagnosed with `ddc.limit.thread-local`, never
-silently implemented as ordinary static storage. The feature's status is
-recorded in [todo.md](./todo.md#phase-2--c23-quick-wins).
+`_BitInt` wider than 64 bits and the decimal floating types
+(`_Decimal32/64/128`) are out of scope: the first would touch the type system,
+the IR, the cost model and both backends; the second is optional in C23 and
+absent from the compilers ddc is measured against.
 
 ## Non-returning functions
 
-`[[noreturn]]` and `_Noreturn` describe a function entity, not its type. The
-annotation survives later declarations of that function without the annotation.
-It cannot be applied to an object, parameter or typedef, and the attribute takes
-no arguments.
+`[[noreturn]]` and `_Noreturn` describe a function, not its type. The property
+survives later declarations that omit it, and an ordinary function pointer does
+not acquire it from an initialiser or `typeof`, so assigning a returning
+function to the same pointer stays valid. It applies only to functions and takes
+no arguments (`ddc.sema.invalid-noreturn`).
 
-A direct call to a non-returning function remains an effectful call, carries
-`IR_FLAG_NORETURN`, and terminates its IR path. Evaluated arguments and preceding
-side effects are preserved. A terminating subexpression does not remove a
-reachable alternative of `?:`, `&&` or `||`; an unevaluated expression such as
-`sizeof(f())` does not make a call. Process termination through a non-returning
-call does not unwind deferred cleanup.
-
-Ordinary function pointers do not acquire the annotation from an initializer
-or `typeof` expression: assigning a returning function to the same pointer must
-remain valid. Returning from an annotated function violates its contract;
-the annotation is not a request for runtime return-value checking.
+A direct call to a non-returning function stays an effectful call, carries
+`IR_FLAG_NORETURN` and ends its IR path. Evaluated arguments and earlier side
+effects are kept; a reachable alternative of `?:`, `&&` or `||` is not removed;
+an unevaluated operand such as `sizeof(f())` makes no call. Termination through
+such a call does not run deferred cleanup. Returning from an annotated function
+breaks its contract, and ddc does not check it at run time.
 
 ## `defer` (N3199)
 
-Enabled with `-fdefer`. Without the flag `defer` stays an ordinary identifier,
-so existing code that uses it as a name still compiles.
+Enabled with `-fdefer`; without it `defer` is an ordinary identifier.
 
-### Why it is cheap here
-
-Two properties of the existing design make this much easier than in a
-conventional compiler:
-
-1. **It never reaches the IR.** `defer` desugars during the AST walk in
-   `lower.c`, so `opt.c`, `egraph.c`, `x64.c` and the COFF path need **no
-   changes**.
-2. **Return semantics fall out for free.** N3199 requires the return expression
-   to be evaluated *before* deferred statements run. Because SSA is built during
-   the walk, `lower_expression` has already captured the value id, so a deferred
-   statement that mutates the variable cannot corrupt the result.
+`defer` never reaches the IR. It desugars while `lower.c` walks the AST, so the
+optimiser and both backends know nothing of it. N3199 requires a return
+expression to be evaluated *before* the deferred statements run; because SSA is
+built during the walk, the value is already captured, and a deferred statement
+that changes the variable cannot change the result.
 
 ### How it works
 
 A lexical prepass records block ancestry, labels, deferred-body boundaries and
-defer declarations before checking any jump. Secondary blocks, including
-unbraced loop bodies and `if` arms, have their own scope. Function-scope label
-names remain unique in the source; every replay of a deferred body receives a
-fresh IR-label namespace.
+defer declarations before any jump is checked. Secondary blocks, including
+unbraced loop bodies and `if` arms, are scopes of their own. Label names are
+unique across the function; every replay of a deferred body gets a fresh set of
+IR labels.
 
-Each defer has an SSA activation flag, cleared on entry to its enclosing
-scope and set when execution reaches the declaration. Reaching the same
-declaration again is idempotent; cleanup runs once in reverse **lexical** order,
-not once per visit. This also handles a backward `goto` to a return or another
-exit that appears before the declaration in the source.
+Each defer has an SSA activation flag, cleared on entry to its enclosing scope
+and set when execution reaches the declaration. Reaching it again is
+idempotent: cleanup runs once, in reverse lexical order, however often the
+declaration was reached. This also covers a backward `goto` to a return or other
+exit that comes before the declaration in the source.
 
 - `break` and `continue` replay the scopes exited on the way to their target;
-- `goto` replays only scopes below the common ancestor of source and target,
-  and initializes the scopes it enters;
-- `return` evaluates its result before replaying all active enclosing scopes;
+- `goto` replays only the scopes below the common ancestor of source and target,
+  and initialises the scopes it enters;
+- `return` evaluates its result, then replays every active enclosing scope;
 - falling off a block replays that block's active defers;
 - nested defers run at the end of their deferred content, recursively.
 
-A deferred statement reads its variables **when it runs**, not when it is
-registered, because what is deferred is the statement rather than a closure.
+A deferred statement reads its variables when it runs, not when it is
+registered: what is deferred is the statement, not a closure.
 
 ### Restrictions
 
@@ -145,44 +157,20 @@ These are diagnosed, not miscompiled:
 | A switch dispatch entering a defer body | `ddc.sema.defer-jump` |
 | `goto` or switch dispatch bypassing a defer in a destination scope | `ddc.sema.defer-bypass` |
 
-Labels and jumps wholly inside the same deferred body are allowed, including
-forward and backward jumps and jumps that leave ordinary nested scopes.
-`break` and `continue` bound by control statements *inside* that deferred body
-are allowed. The label namespace is still function-wide; duplicate definitions
-and undefined destinations are diagnosed.
+Labels and jumps wholly inside one deferred body are allowed, including forward
+and backward jumps and jumps out of ordinary nested scopes, as are `break` and
+`continue` bound by control statements inside that body. Duplicate labels and
+undefined destinations are diagnosed.
 
-N3199 §6.4, examples 1 and 6, forbids jumping over registration, including a
+N3199 §6.4, examples 1 and 6, forbids jumping over a registration, including a
 forward jump within the same enclosing block. Jumping past an *entire* nested
 scope is allowed, as is entering a scope before its first defer. Unreachable
-jumps are subject to the same constraints. The optional prohibition on nested
-defer statements in N3199 §6.5 is not adopted.
+jumps obey the same constraints. The optional prohibition on nested defer
+statements in N3199 §6.5 is not adopted. Non-local jumps and process termination
+do not run cleanup.
 
-Non-local jumps and process termination do not trigger cleanup unwinding.
-
-### Code growth
-
-Every exit path receives a copy of the defer body. This is normal — it is how
-Go's open-coded defers and C++ destructors work — and
+Every exit path receives its own copy of the deferred body, as with Go's
+open-coded defers and C++ destructors.
 [tests/exec/defer.c](../tests/exec/defer.c) covers several returns under one
-defer. [tests/exec/defer_goto.c](../tests/exec/defer_goto.c) exercises replayed
+defer, and [tests/exec/defer_goto.c](../tests/exec/defer_goto.c) replayed
 labels, scope-crossing jumps, repeated registration and nested control flow.
-
-## Measuring conformance
-
-A claim of conformance requires a number, not an adjective.
-
-1. **c-testsuite** — roughly 1,400 small programs, wires directly into the
-   existing `tests/exec` harness. This is the cheapest large win.
-2. **GCC torture tests** — a stretch goal, valuable for the optimiser as much as
-   the front end.
-3. **The checklist in [todo.md](./todo.md), published** — kept honest, in the repository, updated with the
-   commit that changes behaviour.
-4. **`__STDC_VERSION__`** is set to `202311L` only when the checklist justifies it.
-   Not before.
-5. **`--std=` selection** — `c11`, `c17`, `c23` (default `c23`), implemented.
-   Keywords are gated on the standard that introduced them, so C11 sources may
-   still use `bool`, `true` and `static_assert` as ordinary identifiers.
-   Extensions such as `defer` are gated separately.
-
-A public, honest checklist is itself a differentiator. It is precisely what users
-of the incumbent Windows toolchain cannot get.
