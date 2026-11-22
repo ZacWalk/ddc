@@ -192,17 +192,23 @@ static void test_pointer_arithmetic_scaling(void)
 	parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options, &fixture.unit);
 	CHECK(fixture.diagnostics.error_count == 0);
 	function = find_object(&fixture.unit, "at");
-	CHECK(function != NULL);
-	if (function != NULL)
+	CHECK(function != NULL && function->body != NULL);
+	if (function != NULL && function->body != NULL)
 	{
 		statement = function->body->body;
 		CHECK(statement != NULL && statement->kind == ND_RETURN);
 		/* return *(p + i*4) */
-		CHECK(statement->lhs->kind == ND_DEREF);
-		CHECK(statement->lhs->lhs->kind == ND_ADD);
-		CHECK(statement->lhs->lhs->rhs->kind == ND_MUL);
-		CHECK(statement->lhs->lhs->rhs->rhs->kind == ND_NUM);
-		CHECK(statement->lhs->lhs->rhs->rhs->int_value == 4);
+		if (statement != NULL)
+		{
+			Node* load = statement->lhs;
+			Node* add = load != NULL ? load->lhs : NULL;
+			Node* mul = add != NULL ? add->rhs : NULL;
+			Node* scale = mul != NULL ? mul->rhs : NULL;
+			CHECK(load != NULL && load->kind == ND_DEREF);
+			CHECK(add != NULL && add->kind == ND_ADD);
+			CHECK(mul != NULL && mul->kind == ND_MUL);
+			CHECK(scale != NULL && scale->kind == ND_NUM && scale->int_value == 4);
+		}
 	}
 	fixture_free(&fixture);
 }
@@ -884,9 +890,12 @@ static void test_diagnostic_accumulation(void)
 	CHECK(fixture.diagnostics.count == 3);
 	/* Nothing renders until the flush, so the list is still intact. */
 	CHECK(fixture.diagnostics.first != NULL);
-	CHECK(strcmp(fixture.diagnostics.first->message, "third") == 0);
-	CHECK(fixture.diagnostics.first->severity == DIAG_ERROR);
-	CHECK(strcmp(fixture.diagnostics.first->code, "ddc.test.third") == 0);
+	if (fixture.diagnostics.first != NULL)
+	{
+		CHECK(strcmp(fixture.diagnostics.first->message, "third") == 0);
+		CHECK(fixture.diagnostics.first->severity == DIAG_ERROR);
+		CHECK(strcmp(fixture.diagnostics.first->code, "ddc.test.third") == 0);
+	}
 	fixture_free(&fixture);
 }
 
@@ -909,8 +918,11 @@ static void test_diagnostic_ordering(void)
 	}
 	/* Emission order is preserved in the list; sorting happens at render time. */
 	CHECK(index == 4);
-	CHECK(ordered[0]->sequence < ordered[1]->sequence);
-	CHECK(ordered[1]->span.start < 0);
+	if (index == 4)
+	{
+		CHECK(ordered[0]->sequence < ordered[1]->sequence);
+		CHECK(ordered[1]->span.start < 0);
+	}
 	fixture_free(&fixture);
 }
 
@@ -931,10 +943,13 @@ static void test_diagnostic_spans_and_labels(void)
 		CHECK(strcmp(diagnostic->code, "ddc.ub.shift-width") == 0);
 		CHECK(diagnostic->group != NULL && strcmp(diagnostic->group, "ub") == 0);
 		CHECK(diagnostic->labels != NULL);
-		CHECK(strcmp(diagnostic->labels->message, "always 34 here") == 0);
-		CHECK(diagnostic->labels->next == NULL);
+		if (diagnostic->labels != NULL)
+		{
+			CHECK(strcmp(diagnostic->labels->message, "always 34 here") == 0);
+			CHECK(diagnostic->labels->next == NULL);
+		}
 		CHECK(diagnostic->notes != NULL);
-		CHECK(diagnostic->notes->severity == DIAG_NOTE);
+		if (diagnostic->notes != NULL) CHECK(diagnostic->notes->severity == DIAG_NOTE);
 	}
 	/* A label must not be counted as a separate diagnostic. */
 	CHECK(fixture.diagnostics.count == 1);

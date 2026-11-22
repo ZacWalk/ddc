@@ -1,5 +1,6 @@
 #include "util.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,12 +109,17 @@ void intvec_reserve(IntVec* vec, int capacity)
 {
 	if (capacity <= vec->capacity) return;
 	if (vec->capacity == 0) vec->capacity = 8;
-	while (vec->capacity < capacity) vec->capacity *= 2;
+	while (vec->capacity < capacity)
+	{
+		vec->capacity = vec->capacity > INT_MAX / 2 ? capacity : vec->capacity * 2;
+	}
+	if ((size_t)vec->capacity > (size_t)-1 / sizeof(int)) fatal("integer vector is too large");
 	vec->data = (int*)xrealloc(vec->data, (size_t)vec->capacity * sizeof(int));
 }
 
 void intvec_push(IntVec* vec, int value)
 {
+	if (vec->count == INT_MAX) fatal("integer vector is too large");
 	intvec_reserve(vec, vec->count + 1);
 	vec->data[vec->count] = value;
 	vec->count += 1;
