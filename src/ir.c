@@ -1,5 +1,7 @@
 #include "ir.h"
 
+#include "target.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +37,7 @@ static void init_op_table(void)
 	define_op(IR_ARG, "arg", 1, 0, 0);
 	define_op(IR_GLOBAL_ADDR, "global", 1, 0, 0);
 	define_op(IR_FRAME_ADDR, "frame", 1, 0, 0);
+	define_op(IR_ARGS_ADDR, "args", 1, 0, 0);
 
 	define_op(IR_ADD, "add", 1, 0, 1);
 	define_op(IR_SUB, "sub", 1, 0, 0);
@@ -143,6 +146,22 @@ int ir_type_is_float(IrType type)
 	return type == IRT_F32 || type == IRT_F64;
 }
 
+IrType ir_integer_type(int size)
+{
+	switch (size)
+	{
+	case 1: return IRT_I8;
+	case 2: return IRT_I16;
+	case 4: return IRT_I32;
+	default: return IRT_I64;
+	}
+}
+
+IrType ir_pointer_type(void)
+{
+	return ir_integer_type(target_model()->pointer_size);
+}
+
 const char* ir_type_name(IrType type)
 {
 	switch (type)
@@ -165,6 +184,34 @@ void ir_module_init(IrModule* module, Arena* arena)
 	module->functions = NULL;
 	module->functions_tail = NULL;
 	module->arena = arena;
+}
+
+void ir_module_free(IrModule* module)
+{
+	IrFunc* function;
+	for (function = module->functions; function != NULL; function = function->next)
+	{
+		int block;
+		for (block = 0; block < function->block_count; block += 1)
+		{
+			intvec_free(&function->blocks[block].instructions);
+			intvec_free(&function->blocks[block].preds);
+			intvec_free(&function->blocks[block].succs);
+		}
+		free(function->blocks);
+		free(function->insts);
+		free(function->slots);
+		intvec_free(&function->extra);
+		intvec_free(&function->rpo);
+		function->blocks = NULL;
+		function->insts = NULL;
+		function->slots = NULL;
+		function->block_count = 0;
+		function->inst_count = 0;
+		function->slot_count = 0;
+	}
+	module->functions = NULL;
+	module->functions_tail = NULL;
 }
 
 IrFunc* ir_func_new(IrModule* module, const char* name, IrType return_type, int param_count)
@@ -335,7 +382,7 @@ int ir_emit_phi(IrFunc* function, int block, IrType type, const int* pairs, int 
 
 int ir_emit_global_addr(IrFunc* function, int block, const char* symbol, long long addend)
 {
-	int id = ir_emit(function, block, IR_GLOBAL_ADDR, IRT_I64, IR_NONE, IR_NONE, IR_NONE);
+	int id = ir_emit(function, block, IR_GLOBAL_ADDR, ir_pointer_type(), IR_NONE, IR_NONE, IR_NONE);
 	function->insts[id].symbol = symbol;
 	function->insts[id].imm = addend;
 	return id;
@@ -343,7 +390,7 @@ int ir_emit_global_addr(IrFunc* function, int block, const char* symbol, long lo
 
 int ir_emit_frame_addr(IrFunc* function, int block, int slot)
 {
-	int id = ir_emit(function, block, IR_FRAME_ADDR, IRT_I64, IR_NONE, IR_NONE, IR_NONE);
+	int id = ir_emit(function, block, IR_FRAME_ADDR, ir_pointer_type(), IR_NONE, IR_NONE, IR_NONE);
 	function->insts[id].imm = slot;
 	return id;
 }
@@ -685,6 +732,59 @@ int ir_dom_lca(IrFunc* function, int block_a, int block_b)
 	return block_a;
 }
 
+/* The block a layout walk takes at `step` from this one: a branch's second
+   target first, then its first; -2 when there is no more. */
+static int layout_successor(IrFunc* function, int block, int step)
+{
+	IrBlock* info = &function->blocks[block];
+	IrInst* last;
+	if (info->instructions.count == 0) return -2;
+	last = &function->insts[info->instructions.data[info->instructions.count - 1]];
+	if (last->op == IR_BRANCH) return step == 0 ? last->target1 : step == 1 ? last->target0 : -2;
+	if (last->op == IR_JUMP) return step == 0 ? last->target0 : -2;
+	return -2;
+}
+
+void ir_layout(IrFunc* function, IntVec* layout)
+{
+	int blocks = function->block_count > 0 ? function->block_count : 1;
+	unsigned char* seen = (unsigned char*)xcalloc((size_t)blocks, 1);
+	int* stack = (int*)xmalloc(sizeof(int) * 2 * (size_t)blocks);
+	int depth = 1;
+	int index;
+	IntVec post;
+	intvec_init(&post);
+	intvec_clear(layout);
+	if (function->entry == IR_NONE) depth = 0;
+	else
+	{
+		stack[0] = function->entry;
+		stack[1] = 0;
+		seen[function->entry] = 1;
+	}
+	while (depth > 0)
+	{
+		int* frame = &stack[2 * (depth - 1)];
+		int next = layout_successor(function, frame[0], frame[1]);
+		if (next == -2)
+		{
+			intvec_push(&post, frame[0]);
+			depth -= 1;
+			continue;
+		}
+		frame[1] += 1;
+		if (next < 0 || seen[next]) continue;
+		seen[next] = 1;
+		stack[2 * depth] = next;
+		stack[2 * depth + 1] = 0;
+		depth += 1;
+	}
+	for (index = post.count - 1; index >= 0; index -= 1) intvec_push(layout, post.data[index]);
+	intvec_free(&post);
+	free(stack);
+	free(seen);
+}
+
 /* Effectful instructions are always live; pure ones survive only when used. */
 int ir_remove_dead_code(IrFunc* function)
 {
@@ -883,6 +983,7 @@ void ir_print_func(IrFunc* function, StrBuf* out)
 				break;
 			}
 			case IR_ARG: sb_addf(out, " %lld", inst->imm); break;
+			case IR_ARGS_ADDR: sb_addf(out, " after %lld", inst->imm); break;
 			case IR_FRAME_ADDR: sb_addf(out, " slot%lld", inst->imm); break;
 			case IR_GLOBAL_ADDR:
 				sb_addf(out, " %s", inst->symbol != NULL ? inst->symbol : "?");
@@ -910,7 +1011,7 @@ void ir_print_func(IrFunc* function, StrBuf* out)
 			}
 			else if (inst->op != IR_BRANCH && inst->op != IR_CONST && inst->op != IR_FCONST &&
 			         inst->op != IR_GLOBAL_ADDR && inst->op != IR_FRAME_ADDR && inst->op != IR_ARG &&
-			         inst->op != IR_JUMP)
+			         inst->op != IR_ARGS_ADDR && inst->op != IR_JUMP)
 			{
 				count = ir_arg_count(function, id);
 				for (argument = 0; argument < count; argument += 1)

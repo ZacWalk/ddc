@@ -68,6 +68,7 @@ typedef enum
 	ND_DEFER,            /* defer statement (N3199); body runs on scope exit */
 	ND_COMPOUND_LITERAL, /* (type){...}; var is the unnamed object */
 	ND_UNREACHABLE,      /* C23 unreachable(); control must not arrive here */
+	ND_ARGS_ADDR,        /* DOS __args(var): the address just past parameter `var` on the stack */
 
 	ND_KIND_COUNT
 } NodeKind;
@@ -88,6 +89,7 @@ struct Relocation
 {
 	Relocation* next;
 	int offset;
+	int size; /* bytes the address occupies: the size of the initialised element */
 	const char* symbol;
 	long long addend;
 };

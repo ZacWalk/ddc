@@ -1,5 +1,7 @@
 #include "parse.h"
 
+#include "target.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -344,6 +346,18 @@ static Node* new_binary(Parser* parser, NodeKind kind, Node* left, Node* right, 
 	return node;
 }
 
+/* Without floating point at run time, a floating constant expression that
+   becomes an integer is folded where it is converted, so
+   (int32_t)(1.02 * FRACUNIT) means the same wherever it is written. */
+static Node* fold_floating_cast(Parser* parser, Node* cast)
+{
+	long long value;
+	if (target_model()->has_floating || cast->lhs == NULL || cast->lhs->type == NULL) return cast;
+	if (!type_is_integer(cast->type) || !type_is_float(cast->lhs->type)) return cast;
+	if (!eval_const(parser, cast, &value)) return cast;
+	return new_number(parser, value, cast->type, cast->offset);
+}
+
 static Node* new_cast(Parser* parser, Node* operand, Type* target)
 {
 	Node* node;
@@ -351,7 +365,7 @@ static Node* new_cast(Parser* parser, Node* operand, Type* target)
 	node = new_node(parser, ND_CAST, operand->offset);
 	node->lhs = operand;
 	node->type = target;
-	return node;
+	return fold_floating_cast(parser, node);
 }
 
 /* ----------------------------------------------------------------- symbols */
@@ -415,16 +429,16 @@ static const char* unique_name(Parser* parser, const char* prefix)
 }
 
 /* The type one code unit of a prefixed literal has. C23 gives u8 literals
-   char8_t and the others char16_t/char32_t/wchar_t, which on this target are
-   these unsigned integer types. */
+   char8_t and the others char16_t/char32_t/wchar_t, which are these unsigned
+   integer types. */
 static Type* literal_unit_type(int prefix)
 {
 	switch (prefix)
 	{
 	case LIT_PREFIX_U8: return type_uchar();
 	case LIT_PREFIX_U16: return type_ushort();
-	case LIT_PREFIX_U32: return type_uint();
-	case LIT_PREFIX_WIDE: return type_ushort(); /* wchar_t is 16-bit on Windows */
+	case LIT_PREFIX_U32: return type_char32();
+	case LIT_PREFIX_WIDE: return type_ushort(); /* wchar_t is 16-bit, as on Windows */
 	default: return type_char();
 	}
 }
@@ -539,12 +553,12 @@ static Node* build_add(Parser* parser, Node* left, Node* right, int offset)
 	if (left->type->kind == TY_PTR && type_is_integer(right->type))
 	{
 		int scale = left->type->base != NULL ? left->type->base->size : 1;
-		Node* scaled = convert_to(parser, right, type_llong());
+		Node* scaled = convert_to(parser, right, type_ptrdiff_t());
 		if (scale != 1)
 		{
-			Node* factor = new_number(parser, scale, type_llong(), offset);
+			Node* factor = new_number(parser, scale, type_ptrdiff_t(), offset);
 			scaled = new_binary(parser, ND_MUL, scaled, factor, offset);
-			scaled->type = type_llong();
+			scaled->type = type_ptrdiff_t();
 		}
 		node = new_binary(parser, ND_ADD, left, scaled, offset);
 		node->type = left->type;
@@ -576,12 +590,12 @@ static Node* build_sub(Parser* parser, Node* left, Node* right, int offset)
 	if (left->type->kind == TY_PTR && type_is_integer(right->type))
 	{
 		int scale = left->type->base != NULL ? left->type->base->size : 1;
-		Node* scaled = convert_to(parser, right, type_llong());
+		Node* scaled = convert_to(parser, right, type_ptrdiff_t());
 		if (scale != 1)
 		{
-			Node* factor = new_number(parser, scale, type_llong(), offset);
+			Node* factor = new_number(parser, scale, type_ptrdiff_t(), offset);
 			scaled = new_binary(parser, ND_MUL, scaled, factor, offset);
-			scaled->type = type_llong();
+			scaled->type = type_ptrdiff_t();
 		}
 		node = new_binary(parser, ND_SUB, left, scaled, offset);
 		node->type = left->type;
@@ -591,12 +605,12 @@ static Node* build_sub(Parser* parser, Node* left, Node* right, int offset)
 	{
 		int scale = left->type->base != NULL ? left->type->base->size : 1;
 		Node* difference = new_binary(parser, ND_SUB, left, right, offset);
-		difference->type = type_llong();
+		difference->type = type_ptrdiff_t();
 		if (scale != 1)
 		{
-			Node* divisor = new_number(parser, scale, type_llong(), offset);
+			Node* divisor = new_number(parser, scale, type_ptrdiff_t(), offset);
 			difference = new_binary(parser, ND_DIV, difference, divisor, offset);
-			difference->type = type_llong();
+			difference->type = type_ptrdiff_t();
 		}
 		return difference;
 	}
@@ -1054,16 +1068,14 @@ static long long parse_const_expression(Parser* parser)
 	return value;
 }
 
-/* The strictest alignment ddc can honour. The stack frame is kept 16-byte
-   aligned and both backends align data sections to 16, so anything beyond that
-   would need frame realignment and wider section alignment. */
-#define DDC_MAX_ALIGNMENT 16
-
 /* alignas(constant-expression) or alignas(type-name), C23 6.7.5. The strictest
-   request on one declaration wins. */
+   request on one declaration wins, up to the target's limit: on Windows the
+   stack frame is kept 16-byte aligned and both backends align data sections to
+   16, and on DOS the stack is aligned to a word. */
 static void parse_alignment_specifier(Parser* parser, Storage* storage)
 {
 	int offset = peek(parser)->offset;
+	int limit = target_model()->max_align;
 	long long requested = 0;
 	advance(parser);
 	if (!accept(parser, T_LPAREN))
@@ -1090,10 +1102,10 @@ static void parse_alignment_specifier(Parser* parser, Storage* storage)
 		           "alignment %lld is not a positive power of two", requested);
 		return;
 	}
-	if (requested > DDC_MAX_ALIGNMENT)
+	if (requested > limit)
 	{
 		diag_error(parser->diagnostics, "ddc.limit.over-alignment", offset,
-		           "alignment %lld is stricter than the %d bytes ddc can guarantee", requested, DDC_MAX_ALIGNMENT);
+		           "alignment %lld is stricter than the %d bytes ddc can guarantee", requested, limit);
 		return;
 	}
 	if (storage == NULL)
@@ -1338,14 +1350,18 @@ static Type* parse_struct_or_union(Parser* parser, TypeKind kind)
 }
 
 /* Whether an enumerator's value is representable in the enumeration's type: its
-   fixed underlying type, or else 32 bits. C23 lets such an enumeration widen;
-   ddc keeps it at 32 bits and, as before, reads a value above INT_MAX by its
-   bit pattern. `is_big` marks a value of 2^63 or more, held in `value` as its
+   fixed underlying type, or else int. C23 lets such an enumeration widen; ddc
+   keeps it at int and, as before, reads a value above INT_MAX by its bit
+   pattern. `is_big` marks a value of 2^63 or more, held in `value` as its
    64-bit pattern. */
 static int enum_value_fits(const Type* fixed, long long value, int is_big)
 {
 	int bits;
-	if (fixed == NULL) return !is_big && value >= -2147483647LL - 1 && value <= 4294967295LL;
+	if (fixed == NULL)
+	{
+		bits = type_int()->size * 8;
+		return !is_big && value >= -(1LL << (bits - 1)) && value <= (long long)((1ull << bits) - 1ull);
+	}
 	if (fixed->kind == TY_BOOL) return !is_big && (value == 0 || value == 1);
 	bits = fixed->size * 8;
 	if (fixed->is_unsigned)
@@ -1479,9 +1495,9 @@ static Type* parse_enum(Parser* parser)
 				else
 				{
 					diag_error(parser->diagnostics, "ddc.sema.enum-value-range", name_token->offset,
-					           "the value of enumerator '%s' does not fit in 32 bits; give the "
+					           "the value of enumerator '%s' does not fit in %d bits; give the "
 					           "enumeration a fixed underlying type such as 'long long'",
-					           name_token->text);
+					           name_token->text, type_int()->size * 8);
 				}
 			}
 			constant = new_object(parser, OBJ_ENUM_CONST, name_token->text, type, name_token->offset);
@@ -2621,7 +2637,7 @@ static void build_global_image(Parser* parser, Obj* object, InitElem* elements)
 			continue;
 		}
 		if (element->expr == NULL) continue;
-		if (element->type != NULL && type_is_float(element->type))
+		if (type_is_float(element->type))
 		{
 			double value = 0.0;
 			if (!eval_const_real(parser, element->expr, &value))
@@ -2657,6 +2673,7 @@ static void build_global_image(Parser* parser, Obj* object, InitElem* elements)
 			{
 				Relocation* relocation = (Relocation*)arena_alloc(parser->arena, sizeof(Relocation));
 				relocation->offset = element->offset;
+				relocation->size = element->type->size;
 				relocation->symbol = symbol;
 				relocation->addend = addend;
 				if (reloc_tail == NULL)
@@ -2717,28 +2734,60 @@ static int generic_types_match(const Type* left, const Type* right)
 }
 
 /* The type of an integer constant: the first type in its list (C23 6.4.4.1)
-   that can represent the value. A decimal constant stays signed unless a 'u'
-   suffix says otherwise, while an octal, hexadecimal or binary one may also
-   take the unsigned type of each rank. long is 32 bits, as on Windows. */
+   that can represent the value, at the widths the data model gives int, long
+   and long long. A decimal constant stays signed unless a 'u' suffix says
+   otherwise, while an octal, hexadecimal or binary one may also take the
+   unsigned type of each rank. */
+static int literal_fits(unsigned long long value, const Type* type)
+{
+	int bits = type->size * 8 - (type->is_unsigned ? 0 : 1);
+	return bits >= 64 || value <= (1ull << bits) - 1ull;
+}
+
 static Type* integer_literal_type(const Token* token)
 {
 	unsigned long long value = token->value;
 	int decimal = token->text == NULL || token->text[0] != '0';
-	if (token->width == LIT_LLONG)
+	Type* signed_types[3];
+	Type* unsigned_types[3];
+	int rank;
+	signed_types[0] = type_int();
+	signed_types[1] = type_long();
+	signed_types[2] = type_llong();
+	unsigned_types[0] = type_uint();
+	unsigned_types[1] = type_ulong();
+	unsigned_types[2] = type_ullong();
+	for (rank = token->width == LIT_LLONG ? 2 : token->width == LIT_LONG ? 1 : 0; rank < 3; rank += 1)
 	{
-		return !token->is_unsigned && value <= 0x7fffffffffffffffull ? type_llong() : type_ullong();
+		if (!token->is_unsigned && literal_fits(value, signed_types[rank])) return signed_types[rank];
+		if ((token->is_unsigned || !decimal) && literal_fits(value, unsigned_types[rank])) return unsigned_types[rank];
 	}
-	if (token->is_unsigned)
+	return type_ullong();
+}
+
+/* DOS `__args(parameter)`: the address of the arguments after that parameter on
+   the stack, through which libdos's <stdarg.h> reaches variadic arguments. */
+static Node* parse_args_builtin(Parser* parser)
+{
+	Token* keyword = advance(parser);
+	Token* name;
+	VarScope* entry;
+	Node* node;
+	expect(parser, T_LPAREN);
+	name = expect(parser, T_IDENT);
+	expect(parser, T_RPAREN);
+	entry = name->kind == T_IDENT ? scope_lookup(parser, name->text) : NULL;
+	if (parser->current_function == NULL || entry == NULL || entry->var == NULL || !entry->var->is_parameter)
 	{
-		if (value <= 0xffffffffull) return token->width == LIT_LONG ? type_ulong() : type_uint();
-		return type_ullong();
+		diag_error(parser->diagnostics, "ddc.sema.invalid-args-builtin", name->offset,
+		           "'__args' needs a parameter of the enclosing function");
+		return new_error_node(parser, keyword->offset);
 	}
-	if (value <= 0x7fffffffull) return token->width == LIT_LONG ? type_long() : type_int();
-	if (!decimal && value <= 0xffffffffull)
-	{
-		return token->width == LIT_LONG ? type_ulong() : type_uint();
-	}
-	return value <= 0x7fffffffffffffffull ? type_llong() : type_ullong();
+	entry->var->is_referenced = 1;
+	node = new_node(parser, ND_ARGS_ADDR, keyword->offset);
+	node->var = entry->var;
+	node->type = type_pointer_to(parser->arena, type_char());
+	return node;
 }
 
 static Node* parse_primary(Parser* parser)
@@ -2918,7 +2967,7 @@ static Node* parse_primary(Parser* parser)
 		expect(parser, T_LPAREN);
 		type = parse_type_name(parser);
 		expect(parser, T_RPAREN);
-		return new_number(parser, type != NULL ? type->align : 1, type_ullong(), offset);
+		return new_number(parser, type != NULL ? type->align : 1, type_size_t(), offset);
 	}
 	if (at(parser, T_KW_SIZEOF))
 	{
@@ -2930,18 +2979,23 @@ static Node* parse_primary(Parser* parser)
 			advance(parser);
 			type = parse_type_name(parser);
 			expect(parser, T_RPAREN);
-			return new_number(parser, type->size, type_ullong(), offset);
+			return new_number(parser, type->size, type_size_t(), offset);
 		}
 		{
 			Node* operand = parse_unary(parser);
 			long long size = operand != NULL && operand->type != NULL ? operand->type->size : 0;
-			return new_number(parser, size, type_ullong(), offset);
+			return new_number(parser, size, type_size_t(), offset);
 		}
 	}
 	if (at(parser, T_IDENT))
 	{
 		VarScope* entry = scope_lookup(parser, token->text);
 		Node* node;
+		if (target_kind() == TARGET_DOS && strcmp(token->text, "__args") == 0 &&
+		    peek_ahead(parser, 1)->kind == T_LPAREN)
+		{
+			return parse_args_builtin(parser);
+		}
 		/* C23 unreachable(). Provided by <stddef.h> as a macro elsewhere, but
 		   ddc has no preprocessor yet, so it is recognised directly when no
 		   declaration shadows it. */
@@ -3053,9 +3107,10 @@ static Node* parse_call(Parser* parser, Node* callee)
 			{
 				argument = convert_to(parser, argument, type_double());
 			}
-			else if (type_is_integer(argument->type) && argument->type->size < 4)
+			else if (type_is_integer(argument->type) &&
+			         (argument->type->size < type_int()->size || type_rank(argument->type) < type_rank(type_int())))
 			{
-				argument = convert_to(parser, argument, type_int());
+				argument = convert_to(parser, argument, type_promote(argument->type));
 			}
 		}
 		argument->next = NULL;
@@ -3337,7 +3392,7 @@ static Node* parse_unary(Parser* parser)
 		node = new_node(parser, ND_OP_ASSIGN, offset);
 		node->op = operation;
 		node->lhs = target;
-		node->rhs = new_number(parser, 1, type_llong(), offset);
+		node->rhs = new_number(parser, 1, type_ptrdiff_t(), offset);
 		node->type = target->type;
 		node->arith_type = target->type;
 		if (target->type != NULL && type_is_arithmetic(target->type))
@@ -3401,7 +3456,7 @@ static Node* parse_cast_expression(Parser* parser)
 		node = new_node(parser, ND_CAST, offset);
 		node->lhs = operand;
 		node->type = target;
-		return node;
+		return fold_floating_cast(parser, node);
 	}
 	return parse_unary(parser);
 }
@@ -3922,6 +3977,7 @@ static void collect_control_flow(Node* node, Arena* arena, ControlFlow* flow, Fl
 			entry->node = node;
 			entry->order = point->order;
 			entry->index = flow->defer_count++;
+			/* NOLINTNEXTLINE(clang-analyzer-core.NullDereference): a function's body is a block, so inner is set */
 			entry->next = inner->defers;
 			inner->defers = entry;
 			inner_deferred = node;
@@ -4752,6 +4808,7 @@ const char* node_kind_name(NodeKind kind)
 		names[ND_BREAK] = "break";
 		names[ND_CONTINUE] = "continue";
 		names[ND_VAR_DECL] = "var-decl";
+		names[ND_ARGS_ADDR] = "args";
 		ready = 1;
 	}
 	if (kind < 0 || kind >= ND_KIND_COUNT) return "?";

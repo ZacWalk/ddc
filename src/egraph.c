@@ -218,8 +218,20 @@ static int fold_node(EGraph* graph, const ENode* node, long long* out)
 	case IR_NE: *out = a != b; break;
 	case IR_SLT: *out = a < b; break;
 	case IR_SLE: *out = a <= b; break;
-	case IR_ULT: *out = ((unsigned long long)a & mask) < ((unsigned long long)b & mask); break;
-	case IR_ULE: *out = ((unsigned long long)a & mask) <= ((unsigned long long)b & mask); break;
+	case IR_ULT:
+	case IR_ULE:
+	{
+		/* The operands' width decides the unsigned order, not the result's:
+		   a comparison of longs can produce a narrower int. */
+		int operand_class = egraph_find(graph, node->children[0]);
+		int operand_bits = ir_type_size((IrType)graph->classes[operand_class].type) * 8;
+		unsigned long long operand_mask = operand_bits >= 64 || operand_bits <= 0 ? ~0ull
+		                                                                          : ((1ull << operand_bits) - 1ull);
+		unsigned long long left = (unsigned long long)a & operand_mask;
+		unsigned long long right = (unsigned long long)b & operand_mask;
+		*out = node->op == IR_ULT ? left < right : left <= right;
+		break;
+	}
 	case IR_ZEXT:
 	{
 		int source_class = egraph_find(graph, node->children[0]);

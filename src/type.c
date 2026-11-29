@@ -1,18 +1,26 @@
 #include "type.h"
 
+#include "target.h"
+
 #include <stdio.h>
 #include <string.h>
 
 static Type basic_types[TY_AUTO + 1];
-static int basic_ready = 0;
 
-static void set_basic(TypeKind kind, int size, int align, int is_unsigned)
+/* A scalar's alignment: its size, up to what the target aligns anything to. */
+static int scalar_align(int size)
+{
+	int limit = target_model()->scalar_align;
+	return size < limit ? size : limit;
+}
+
+static void set_basic(TypeKind kind, int size, int is_unsigned)
 {
 	Type* type = &basic_types[kind];
 	memset(type, 0, sizeof(Type));
 	type->kind = kind;
 	type->size = size;
-	type->align = align;
+	type->align = scalar_align(size);
 	type->is_unsigned = (unsigned char)is_unsigned;
 	type->is_complete = 1;
 	type->length = -1;
@@ -20,25 +28,24 @@ static void set_basic(TypeKind kind, int size, int align, int is_unsigned)
 
 void types_init(Arena* arena)
 {
+	const TargetModel* model = target_model();
 	(void)arena;
-	if (basic_ready) return;
-	set_basic(TY_VOID, 1, 1, 0);
-	set_basic(TY_AUTO, 1, 1, 0);
-	set_basic(TY_BOOL, 1, 1, 1);
-	set_basic(TY_CHAR, 1, 1, 0);
-	set_basic(TY_SCHAR, 1, 1, 0);
-	set_basic(TY_UCHAR, 1, 1, 1);
-	set_basic(TY_SHORT, 2, 2, 0);
-	set_basic(TY_USHORT, 2, 2, 1);
-	set_basic(TY_INT, 4, 4, 0);
-	set_basic(TY_UINT, 4, 4, 1);
-	set_basic(TY_LONG, 4, 4, 0);
-	set_basic(TY_ULONG, 4, 4, 1);
-	set_basic(TY_LLONG, 8, 8, 0);
-	set_basic(TY_ULLONG, 8, 8, 1);
-	set_basic(TY_FLOAT, 4, 4, 0);
-	set_basic(TY_DOUBLE, 8, 8, 0);
-	basic_ready = 1;
+	set_basic(TY_VOID, 1, 0);
+	set_basic(TY_AUTO, 1, 0);
+	set_basic(TY_BOOL, 1, 1);
+	set_basic(TY_CHAR, 1, 0);
+	set_basic(TY_SCHAR, 1, 0);
+	set_basic(TY_UCHAR, 1, 1);
+	set_basic(TY_SHORT, 2, 0);
+	set_basic(TY_USHORT, 2, 1);
+	set_basic(TY_INT, model->int_size, 0);
+	set_basic(TY_UINT, model->int_size, 1);
+	set_basic(TY_LONG, model->long_size, 0);
+	set_basic(TY_ULONG, model->long_size, 1);
+	set_basic(TY_LLONG, 8, 0);
+	set_basic(TY_ULLONG, 8, 1);
+	set_basic(TY_FLOAT, 4, 0);
+	set_basic(TY_DOUBLE, 8, 0);
 }
 
 // clang-format off
@@ -60,6 +67,30 @@ Type* type_double(void) { return &basic_types[TY_DOUBLE]; }
 Type* type_auto(void) { return &basic_types[TY_AUTO]; }
 // clang-format on
 
+/* The integer type of a given size: int, long or long long in that order, so
+   the choice follows the data model rather than naming one. */
+static Type* integer_of_size(int size, int is_unsigned)
+{
+	if (basic_types[TY_INT].size == size) return is_unsigned ? type_uint() : type_int();
+	if (basic_types[TY_LONG].size == size) return is_unsigned ? type_ulong() : type_long();
+	return is_unsigned ? type_ullong() : type_llong();
+}
+
+Type* type_size_t(void)
+{
+	return integer_of_size(target_model()->pointer_size, 1);
+}
+
+Type* type_ptrdiff_t(void)
+{
+	return integer_of_size(target_model()->pointer_size, 0);
+}
+
+Type* type_char32(void)
+{
+	return integer_of_size(4, 1);
+}
+
 Type* type_clone(Arena* arena, Type* source)
 {
 	Type* copy = (Type*)arena_alloc(arena, sizeof(Type));
@@ -71,8 +102,8 @@ Type* type_pointer_to(Arena* arena, Type* base)
 {
 	Type* type = (Type*)arena_alloc(arena, sizeof(Type));
 	type->kind = TY_PTR;
-	type->size = 8;
-	type->align = 8;
+	type->size = target_model()->pointer_size;
+	type->align = scalar_align(type->size);
 	type->is_unsigned = 1;
 	type->is_complete = 1;
 	type->base = base;
@@ -129,8 +160,8 @@ Type* type_new_enum(Arena* arena, const char* tag)
 	Type* type = (Type*)arena_alloc(arena, sizeof(Type));
 	type->kind = TY_ENUM;
 	type->tag = tag;
-	type->size = 4;
-	type->align = 4;
+	type->size = basic_types[TY_INT].size;
+	type->align = basic_types[TY_INT].align;
 	type->is_complete = 0;
 	type->length = -1;
 	return type;
@@ -227,17 +258,24 @@ Type* type_decay(Arena* arena, Type* type)
 
 Type* type_promote(Type* type)
 {
+	int int_size = basic_types[TY_INT].size;
 	if (type == NULL) return NULL;
 	if (type->kind == TY_ENUM)
 	{
 		/* An enumeration with a C23 fixed underlying type promotes as that
 		   type does, so a wide one must not be narrowed to int and an
 		   unsigned int one stays unsigned. */
-		if (type->has_fixed_underlying && type->size > 4) return type;
-		if (type->has_fixed_underlying && type->size == 4 && type->is_unsigned) return type_uint();
+		if (type->has_fixed_underlying && type->size > int_size) return type;
+		if (type->has_fixed_underlying && type->size == int_size && type->is_unsigned) return type_uint();
 		return type_int();
 	}
-	if (type_is_integer(type) && type->size < 4) return type_int();
+	if (type_is_integer(type) && type->size < int_size) return type_int();
+	/* Where short is as wide as int, int cannot hold every unsigned short, so
+	   that one promotes to unsigned int (C23 6.3.1.1). */
+	if (type_is_integer(type) && type_rank(type) < type_rank(type_int()))
+	{
+		return type->is_unsigned ? type_uint() : type_int();
+	}
 	return type;
 }
 
@@ -333,11 +371,15 @@ void type_finish_record(Type* type)
 	Member* member;
 	int offset = 0;
 	int align = 1;
+	int pack = target_model()->record_pack;
 	for (member = type->members; member != NULL; member = member->next)
 	{
 		/* alignas on a member strengthens where it sits, and with it the
-		   alignment of the record that contains it. */
-		int member_align = member->align > 0 ? member->align : member->type->align > 0 ? member->type->align : 1;
+		   alignment of the record that contains it. A packing target caps a
+		   member's own alignment, but not one it asked for. */
+		int member_align = member->type->align > 0 ? member->type->align : 1;
+		if (pack > 0 && member_align > pack) member_align = pack;
+		if (member->align > 0) member_align = member->align;
 		if (type->kind == TY_UNION)
 		{
 			member->offset = 0;

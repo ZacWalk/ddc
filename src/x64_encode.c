@@ -256,7 +256,7 @@ void xe_unary(X64Encoder* encoder, int negate, int size, int reg)
 
 static int shift_valid(X64Encoder* encoder, int operation, int size, int reg)
 {
-	if (operation != XE_SHL && operation != XE_SHR && operation != XE_SAR) encoder->failed = 1;
+	if (operation != XE_ROL && operation != XE_SHL && operation != XE_SHR && operation != XE_SAR) encoder->failed = 1;
 	return valid(encoder, size, reg);
 }
 

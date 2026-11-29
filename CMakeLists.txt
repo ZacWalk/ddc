@@ -4,8 +4,14 @@ project(ddc VERSION 0.1.0 LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+# Inside another project, through add_subdirectory or FetchContent, ddc brings
+# the library ddc::core (include/ddc.h) and leaves that project's output
+# directories, runtime library and tests alone; its ddc executable is built
+# only on request.
+if(PROJECT_IS_TOP_LEVEL)
+    set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
 
 option(DDC_PEDANTIC "Require warning-free, strictly conforming C11 with GCC or Clang" OFF)
 if(DDC_PEDANTIC)
@@ -16,14 +22,18 @@ if(DDC_PEDANTIC)
 endif()
 
 if(MSVC)
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    if(PROJECT_IS_TOP_LEVEL)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
     add_compile_options(/W4)
 endif()
 
-include(FetchContent)
-include(ExternalProject)
-include("${CMAKE_CURRENT_SOURCE_DIR}/.dd/dependencies.cmake")
-dd_load_dependencies("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json")
+if(PROJECT_IS_TOP_LEVEL)
+    include(FetchContent)
+    include(ExternalProject)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/.dd/dependencies.cmake")
+    dd_load_dependencies("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json")
+endif()
 
 # ddc shells out to the assembler and linker, so record where CMake found them.
 set(DDC_ML64_PATH "")
@@ -67,9 +77,11 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/ddc_config.h.in"
                "${CMAKE_CURRENT_BINARY_DIR}/generated/ddc_config.h" @ONLY)
 
 # Compiler core, kept as a library so the driver and the tests share one build.
+# Its interface is include/ddc.h; its other headers are for ddc's own programs.
 add_library(ddc_core STATIC
     src/util.c
     src/diag.c
+    src/target.c
     src/lex.c
     src/pp.c
     src/type.c
@@ -81,26 +93,47 @@ add_library(ddc_core STATIC
     src/x64.c
     src/x64_encode.c
     src/coff.c
+    src/i86.c
+    src/i86_encode.c
+    src/dos_link.c
+    src/api.c
     src/driver.c
 )
-target_include_directories(ddc_core PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${CMAKE_CURRENT_BINARY_DIR}/generated")
+add_library(ddc::core ALIAS ddc_core)
+target_include_directories(ddc_core
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
-if(MSVC)
-    target_compile_definitions(ddc_core PUBLIC _CRT_SECURE_NO_WARNINGS)
-else()
+# What ddc's own programs, the driver and the tests, share with the library
+# beyond its interface: the internal headers and the CRT's names.
+function(ddc_internal target)
+    target_include_directories(${target} PRIVATE
+        "${PROJECT_SOURCE_DIR}/src" "${PROJECT_BINARY_DIR}/generated")
+    if(MSVC)
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    endif()
+endfunction()
+
+ddc_internal(ddc_core)
+if(NOT MSVC)
     target_compile_options(ddc_core PRIVATE -Wall -Wextra)
 endif()
 
 add_executable(ddc src/main.c)
+ddc_internal(ddc)
 target_link_libraries(ddc PRIVATE ddc_core)
+if(NOT PROJECT_IS_TOP_LEVEL)
+    set_target_properties(ddc PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
 
-include(CTest)
-if(BUILD_TESTING)
+if(PROJECT_IS_TOP_LEVEL)
+    include(CTest)
+endif()
+if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(ddc_unit_tests tests/unit/unit_tests.c tests/unit/coff_tests.c
                    tests/unit/x64_encode_tests.c tests/unit/conformance_tests.c
-                   tests/unit/pp_directive_tests.c)
+                   tests/unit/pp_directive_tests.c tests/unit/dos_tests.c)
+    ddc_internal(ddc_unit_tests)
     target_link_libraries(ddc_unit_tests PRIVATE ddc_core)
     add_test(NAME ddc_unit COMMAND ddc_unit_tests)
     set_tests_properties(ddc_unit PROPERTIES TIMEOUT 60 LABELS ddc)
@@ -117,6 +150,37 @@ if(BUILD_TESTING)
                      "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/diagnostic-registry-tests"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostic_registry_tests.cmake")
     set_tests_properties(ddc_diagnostic_registry_tests PROPERTIES TIMEOUT 30 LABELS ddc)
+
+    # The DOS target, on any host: tests/dos runs in libdos's emulator, demu,
+    # and libdos's own programs are built by ddc's driver and by demu --cc,
+    # which embeds ddc's library, and compared. demu comes from a built sibling
+    # checkout of libdos, or -DDDC_DEMU; without it, or without libdos's
+    # sources, these tests report themselves skipped.
+    set(DDC_LIBDOS "${CMAKE_CURRENT_SOURCE_DIR}/../libdos" CACHE PATH "libdos's sources, for the DOS tests")
+    if(WIN32)
+        set(ddc_demu_names demu.exe demu-d.exe)
+    else()
+        set(ddc_demu_names demu demu-d)
+    endif()
+    find_program(DDC_DEMU NAMES ${ddc_demu_names} PATHS "${DDC_LIBDOS}/exe" NO_DEFAULT_PATH
+                 DOC "libdos's DOS emulator, which runs the DOS tests")
+    add_test(NAME ddc_dos
+             COMMAND "${CMAKE_COMMAND}" "-DDDC=$<TARGET_FILE:ddc>" "-DDEMU=${DDC_DEMU}"
+                     "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/dos"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_dos_tests.cmake")
+    set_tests_properties(ddc_dos PROPERTIES TIMEOUT 900 LABELS ddc SKIP_REGULAR_EXPRESSION "tests skipped")
+    add_test(NAME ddc_dos_libdos
+             COMMAND "${CMAKE_COMMAND}" "-DDDC=$<TARGET_FILE:ddc>" "-DDEMU=${DDC_DEMU}" "-DLIBDOS=${DDC_LIBDOS}"
+                     "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/dos-libdos"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_dos_libdos_tests.cmake")
+    set_tests_properties(ddc_dos_libdos PROPERTIES TIMEOUT 900 LABELS ddc SKIP_REGULAR_EXPRESSION "tests skipped")
+    add_test(NAME ddc_dos_map
+             COMMAND ddc --target=dos --cpu=386 --stack=4096 --map -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/dos/include"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/dos/linked.c"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/dos/units/linked_other.c"
+                     -o "${CMAKE_CURRENT_BINARY_DIR}/dos-map.com")
+    set_tests_properties(ddc_dos_map PROPERTIES PASS_REGULAR_EXPRESSION "0100h +[0-9]+  __ddc_start" TIMEOUT 30
+                                                LABELS ddc)
 
     # End to end: compile, link and run each program under tests/exec. This
     # needs the MSVC assembler and linker, so it only runs on Windows.
@@ -161,6 +225,7 @@ if(BUILD_TESTING)
         set_tests_properties(ddc_coff_exec PROPERTIES TIMEOUT 900 LABELS ddc)
 
         add_executable(ddc_ir_generate tests/ir/generate.c)
+        ddc_internal(ddc_ir_generate)
         target_link_libraries(ddc_ir_generate PRIVATE ddc_core)
         add_library(ddc_ir_harness OBJECT tests/ir/harness.c)
         set_property(TARGET ddc_ir_harness PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)

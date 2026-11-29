@@ -449,6 +449,10 @@ int run_x64_encode_tests(void)
 	expect(&encoder, "\x4d\x0f\xaf\xca", 4, "imul r9,r10");
 	xe_shift(&encoder, XE_SAR, 8, 9, 63);
 	expect(&encoder, "\x49\xc1\xf9\x3f", 4, "sar r9,63");
+	xe_shift(&encoder, XE_ROL, 4, 1, 7);
+	expect(&encoder, "\xc1\xc1\x07", 3, "rol ecx,7");
+	xe_shift(&encoder, XE_ROL, 8, 8, 13);
+	expect(&encoder, "\x49\xc1\xc0\x0d", 4, "rol r8,13");
 	xe_shift_cl(&encoder, XE_SHL, 4, 0);
 	expect(&encoder, "\xd3\xe0", 2, "shl eax,cl");
 	xe_shift_cl(&encoder, XE_SHR, 4, 9);

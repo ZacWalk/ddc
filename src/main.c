@@ -23,8 +23,13 @@ static void print_usage(void)
 	printf("  --emit-ir        print each input's SSA representation in order and stop\n");
 	printf("  --opt-stats      report e-graph size, saturation and modelled cost\n");
 	printf("  -I DIR           add DIR to the #include search path\n");
+	printf("  -D NAME[=VALUE]  define NAME as VALUE, or as 1\n");
 	printf("  --std=STANDARD   language standard: c11, c17 or c23 (default c23)\n");
 	printf("  -fdefer          enable the 'defer' statement (N3199, an extension)\n");
+	printf("  --target=TARGET  win64 (default), or dos for a 16-bit DOS .COM\n");
+	printf("  --cpu=CPU        with --target=dos: 8086 (default) or 386\n");
+	printf("  --stack=BYTES    with --target=dos: the stack above the program (default 2048)\n");
+	printf("  --map            with --target=dos: list each function kept, its address and its size\n");
 	printf("  --diagnostics=FORMAT\n");
 	printf("                   diagnostic output format: text (default) or json\n");
 	printf("  -W<group>        enable a warning group; -Wno-<group> disables it\n");
@@ -46,15 +51,18 @@ int main(int argc, char** argv)
 	int status;
 	const char** warnings;
 	const char** includes;
+	const char** defines;
 	const char** inputs;
 	int end_options = 0;
 
 	driver_defaults(&options);
 	warnings = (const char**)xcalloc((size_t)(argc > 0 ? argc : 1), sizeof(const char*));
 	includes = (const char**)xcalloc((size_t)(argc > 0 ? argc : 1), sizeof(const char*));
+	defines = (const char**)xcalloc((size_t)(argc > 0 ? argc : 1), sizeof(const char*));
 	inputs = (const char**)xcalloc((size_t)(argc > 0 ? argc : 1), sizeof(const char*));
 	options.warning_options = warnings;
 	options.include_paths = includes;
+	options.defines = defines;
 	options.inputs = inputs;
 	status = 2;
 	for (index = 1; index < argc; index += 1)
@@ -98,6 +106,79 @@ int main(int argc, char** argv)
 			index += 1;
 			includes[options.include_path_count] = argv[index];
 			options.include_path_count += 1;
+			continue;
+		}
+		if (argument[0] == '-' && argument[1] == 'D')
+		{
+			const char* definition = argument + 2;
+			if (definition[0] == '\0')
+			{
+				if (index + 1 == argc)
+				{
+					fprintf(stderr, "ddc: missing argument to '-D'\n");
+					goto cleanup;
+				}
+				index += 1;
+				definition = argv[index];
+			}
+			if (definition[0] == '=' || definition[0] == '\0')
+			{
+				fprintf(stderr, "ddc: '-D%s' names no macro\n", definition);
+				goto cleanup;
+			}
+			defines[options.define_count] = definition;
+			options.define_count += 1;
+			continue;
+		}
+		if (strncmp(argument, "--target=", 9) == 0)
+		{
+			if (strcmp(argument + 9, "dos") == 0)
+			{
+				options.target_dos = 1;
+			}
+			else if (strcmp(argument + 9, "win64") == 0)
+			{
+				options.target_dos = 0;
+			}
+			else
+			{
+				fprintf(stderr, "ddc: unknown target '%s' (use win64 or dos)\n", argument + 9);
+				goto cleanup;
+			}
+			continue;
+		}
+		if (strncmp(argument, "--cpu=", 6) == 0)
+		{
+			if (strcmp(argument + 6, "8086") == 0)
+			{
+				options.cpu_386 = 0;
+			}
+			else if (strcmp(argument + 6, "386") == 0)
+			{
+				options.cpu_386 = 1;
+			}
+			else
+			{
+				fprintf(stderr, "ddc: unknown processor '%s' (use 8086 or 386)\n", argument + 6);
+				goto cleanup;
+			}
+			continue;
+		}
+		if (strncmp(argument, "--stack=", 8) == 0)
+		{
+			char* end = NULL;
+			long bytes = strtol(argument + 8, &end, 10);
+			if (end == argument + 8 || *end != '\0' || bytes < 256 || bytes > 61440)
+			{
+				fprintf(stderr, "ddc: '--stack=%s' needs a number of bytes from 256 to 61440\n", argument + 8);
+				goto cleanup;
+			}
+			options.stack_size = (int)bytes;
+			continue;
+		}
+		if (strcmp(argument, "--map") == 0)
+		{
+			options.show_map = 1;
 			continue;
 		}
 		if (strcmp(argument, "-w") == 0)
@@ -222,6 +303,11 @@ int main(int argc, char** argv)
 		print_usage();
 		goto cleanup;
 	}
+	if (!options.target_dos && (options.cpu_386 || options.stack_size != 0 || options.show_map))
+	{
+		fprintf(stderr, "ddc: --cpu, --stack and --map apply only to --target=dos\n");
+		goto cleanup;
+	}
 	if (options.direct_coff && options.stage == STAGE_ASSEMBLY)
 	{
 		fprintf(stderr, "ddc: --direct-coff cannot be combined with -S\n");
@@ -231,6 +317,7 @@ int main(int argc, char** argv)
 cleanup:
 	free(warnings);
 	free(includes);
+	free(defines);
 	free(inputs);
 	return status;
 }

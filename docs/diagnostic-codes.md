@@ -24,6 +24,7 @@ codes remain in the registry when a restriction is lifted.
 | `ddc.limit.*` | Valid C that ddc does not implement |
 | `ddc.backend.*` | Code generation limits |
 | `ddc.coff.*` | Direct COFF backend limits |
+| `ddc.dos.*` | Linking a DOS program |
 | `ddc.internal.*` | Compiler defects — report these as bugs |
 | `ddc.ub.*` | Provable undefined behaviour (reserved; no code in it is emitted) |
 
@@ -169,7 +170,7 @@ one group without fixing its severity, so `-Werror` still promotes it;
 | `ddc.sema.generic-duplicate-default` | More than one `_Generic` `default` |
 | `ddc.sema.constexpr-needs-initialiser` | `constexpr` declared without an initialiser |
 | `ddc.sema.enum-underlying-type` | Enumeration underlying type is not an integer type |
-| `ddc.sema.enum-value-range` | Enumerator value does not fit the enumeration's fixed underlying type, or 32 bits when it has none; give the enumeration a wide enough fixed type |
+| `ddc.sema.enum-value-range` | Enumerator value does not fit the enumeration's fixed underlying type, or when it has none the width of `int`, signed or unsigned (32 bits for Windows, 16 for DOS); give the enumeration a wide enough fixed type |
 | `ddc.sema.invalid-alignment` | `alignas` value is not a positive power of two |
 | `ddc.sema.alignment-too-weak` | `alignas` is weaker than the type's own alignment |
 | `ddc.sema.unexpected-alignas` | `alignas` on a function, parameter or typedef |
@@ -177,6 +178,7 @@ one group without fixing its severity, so `-Werror` still promotes it;
 | `ddc.sema.unused-variable` | Local declared and never read (group `unused`) |
 | `ddc.sema.unused-parameter` | Parameter never read (group `unused-parameter`) |
 | `ddc.sema.shadowed-declaration` | Declaration hides one from an enclosing scope (group `shadow`) |
+| `ddc.sema.invalid-args-builtin` | DOS: `__args` is given something other than a parameter of the function it is in |
 
 `[[maybe_unused]]` on a declaration silences either unused report; so does
 writing `(void)name;`, which counts as a read.
@@ -191,8 +193,9 @@ Valid C that ddc does not accept;
 | `ddc.limit.bit-fields` | Bit-fields |
 | `ddc.limit.aggregate-argument` | Passing a struct or union by value |
 | `ddc.limit.aggregate-return` | Returning a struct or union by value |
-| `ddc.limit.over-alignment` | An `alignas` stricter than 16 bytes |
+| `ddc.limit.over-alignment` | An `alignas` stricter than the target honours: 16 bytes for Windows, 2 for DOS |
 | `ddc.limit.thread-local` | `thread_local` / `_Thread_local` storage |
+| `ddc.limit.floating-point` | DOS: floating-point arithmetic at run time; a constant expression may still fold through `double` |
 | `ddc.limit.defer-label` | Reserved, not emitted: labels inside a `defer` body are supported |
 | `ddc.limit.defer-goto` | Reserved, not emitted: `goto` with a pending `defer` is supported |
 
@@ -200,7 +203,7 @@ Valid C that ddc does not accept;
 
 | Code | Meaning |
 | --- | --- |
-| `ddc.backend.stack-frame-too-large` | Frame exceeds signed 32-bit offsets |
+| `ddc.backend.stack-frame-too-large` | Frame exceeds signed 32-bit offsets, or for DOS 32000 bytes |
 
 ### Direct COFF
 
@@ -221,6 +224,18 @@ these are hard failures.
 | `ddc.coff.missing-branch-target` | Branch target was never emitted |
 | `ddc.coff.encoding-failed` | Instruction encoder rejected an instruction |
 | `ddc.coff.object-write-failed` | Object file could not be serialised |
+
+### DOS linking
+
+Raised with `--target=dos`, where ddc links the program itself
+([dos.md](./dos.md#linking)).
+
+| Code | Meaning |
+| --- | --- |
+| `ddc.dos.undefined-symbol` | A function or object the program reaches is defined by no translation unit and not by the runtime |
+| `ddc.dos.duplicate-symbol` | Two translation units define the same external name |
+| `ddc.dos.image-too-large` | Code, data, zeroed storage and stack do not fit the one 64 KiB segment |
+| `ddc.dos.invalid-relocation` | An address is stored in initialised data narrower than a 16-bit word |
 
 ### Internal
 

@@ -1,5 +1,6 @@
-/* C type representation. Sizes follow the Windows x64 LLP64 model: int and long
-   are 32-bit, long long and pointers are 64-bit. */
+/* C type representation. Sizes follow the selected target's data model
+   (target.h): LLP64 on Windows, where int and long are 32-bit and long long
+   and pointers 64-bit, and on DOS 16-bit int and pointers with 32-bit long. */
 #ifndef DDC_TYPE_H
 #define DDC_TYPE_H
 
@@ -98,6 +99,11 @@ Type* type_ullong(void);
 Type* type_float(void);
 Type* type_double(void);
 Type* type_auto(void);
+/* size_t and ptrdiff_t: the integer types as wide as a pointer. */
+Type* type_size_t(void);
+Type* type_ptrdiff_t(void);
+/* char32_t, the unit of a U"" literal: the 32-bit unsigned integer type. */
+Type* type_char32(void);
 
 Type* type_pointer_to(Arena* arena, Type* base);
 Type* type_array_of(Arena* arena, Type* base, long long length);

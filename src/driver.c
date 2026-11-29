@@ -2,6 +2,7 @@
    hands generated assembly to ml64 and link, or emits an opt-in COFF object. */
 #include "driver.h"
 
+#include <ddc.h>
 #include "ddc_config.h"
 #include "diag.h"
 #include "ir.h"
@@ -129,6 +130,7 @@ static int run_command(const char* command, int verbose, int quiet_stdout)
 		sb_init(&shell);
 		sb_add(&shell, command);
 		if (quiet_stdout) sb_add(&shell, " >/dev/null");
+		/* NOLINTNEXTLINE(bugprone-command-processor): the shell only redirects; append_quoted quotes each argument */
 		status = system(shell.data);
 		sb_free(&shell);
 	}
@@ -273,12 +275,15 @@ static int compile_source(const DriverOptions* options, const char* input, const
 	   directives before reporting those errors so their locations are mapped. */
 	lex_preprocessing_file(&file, &diagnostics, &arena, &options->language, &tokens);
 	{
-		IncludePaths includes;
+		PPConfig config;
 		TokenStream expanded;
-		includes.paths = options->include_paths;
-		includes.count = options->include_path_count;
+		memset(&config, 0, sizeof(config));
+		config.includes.paths = options->include_paths;
+		config.includes.count = options->include_path_count;
+		config.defines = options->defines;
+		config.define_count = options->define_count;
 		memset(&expanded, 0, sizeof(expanded));
-		if (!pp_run(&tokens, &file, &diagnostics, &arena, &options->language, &includes, &expanded))
+		if (!pp_run_config(&tokens, &file, &diagnostics, &arena, &options->language, &config, &expanded))
 		{
 			free(expanded.tokens);
 			status = 1;
@@ -438,6 +443,7 @@ static char* absolute_path(const char* path)
 		char* directory = (char*)xmalloc(capacity);
 		while (getcwd(directory, capacity) == NULL)
 		{
+			/* NOLINTNEXTLINE(clang-analyzer-unix.Errno): xmalloc never returns null, so getcwd failed */
 			if (errno != ERANGE)
 			{
 				free(directory);
@@ -630,6 +636,7 @@ static int file_has_content(const char* path)
 static int publish_output(TemporaryFile* file, const char* output)
 {
 	int ok;
+	/* NOLINTNEXTLINE(clang-analyzer-core.NullDereference): driver_run refuses -S --direct-coff, which has none */
 	if (!file_has_content(file->path))
 	{
 		fprintf(stderr, "ddc: tool did not produce output '%s'\n", output);
@@ -666,6 +673,127 @@ static int is_object_path(const char* path)
 	return strcmp(lower, ".obj") == 0 || strcmp(lower, ".o") == 0;
 }
 
+/* The DOS target reads its sources through the library interface, from the
+   host's files. Each file is read when asked for and kept until the next. */
+typedef struct
+{
+	DdcSources base;
+	char* text;
+} HostSources;
+
+static int load_host_file(DdcSources* self, const char* path, const void** bytes, size_t* size)
+{
+	HostSources* sources = (HostSources*)self;
+	size_t length = 0;
+	char* text = read_entire_file(path, &length);
+	if (text == NULL) return 0;
+	free(sources->text);
+	sources->text = text;
+	*bytes = text;
+	*size = length;
+	return 1;
+}
+
+/* --target=dos: compiles and links every input into one .COM. */
+static int driver_run_dos(const DriverOptions* options)
+{
+	DriverFiles files;
+	HostSources sources;
+	DdcDosOptions dos;
+	DdcDosResult result;
+	int index;
+	int status = 2;
+	memset(&files, 0, sizeof(files));
+	ptrvec_init(&files.temporaries);
+	files.inputs = options->input_count > 0 ? options->inputs : &options->input;
+	files.input_count = options->input_count > 0 ? options->input_count : options->input != NULL;
+	if (files.input_count == 0 || files.inputs == NULL)
+	{
+		fprintf(stderr, "ddc: no input files\n");
+		return 2;
+	}
+	if (options->stage != STAGE_EXECUTABLE || options->direct_coff || options->emit_ast)
+	{
+		fprintf(stderr, "ddc: --target=dos produces a linked .COM; -c, -S, --direct-coff and --emit-ast are not "
+		                "available for it\n");
+		return 2;
+	}
+	for (index = 0; index < files.input_count; index += 1)
+	{
+		FILE* input;
+		if (is_object_path(files.inputs[index]))
+		{
+			fprintf(stderr, "ddc: --target=dos links only the C it compiles, not '%s'\n", files.inputs[index]);
+			return 2;
+		}
+		input = fopen(files.inputs[index], "rb");
+		if (input == NULL)
+		{
+			fprintf(stderr, "ddc: cannot open '%s'\n", files.inputs[index]);
+			return 2;
+		}
+		fclose(input);
+	}
+	files.output_count = 1;
+	files.outputs = (char**)xcalloc(1, sizeof(char*));
+	files.outputs[0] = options->output != NULL ? duplicate(options->output) : with_extension(files.inputs[0], ".com");
+	if (!output_is_safe(&files, 0)) goto cleanup;
+
+	ddc_dos_options_init(&dos);
+	dos.include_dirs = options->include_paths;
+	dos.include_dir_count = options->include_path_count;
+	dos.defines = options->defines;
+	dos.define_count = options->define_count;
+	dos.warnings = options->warning_options;
+	dos.warning_count = options->warning_option_count;
+	dos.suppress_warnings = options->suppress_warnings;
+	dos.optimisation = options->optimisation;
+	dos.cpu = options->cpu_386 ? DDC_CPU_386 : DDC_CPU_8086;
+	dos.standard = options->language.standard == LANG_C11 ? 11 : options->language.standard == LANG_C17 ? 17 : 23;
+	dos.defer = options->language.enable_defer;
+	if (options->stack_size > 0) dos.stack_size = options->stack_size;
+	dos.emit_ir = options->emit_ir;
+	sources.base.load = load_host_file;
+	sources.text = NULL;
+	ddc_dos_compile(files.inputs, files.input_count, &sources.base, &dos, &result);
+	free(sources.text);
+	fputs(options->diagnostics_json ? result.diagnostics_json : result.diagnostics, stderr);
+	fflush(stderr);
+	if (!result.ok)
+	{
+		status = 1;
+	}
+	else if (options->emit_ir)
+	{
+		fputs(result.ir, stdout);
+		status = 0;
+	}
+	else if (!write_entire_file(files.outputs[0], (const char*)result.image, result.image_size))
+	{
+		fprintf(stderr, "ddc: cannot write '%s'\n", files.outputs[0]);
+	}
+	else
+	{
+		status = 0;
+		if (options->show_map)
+		{
+			printf("%s: %d bytes: %d of code, %d of data; %d zeroed above, stack from %04Xh\n", files.outputs[0],
+			       (int)result.image_size, result.code_size, result.data_size, result.bss_size, result.stack_top);
+			for (index = 0; index < result.function_count; index += 1)
+			{
+				printf("  %04Xh %6d  %s\n", result.functions[index].address, result.functions[index].size,
+				       result.functions[index].name);
+			}
+		}
+	}
+	ddc_dos_result_free(&result);
+cleanup:
+	free(files.outputs[0]);
+	free(files.outputs);
+	ptrvec_free(&files.temporaries);
+	return status;
+}
+
 int driver_run(const DriverOptions* options)
 {
 	DriverFiles files;
@@ -674,6 +802,7 @@ int driver_run(const DriverOptions* options)
 	int linking = options->stage == STAGE_EXECUTABLE && !options->emit_ir;
 	int status = 2;
 	int index;
+	if (options->target_dos) return driver_run_dos(options);
 	memset(&files, 0, sizeof(files));
 	ptrvec_init(&files.temporaries);
 	files.inputs = options->input_count > 0 ? options->inputs : &options->input;

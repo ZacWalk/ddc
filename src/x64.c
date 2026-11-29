@@ -321,7 +321,11 @@ typedef struct
 	int* spill_of; /* value -> frame offset (negative), or 0 */
 	unsigned char* folded;
 	unsigned char* omitted;
+	unsigned char* remat; /* spilled addresses, recomputed at each use rather than reloaded */
 	Address* addresses;
+	int* fused_compare;       /* branch -> the integer comparison it evaluates itself, or IR_NONE */
+	int* rotation;            /* OR -> the left shift of the value it rotates, or IR_NONE */
+	unsigned char* loop_head; /* block -> reached by a jump from further down the layout */
 
 	IntVec* clobbers; /* per physical register: sorted clobber positions */
 
@@ -346,7 +350,9 @@ typedef struct
 
 /* ------------------------------------------------------ IR pre-conditioning */
 
-/* Splits every critical edge so phi copies always have a private landing pad. */
+/* Splits every critical edge, and every edge from a branch into a block with
+   phis, so phi copies always have a private landing pad and a branch's own
+   edges never carry copies. */
 static void split_critical_edges(IrFunc* function)
 {
 	int block;
@@ -356,16 +362,27 @@ static void split_critical_edges(IrFunc* function)
 		IrBlock* info = &function->blocks[block];
 		int terminator;
 		int edge;
+		int same_targets;
 		if (info->instructions.count == 0) continue;
 		terminator = info->instructions.data[info->instructions.count - 1];
 		if (function->insts[terminator].op != IR_BRANCH) continue;
+		same_targets = function->insts[terminator].target0 == function->insts[terminator].target1;
 		for (edge = 0; edge < 2; edge += 1)
 		{
 			int successor = edge == 0 ? function->insts[terminator].target0 : function->insts[terminator].target1;
 			int fresh;
 			int cursor;
+			int has_phis;
 			if (successor == IR_NONE) continue;
-			if (function->blocks[successor].preds.count <= 1) continue;
+			if (edge == 1 && same_targets)
+			{
+				/* Both edges reach one block, whose phis have one input for them. */
+				function->insts[terminator].target1 = function->insts[terminator].target0;
+				continue;
+			}
+			has_phis = function->blocks[successor].instructions.count > 0 &&
+			           function->insts[function->blocks[successor].instructions.data[0]].op == IR_PHI;
+			if (function->blocks[successor].preds.count <= 1 && !has_phis) continue;
 			fresh = ir_block_new(function, "edge");
 			ir_emit_jump(function, fresh, successor);
 			if (edge == 0)
@@ -500,6 +517,8 @@ static int match_address(IrFunc* function, int value, Address* address, int dept
 static int selected_arg_count(Backend* backend, int id)
 {
 	Address* address = &backend->addresses[id];
+	if (backend->fused_compare[id] != IR_NONE) return 2;
+	if (backend->rotation[id] != IR_NONE) return 1;
 	if (!address->selected) return ir_arg_count(backend->func, id);
 	return 2 + (backend->func->insts[id].op == IR_STORE ? 1 : 0);
 }
@@ -507,10 +526,35 @@ static int selected_arg_count(Backend* backend, int id)
 static int selected_arg(Backend* backend, int id, int index)
 {
 	Address* address = &backend->addresses[id];
+	if (backend->fused_compare[id] != IR_NONE)
+	{
+		IrInst* compare = &backend->func->insts[backend->fused_compare[id]];
+		return index == 0 ? compare->arg0 : compare->arg1;
+	}
+	if (backend->rotation[id] != IR_NONE) return backend->func->insts[backend->rotation[id]].arg0;
 	if (!address->selected) return ir_arg(backend->func, id, index);
 	if (index == 0) return address->base;
 	if (index == 1) return address->index;
 	return backend->func->insts[id].arg1;
+}
+
+static int is_integer_compare(IrOp op)
+{
+	return op == IR_EQ || op == IR_NE || op == IR_SLT || op == IR_SLE || op == IR_ULT || op == IR_ULE;
+}
+
+/* `left | right` is a rotation when it is (x << c) | (x >> (width - c)),
+   logical shifts by constants of one value. Returns the left shift. */
+static int rotation_shift(IrFunc* function, int left, int right, int width)
+{
+	IrInst* up = &function->insts[left];
+	IrInst* down = &function->insts[right];
+	long long count;
+	if (up->op != IR_SHL || down->op != IR_SHR || up->arg0 != down->arg0) return IR_NONE;
+	if (function->insts[up->arg1].op != IR_CONST || function->insts[down->arg1].op != IR_CONST) return IR_NONE;
+	count = function->insts[up->arg1].imm;
+	if (count <= 0 || count >= width || count + function->insts[down->arg1].imm != width) return IR_NONE;
+	return left;
 }
 
 static void select_addresses(Backend* backend)
@@ -526,6 +570,19 @@ static void select_addresses(Backend* backend)
 		IrInst* inst = &function->insts[id];
 		Address address;
 		int memory = inst->op == IR_LOAD || inst->op == IR_STORE;
+		/* A branch on an integer comparison compares the operands itself, so
+		   the comparison is never materialised as 0 or 1 just to be tested. */
+		if (inst->op == IR_BRANCH && inst->arg0 != IR_NONE && is_integer_compare((IrOp)function->insts[inst->arg0].op))
+		{
+			backend->fused_compare[id] = inst->arg0;
+		}
+		/* A rotation by a constant is one instruction, not two shifts and an or. */
+		if (inst->op == IR_OR && (inst->type == IRT_I32 || inst->type == IRT_I64))
+		{
+			int width = ir_type_size((IrType)inst->type) * 8;
+			int shift = rotation_shift(function, inst->arg0, inst->arg1, width);
+			backend->rotation[id] = shift != IR_NONE ? shift : rotation_shift(function, inst->arg1, inst->arg0, width);
+		}
 		address.base = IR_NONE;
 		address.index = IR_NONE;
 		address.scale = 1;
@@ -557,70 +614,26 @@ static void select_addresses(Backend* backend)
 	intvec_free(&work);
 }
 
-static int use_accepts_immediate(IrFunc* function, int user, int operand_index)
-{
-	switch (function->insts[user].op)
-	{
-	case IR_ADD:
-	case IR_SUB:
-	case IR_AND:
-	case IR_OR:
-	case IR_XOR:
-	case IR_MUL:
-	case IR_EQ:
-	case IR_NE:
-	case IR_SLT:
-	case IR_SLE:
-	case IR_ULT:
-	case IR_ULE: return operand_index == 1;
-	case IR_SHL:
-	case IR_SHR:
-	case IR_SAR: return operand_index == 1;
-	case IR_STORE: return operand_index == 1;
-	default: return 0;
-	}
-}
-
-/* Marks constants that every user can encode as an immediate, so they never
-   occupy a register. */
+/* Integer constants never occupy a register of their own. A use that can
+   encode one takes it as an immediate, and any other use materialises it in a
+   scratch register just before the instruction (operand()). Holding them in
+   registers instead would keep a constant hoisted out of every loop alive for
+   the whole function, and spill something hotter. */
 static void mark_folded_constants(Backend* backend)
 {
 	IrFunc* function = backend->func;
 	int index;
-	int* use_count = (int*)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), sizeof(int));
-	int* bad = (int*)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), sizeof(int));
-
-	for (index = 0; index < backend->order.count; index += 1)
-	{
-		int id = backend->order.data[index];
-		int count = selected_arg_count(backend, id);
-		int argument;
-		if (backend->omitted[id]) continue;
-		for (argument = 0; argument < count; argument += 1)
-		{
-			int operand = selected_arg(backend, id, argument);
-			if (operand == IR_NONE) continue;
-			use_count[operand] += 1;
-			if (backend->addresses[id].selected)
-			{
-				if (argument != 2) bad[operand] = 1;
-			}
-			else if (!use_accepts_immediate(function, id, argument))
-			{
-				bad[operand] = 1;
-			}
-		}
-	}
 	for (index = 0; index < function->inst_count; index += 1)
 	{
-		IrInst* inst = &function->insts[index];
-		if (inst->op != IR_CONST) continue;
-		if (bad[index] || use_count[index] == 0) continue;
-		if (!fits_int32(inst->imm)) continue;
-		backend->folded[index] = 1;
+		if (function->insts[index].op == IR_CONST) backend->folded[index] = 1;
 	}
-	free(use_count);
-	free(bad);
+}
+
+/* An immediate operand: a folded constant that a 32-bit immediate field holds,
+   sign extended to the operation's width where it is wider. */
+static int is_immediate(Backend* backend, int value)
+{
+	return backend->folded[value] && fits_int32(backend->func->insts[value].imm);
 }
 
 /* ------------------------------------------------------------ liveness sets */
@@ -631,11 +644,6 @@ typedef struct
 	unsigned int* live_out;
 	int words;
 } Liveness;
-
-static int bitset_test(const unsigned int* set, int index)
-{
-	return (set[index >> 5] >> (index & 31)) & 1u;
-}
 
 static void compute_liveness(Backend* backend, Liveness* liveness)
 {
@@ -734,18 +742,41 @@ static void compute_liveness(Backend* backend, Liveness* liveness)
 
 /* -------------------------------------------------- intervals and allocation */
 
+/* A value's lifetime is a list of position ranges, one for each run of blocks
+   in layout order where it is live, with holes between them. A loop's
+   accumulator that is also read after the loop is dead in the loop's tail, so
+   its update can take its register there and the phi copy disappears. */
+typedef struct
+{
+	int start;
+	int end;
+} LiveRange;
+
 typedef struct
 {
 	int value;
 	int start;
 	int end;
+} LiveSpan;
+
+typedef struct
+{
+	int value;
+	int start; /* the first range's start */
+	int end;   /* the last range's end */
+	int first; /* its ranges are ranges[first .. first + count) */
+	int count;
 	int reg;
+	int hint;               /* a register that saves a copy where the value is made or used, or -1 */
+	unsigned int forbidden; /* registers its instructions would have to move it out of */
+	long long weight;       /* uses and definitions, each weighted by the depth of its loop */
 	unsigned char is_float;
 } Interval;
 
 static void record_clobber(Backend* backend, int reg, int position)
 {
-	intvec_push(&backend->clobbers[reg], position);
+	/* Instruction `position` clobbers where it writes, at 2 * position + 1. */
+	intvec_push(&backend->clobbers[reg], 2 * position + 1);
 }
 
 static void collect_clobbers(Backend* backend)
@@ -798,24 +829,53 @@ static void collect_clobbers(Backend* backend)
 	}
 }
 
-static int register_is_blocked(Backend* backend, int reg, int start, int end)
+/* Whether a clobber falls strictly inside one of the ranges: the value would
+   have to survive it. A value may still be read, or be made, at the clobber. */
+static int interval_is_blocked(Backend* backend, const LiveRange* ranges, const Interval* interval, int reg)
 {
 	IntVec* positions = &backend->clobbers[reg];
 	int index;
 	for (index = 0; index < positions->count; index += 1)
 	{
 		int position = positions->data[index];
-		if (position > start && position < end) return 1;
+		int range;
+		if (position <= interval->start || position >= interval->end) continue;
+		for (range = interval->first; range < interval->first + interval->count; range += 1)
+		{
+			if (position > ranges[range].start && position < ranges[range].end) return 1;
+		}
 	}
 	return 0;
 }
 
-static int compare_intervals(const void* left, const void* right)
+/* Whether two lifetimes overlap anywhere except at `shared`, the position where
+   a two-address instruction reads its operand and then writes its result.
+   Ranges are inclusive, so any other common position is a conflict. */
+static int intervals_overlap(const LiveRange* ranges, const Interval* a, const Interval* b, int shared)
 {
-	const Interval* a = (const Interval*)left;
-	const Interval* b = (const Interval*)right;
+	int left = a->first;
+	int right = b->first;
+	if (a->end < b->start || b->end < a->start) return 0;
+	while (left < a->first + a->count && right < b->first + b->count)
+	{
+		const LiveRange* x = &ranges[left];
+		const LiveRange* y = &ranges[right];
+		int low = x->start > y->start ? x->start : y->start;
+		int high = x->end < y->end ? x->end : y->end;
+		if (low < high || (low == high && low != shared)) return 1;
+		if (x->end < y->end) left += 1;
+		else right += 1;
+	}
+	return 0;
+}
+
+static int compare_spans(const void* left, const void* right)
+{
+	const LiveSpan* a = (const LiveSpan*)left;
+	const LiveSpan* b = (const LiveSpan*)right;
+	if (a->value != b->value) return a->value < b->value ? -1 : 1;
 	if (a->start != b->start) return a->start < b->start ? -1 : 1;
-	return a->value < b->value ? -1 : 1;
+	return 0;
 }
 
 static int new_spill_slot(Backend* backend, int size)
@@ -825,22 +885,35 @@ static int new_spill_slot(Backend* backend, int size)
 	return -backend->spill_cursor;
 }
 
-/* Widens an interval to include a position. Using a minimum for the start keeps
-   loop-carried phi inputs, which are mentioned before their definition in
-   layout order, from truncating the interval. */
-static void touch_interval(Interval* intervals, int value, int position)
+/* An address costs no more to recompute than to reload, so a spilled one gets
+   no slot: each use rematerialises it (operand()). */
+static int is_rematerialisable(IrFunc* function, int value)
 {
-	if (intervals[value].start < 0 || intervals[value].start > position)
+	IrOp op = (IrOp)function->insts[value].op;
+	return op == IR_FRAME_ADDR || (op == IR_GLOBAL_ADDR && fits_int32(function->insts[value].imm));
+}
+
+static void spill_value(Backend* backend, int value)
+{
+	IrFunc* function = backend->func;
+	if (is_rematerialisable(function, value))
 	{
-		intervals[value].start = position;
+		backend->remat[value] = 1;
+		return;
 	}
-	if (intervals[value].end < position) intervals[value].end = position;
+	backend->spill_of[value] = new_spill_slot(backend, ir_type_size((IrType)function->insts[value].type));
 }
 
 static int coalescing_operand(Backend* backend, int id, int argument)
 {
 	IrInst* inst = &backend->func->insts[id];
-	if (backend->addresses[id].selected) return IR_NONE;
+	if (backend->addresses[id].selected)
+	{
+		/* lea, and a load, read the whole address before writing the result. */
+		if (argument == 0) return backend->addresses[id].base;
+		return argument == 1 ? backend->addresses[id].index : IR_NONE;
+	}
+	if (backend->rotation[id] != IR_NONE) return argument == 0 ? selected_arg(backend, id, 0) : IR_NONE;
 	switch (inst->op)
 	{
 	case IR_ADD:
@@ -863,208 +936,489 @@ static int coalescing_operand(Backend* backend, int id, int argument)
 	}
 }
 
-/* Keep ordinary intervals inclusive: only emitters known to read an operand
-   before overwriting it may transfer its register at a shared endpoint. */
-static int find_coalescing_source(Backend* backend, Interval* intervals, Interval* current, int* active,
-                                  int active_count)
+static void span_touch(int* span_start, int* span_end, IntVec* touched, int value, int position)
 {
-	int argument;
-	if (backend->order.data[current->start] != current->value) return -1;
-	for (argument = 0; argument < 2; argument += 1)
+	if (span_start[value] < 0)
 	{
-		int value = coalescing_operand(backend, current->value, argument);
-		int cursor;
-		if (value == IR_NONE) continue;
-		for (cursor = 0; cursor < active_count; cursor += 1)
-		{
-			Interval* source = &intervals[active[cursor]];
-			if (source->value != value || source->reg < 0 || source->end != current->start ||
-			    source->is_float != current->is_float)
-				continue;
-			if (register_is_blocked(backend, source->reg, current->start, current->end)) continue;
-			return cursor;
-		}
+		span_start[value] = position;
+		span_end[value] = position;
+		intvec_push(touched, value);
+		return;
 	}
-	return -1;
+	if (position < span_start[value]) span_start[value] = position;
+	if (position > span_end[value]) span_end[value] = position;
 }
 
+static void touch_live_set(int* span_start, int* span_end, IntVec* touched, const unsigned int* set, int words,
+                           int position)
+{
+	int word;
+	for (word = 0; word < words; word += 1)
+	{
+		int bit;
+		if (set[word] == 0) continue;
+		for (bit = 0; bit < 32; bit += 1)
+		{
+			if ((set[word] >> bit) & 1u) span_touch(span_start, span_end, touched, word * 32 + bit, position);
+		}
+	}
+}
+
+/* Builds every value's live ranges block by block in layout order. In each
+   block a value's stretch starts at the block, when it is live in, or at its
+   definition, and ends at the block's end, when it is live out or feeds a
+   successor's phi, or else at its last use. Stretches in consecutive blocks
+   join. Each use and definition adds to the value's spill weight, eight times
+   more for every loop around it. Returns the number of intervals. */
+static int build_intervals(Backend* backend, Liveness* liveness, Interval* intervals, int* interval_of,
+                           LiveRange** ranges_out)
+{
+	IrFunc* function = backend->func;
+	int values = function->inst_count > 0 ? function->inst_count : 1;
+	int* span_start = (int*)xmalloc(sizeof(int) * (size_t)values);
+	int* span_end = (int*)xmalloc(sizeof(int) * (size_t)values);
+	long long* weight = (long long*)xcalloc((size_t)values, sizeof(long long));
+	LiveSpan* spans = NULL;
+	int span_count = 0;
+	int span_capacity = 0;
+	LiveRange* ranges;
+	int range_count = 0;
+	int count = 0;
+	IntVec touched;
+	int index;
+	intvec_init(&touched);
+	for (index = 0; index < values; index += 1)
+	{
+		span_start[index] = -1;
+		interval_of[index] = -1;
+	}
+
+	for (index = 0; index < backend->layout.count; index += 1)
+	{
+		int block = backend->layout.data[index];
+		IrBlock* info = &function->blocks[block];
+		int first = backend->block_start[block];
+		int last = first + info->instructions.count - 1;
+		long long depth_weight = 1;
+		int position;
+		int edge;
+		int cursor;
+		for (cursor = 0; cursor < info->loop_depth && cursor < 6; cursor += 1) depth_weight *= 8;
+		if (info->instructions.count == 0) continue;
+
+		/* Instruction `i` reads its operands and writes its result at 2i + 1,
+		   so an operand stays live until the result is written. A value live
+		   into the block starts at the even 2 * first, before the first
+		   instruction, which may clobber its register. */
+		touch_live_set(span_start, span_end, &touched, liveness->live_in + (size_t)block * (size_t)liveness->words,
+		               liveness->words, 2 * first);
+		for (position = first; position <= last; position += 1)
+		{
+			int id = backend->order.data[position];
+			IrInst* inst = &function->insts[id];
+			int argument;
+			if (backend->omitted[id]) continue;
+			if (inst->op != IR_PHI)
+			{
+				for (argument = 0; argument < selected_arg_count(backend, id); argument += 1)
+				{
+					int operand = selected_arg(backend, id, argument);
+					if (operand == IR_NONE || backend->folded[operand]) continue;
+					span_touch(span_start, span_end, &touched, operand, 2 * position + 1);
+					weight[operand] += depth_weight;
+				}
+			}
+			if (inst->type != IRT_VOID && inst->op != IR_STORE && !backend->folded[id])
+			{
+				/* Phis, and the incoming arguments, take their values together on
+				   entry, so none may share a register with another. */
+				int defined = inst->op == IR_PHI || inst->op == IR_ARG ? 2 * first : 2 * position + 1;
+				span_touch(span_start, span_end, &touched, id, defined);
+				span_touch(span_start, span_end, &touched, id, 2 * position + 1);
+				weight[id] += depth_weight;
+			}
+		}
+		/* Phi copies into a successor read their inputs at this block's end. */
+		for (edge = 0; edge < info->succs.count; edge += 1)
+		{
+			IrBlock* successor = &function->blocks[info->succs.data[edge]];
+			for (cursor = 0; cursor < successor->instructions.count; cursor += 1)
+			{
+				int phi = successor->instructions.data[cursor];
+				int input;
+				if (function->insts[phi].op != IR_PHI) break;
+				for (input = 0; input < ir_arg_count(function, phi); input += 1)
+				{
+					int operand = ir_arg(function, phi, input);
+					if (ir_phi_pred(function, phi, input) != block) continue;
+					if (operand == IR_NONE || backend->folded[operand]) continue;
+					span_touch(span_start, span_end, &touched, operand, 2 * last + 1);
+					weight[operand] += depth_weight;
+				}
+			}
+		}
+		touch_live_set(span_start, span_end, &touched, liveness->live_out + (size_t)block * (size_t)liveness->words,
+		               liveness->words, 2 * last + 1);
+
+		for (cursor = 0; cursor < touched.count; cursor += 1)
+		{
+			int value = touched.data[cursor];
+			if (span_count == span_capacity)
+			{
+				span_capacity = span_capacity != 0 ? span_capacity * 2 : 256;
+				spans = (LiveSpan*)xrealloc(spans, (size_t)span_capacity * sizeof(LiveSpan));
+			}
+			spans[span_count].value = value;
+			spans[span_count].start = span_start[value];
+			spans[span_count].end = span_end[value];
+			span_count += 1;
+			span_start[value] = -1;
+		}
+		intvec_clear(&touched);
+	}
+
+	if (span_count > 0) qsort(spans, (size_t)span_count, sizeof(LiveSpan), compare_spans);
+	ranges = (LiveRange*)xmalloc(sizeof(LiveRange) * (size_t)(span_count > 0 ? span_count : 1));
+	for (index = 0; index < span_count; index += 1)
+	{
+		int value = spans[index].value;
+		Interval* interval;
+		if (interval_of[value] < 0)
+		{
+			interval = &intervals[count];
+			interval_of[value] = count;
+			count += 1;
+			interval->value = value;
+			interval->start = spans[index].start;
+			interval->first = range_count;
+			interval->count = 0;
+			interval->reg = -1;
+			interval->hint = -1;
+			interval->forbidden = 0;
+			interval->weight = weight[value];
+			interval->is_float = (unsigned char)ir_type_is_float((IrType)function->insts[value].type);
+			/* An address recomputes as cheaply as it reloads. */
+			if (is_rematerialisable(function, value)) interval->weight /= 2;
+		}
+		interval = &intervals[interval_of[value]];
+		if (interval->count > 0 && spans[index].start <= ranges[range_count - 1].end + 1)
+		{
+			if (spans[index].end > ranges[range_count - 1].end) ranges[range_count - 1].end = spans[index].end;
+		}
+		else
+		{
+			ranges[range_count].start = spans[index].start;
+			ranges[range_count].end = spans[index].end;
+			range_count += 1;
+			interval->count += 1;
+		}
+		interval->end = ranges[range_count - 1].end;
+	}
+
+	intvec_free(&touched);
+	free(spans);
+	free(weight);
+	free(span_end);
+	free(span_start);
+	*ranges_out = ranges;
+	return count;
+}
+
+static int ends_at(const LiveRange* ranges, const Interval* interval, int position)
+{
+	int range;
+	for (range = interval->first; range < interval->first + interval->count; range += 1)
+	{
+		if (ranges[range].end == position) return 1;
+		if (ranges[range].start > position) break;
+	}
+	return 0;
+}
+
+/* Whether `reg` can hold `current` throughout: no clobber inside its ranges and
+   no overlap with an interval already in the register, except at the shared
+   position with `partner`, the operand whose register a two-address result
+   takes over. Drops intervals that end before `current` starts, or that were
+   evicted, from the register's list on the way. */
+static int register_is_free(Backend* backend, const LiveRange* ranges, Interval* intervals, IntVec* assigned,
+                            Interval* current, int reg, int partner)
+{
+	int cursor;
+	int write = 0;
+	int free_register = 1;
+	if (is_xmm(reg) != current->is_float || ((current->forbidden >> reg) & 1u) != 0) return 0;
+	if (interval_is_blocked(backend, ranges, current, reg)) return 0;
+	for (cursor = 0; cursor < assigned->count; cursor += 1)
+	{
+		int other = assigned->data[cursor];
+		if (intervals[other].reg != reg || intervals[other].end < current->start) continue;
+		assigned->data[write] = other;
+		write += 1;
+		if (free_register &&
+		    intervals_overlap(ranges, &intervals[other], current, other == partner ? current->start : -1))
+		{
+			free_register = 0;
+		}
+	}
+	assigned->count = write;
+	return free_register;
+}
+
+typedef struct
+{
+	int start;
+	int rank; /* 0 when the interval has a register it would rather have */
+	int value;
+	int index;
+} IntervalKey;
+
+static int compare_interval_keys(const void* left, const void* right)
+{
+	const IntervalKey* a = (const IntervalKey*)left;
+	const IntervalKey* b = (const IntervalKey*)right;
+	if (a->start != b->start) return a->start < b->start ? -1 : 1;
+	if (a->rank != b->rank) return a->rank < b->rank ? -1 : 1;
+	return a->value < b->value ? -1 : (a->value > b->value ? 1 : 0);
+}
+
+/* Linear scan over lifetimes with holes. Each interval takes, in order of
+   preference, the register of a two-address operand that dies where it is
+   made, the register of the phi it feeds, the register of one of its own
+   inputs when it is a phi, a register its value arrives in or leaves in, and
+   then the first free register. With none free it takes a register from
+   intervals that weigh less in total, which are spilled, or is spilled
+   itself. */
 static void allocate_registers(Backend* backend)
 {
 	IrFunc* function = backend->func;
+	int values = function->inst_count > 0 ? function->inst_count : 1;
 	Liveness liveness;
-	Interval* intervals;
-	int count = 0;
+	Interval* intervals = (Interval*)xcalloc((size_t)values, sizeof(Interval));
+	int* interval_of = (int*)xmalloc(sizeof(int) * (size_t)values);
+	int* phi_user = (int*)xmalloc(sizeof(int) * (size_t)values);
+	int* sorted;
+	LiveRange* ranges;
+	IntVec assigned[R_COUNT];
+	int count;
 	int index;
-	int active_capacity;
-	int* active;
-	int active_count = 0;
 
 	compute_liveness(backend, &liveness);
+	count = build_intervals(backend, &liveness, intervals, interval_of, &ranges);
 
-	intervals = (Interval*)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), sizeof(Interval));
-	for (index = 0; index < function->inst_count; index += 1)
-	{
-		intervals[index].value = index;
-		intervals[index].start = -1;
-		intervals[index].end = -1;
-		intervals[index].reg = -1;
-	}
-
-	/* Definitions and uses. */
+	for (index = 0; index < values; index += 1) phi_user[index] = IR_NONE;
 	for (index = 0; index < backend->order.count; index += 1)
 	{
 		int id = backend->order.data[index];
 		IrInst* inst = &function->insts[id];
-		int arguments;
-		int argument;
+		int target = interval_of[id];
 		if (backend->omitted[id]) continue;
-		if (inst->type != IRT_VOID && !backend->folded[id]) touch_interval(intervals, id, index);
 		if (inst->op == IR_PHI)
 		{
-			for (argument = 0; argument < ir_arg_count(function, id); argument += 1)
+			int input;
+			for (input = 0; input < ir_arg_count(function, id); input += 1)
 			{
-				int operand = ir_arg(function, id, argument);
-				int pred = ir_phi_pred(function, id, argument);
-				if (operand == IR_NONE || backend->folded[operand]) continue;
-				if (pred < 0 || pred >= function->block_count) continue;
-				touch_interval(intervals, operand, backend->block_end[pred]);
+				int operand = ir_arg(function, id, input);
+				if (operand != IR_NONE && phi_user[operand] == IR_NONE) phi_user[operand] = id;
 			}
-			continue;
 		}
-		arguments = selected_arg_count(backend, id);
-		for (argument = 0; argument < arguments; argument += 1)
+		else if (inst->op == IR_ARG && inst->imm >= 0 && inst->imm < 4 && target >= 0)
 		{
-			int operand = selected_arg(backend, id, argument);
-			if (operand == IR_NONE || backend->folded[operand]) continue;
-			touch_interval(intervals, operand, index);
+			int slot = (int)inst->imm;
+			intervals[target].hint = intervals[target].is_float ? xmm_arg_regs[slot] : int_arg_regs[slot];
 		}
-	}
-
-	/* Extend across every block where the value is live. */
-	for (index = 0; index < function->block_count; index += 1)
-	{
-		unsigned int* in = liveness.live_in + (size_t)index * (size_t)liveness.words;
-		unsigned int* out = liveness.live_out + (size_t)index * (size_t)liveness.words;
-		int value;
-		if (function->blocks[index].rpo_index < 0) continue;
-		for (value = 0; value < function->inst_count; value += 1)
+		else if (inst->op == IR_CALL && target >= 0)
 		{
-			if (backend->folded[value]) continue;
-			if (bitset_test(in, value)) touch_interval(intervals, value, backend->block_start[index]);
-			if (bitset_test(out, value)) touch_interval(intervals, value, backend->block_end[index]);
+			intervals[target].hint = intervals[target].is_float ? R_XMM0 : R_RAX;
+		}
+		else if (inst->op == IR_RETURN && inst->arg0 != IR_NONE && interval_of[inst->arg0] >= 0)
+		{
+			Interval* result = &intervals[interval_of[inst->arg0]];
+			if (result->hint < 0) result->hint = result->is_float ? R_XMM0 : R_RAX;
+		}
+		else if ((inst->op == IR_SHL || inst->op == IR_SHR || inst->op == IR_SAR) && !backend->folded[inst->arg1])
+		{
+			/* The count goes to cl; the shifted value had better be elsewhere. */
+			if (target >= 0) intervals[target].forbidden |= 1u << R_RCX;
+			if (interval_of[inst->arg0] >= 0) intervals[interval_of[inst->arg0]].forbidden |= 1u << R_RCX;
+			if (interval_of[inst->arg1] >= 0 && intervals[interval_of[inst->arg1]].hint < 0)
+			{
+				intervals[interval_of[inst->arg1]].hint = R_RCX;
+			}
+		}
+		else if (inst->op == IR_SDIV || inst->op == IR_UDIV || inst->op == IR_SREM || inst->op == IR_UREM)
+		{
+			/* The dividend goes to rax and the quotient and remainder come out
+			   of rax and rdx, which the divisor must stay out of. */
+			if (interval_of[inst->arg1] >= 0)
+				intervals[interval_of[inst->arg1]].forbidden |= (1u << R_RAX) | (1u << R_RDX);
+			if (interval_of[inst->arg0] >= 0 && intervals[interval_of[inst->arg0]].hint < 0)
+			{
+				intervals[interval_of[inst->arg0]].hint = R_RAX;
+			}
+			if (target >= 0 && intervals[target].hint < 0)
+			{
+				intervals[target].hint = inst->op == IR_SREM || inst->op == IR_UREM ? R_RDX : R_RAX;
+			}
 		}
 	}
 
-	for (index = 0; index < function->inst_count; index += 1)
+	sorted = (int*)xmalloc(sizeof(int) * (size_t)(count > 0 ? count : 1));
 	{
-		if (intervals[index].start < 0) continue;
-		intervals[index].is_float = (unsigned char)ir_type_is_float((IrType)function->insts[index].type);
-		intervals[count] = intervals[index];
-		count += 1;
+		IntervalKey* keys = (IntervalKey*)xmalloc(sizeof(IntervalKey) * (size_t)(count > 0 ? count : 1));
+		for (index = 0; index < count; index += 1)
+		{
+			Interval* interval = &intervals[index];
+			keys[index].start = interval->start;
+			keys[index].rank = interval->hint >= 0 && ((interval->forbidden >> interval->hint) & 1u) == 0 ? 0 : 1;
+			keys[index].value = interval->value;
+			keys[index].index = index;
+		}
+		if (count > 0) qsort(keys, (size_t)count, sizeof(IntervalKey), compare_interval_keys);
+		for (index = 0; index < count; index += 1) sorted[index] = keys[index].index;
+		free(keys);
 	}
-	qsort(intervals, (size_t)count, sizeof(Interval), compare_intervals);
-
-	active_capacity = count > 0 ? count : 1;
-	active = (int*)xcalloc((size_t)active_capacity, sizeof(int));
+	for (index = 0; index < R_COUNT; index += 1) intvec_init(&assigned[index]);
 
 	for (index = 0; index < count; index += 1)
 	{
-		Interval* current = &intervals[index];
+		Interval* current = &intervals[sorted[index]];
+		IrInst* inst = &function->insts[current->value];
 		const int* pool = current->is_float ? xmm_allocatable : int_allocatable;
 		int pool_size = current->is_float ? xmm_allocatable_count : int_allocatable_count;
-		unsigned char taken[R_COUNT];
-		int cursor;
+		int candidates[12];
+		int partners[12];
+		int candidate_count = 0;
+		int operands[2];
+		int feeds = phi_user[current->value] != IR_NONE ? interval_of[phi_user[current->value]] : -1;
+		int feed_reg = feeds >= 0 ? intervals[feeds].reg : -1;
 		int chosen = -1;
-		int write = 0;
-		int coalesced;
+		int cursor;
 
-		for (cursor = 0; cursor < active_count; cursor += 1)
+		operands[0] = -1;
+		operands[1] = -1;
+		if ((current->start & 1) != 0 && backend->order.data[current->start / 2] == current->value)
 		{
-			if (intervals[active[cursor]].end >= current->start)
+			for (cursor = 0; cursor < 2; cursor += 1)
 			{
-				active[write] = active[cursor];
-				write += 1;
+				int value = coalescing_operand(backend, current->value, cursor);
+				int source = value != IR_NONE ? interval_of[value] : -1;
+				if (source < 0 || intervals[source].reg < 0) continue;
+				if (!ends_at(ranges, &intervals[source], current->start)) continue;
+				operands[cursor] = source;
 			}
 		}
-		active_count = write;
-
-		/* Synthetic live-in starts can tie a definition's position. Do not
-		   retire its source until all intervals at that position are handled. */
-		coalesced = -1;
-		if (index + 1 == count || intervals[index + 1].start != current->start)
+		for (cursor = 0; cursor < 2; cursor += 1)
 		{
-			coalesced = find_coalescing_source(backend, intervals, current, active, active_count);
+			if (operands[cursor] >= 0 && intervals[operands[cursor]].reg == feed_reg)
+			{
+				candidates[candidate_count] = feed_reg;
+				partners[candidate_count] = operands[cursor];
+				candidate_count += 1;
+			}
 		}
-		if (coalesced >= 0)
+		for (cursor = 0; cursor < 2; cursor += 1)
 		{
-			chosen = intervals[active[coalesced]].reg;
-			active_count -= 1;
-			active[coalesced] = active[active_count];
+			if (operands[cursor] < 0) continue;
+			candidates[candidate_count] = intervals[operands[cursor]].reg;
+			partners[candidate_count] = operands[cursor];
+			candidate_count += 1;
+		}
+		if (feed_reg >= 0)
+		{
+			candidates[candidate_count] = feed_reg;
+			partners[candidate_count] = -1;
+			candidate_count += 1;
+		}
+		if (inst->op == IR_PHI)
+		{
+			int input;
+			for (input = 0; input < ir_arg_count(function, current->value) && candidate_count < 11; input += 1)
+			{
+				int operand = ir_arg(function, current->value, input);
+				int source = operand != IR_NONE ? interval_of[operand] : -1;
+				if (source < 0 || intervals[source].reg < 0) continue;
+				candidates[candidate_count] = intervals[source].reg;
+				partners[candidate_count] = -1;
+				candidate_count += 1;
+			}
+		}
+		if (current->hint >= 0)
+		{
+			candidates[candidate_count] = current->hint;
+			partners[candidate_count] = -1;
+			candidate_count += 1;
 		}
 
-		memset(taken, 0, sizeof(taken));
-		for (cursor = 0; cursor < active_count; cursor += 1)
+		for (cursor = 0; chosen < 0 && cursor < candidate_count; cursor += 1)
 		{
-			int reg = intervals[active[cursor]].reg;
-			if (reg >= 0) taken[reg] = 1;
+			if (register_is_free(backend, ranges, intervals, &assigned[candidates[cursor]], current, candidates[cursor],
+			                     partners[cursor]))
+			{
+				chosen = candidates[cursor];
+			}
 		}
 		for (cursor = 0; chosen < 0 && cursor < pool_size; cursor += 1)
 		{
-			int reg = pool[cursor];
-			if (taken[reg]) continue;
-			if (register_is_blocked(backend, reg, current->start, current->end)) continue;
-			chosen = reg;
-			break;
+			if (register_is_free(backend, ranges, intervals, &assigned[pool[cursor]], current, pool[cursor], -1))
+			{
+				chosen = pool[cursor];
+			}
 		}
-
+		if (chosen < 0)
+		{
+			/* Evict whichever register's overlapping intervals weigh least,
+			   if they weigh less than this one. */
+			long long best_cost = current->weight;
+			for (cursor = 0; cursor < pool_size; cursor += 1)
+			{
+				int reg = pool[cursor];
+				long long cost = 0;
+				int other;
+				if (((current->forbidden >> reg) & 1u) != 0) continue;
+				if (interval_is_blocked(backend, ranges, current, reg)) continue;
+				for (other = 0; other < assigned[reg].count && cost < best_cost; other += 1)
+				{
+					Interval* occupant = &intervals[assigned[reg].data[other]];
+					if (occupant->reg != reg || occupant->end < current->start) continue;
+					if (intervals_overlap(ranges, occupant, current, -1)) cost += occupant->weight;
+				}
+				if (cost < best_cost)
+				{
+					best_cost = cost;
+					chosen = reg;
+				}
+			}
+			if (chosen >= 0)
+			{
+				for (cursor = 0; cursor < assigned[chosen].count; cursor += 1)
+				{
+					Interval* occupant = &intervals[assigned[chosen].data[cursor]];
+					if (occupant->reg != chosen || occupant->end < current->start) continue;
+					if (!intervals_overlap(ranges, occupant, current, -1)) continue;
+					occupant->reg = -1;
+					spill_value(backend, occupant->value);
+				}
+			}
+		}
 		if (chosen >= 0)
 		{
 			current->reg = chosen;
 			backend->used_reg[chosen] = 1;
-			active[active_count] = index;
-			active_count += 1;
+			intvec_push(&assigned[chosen], sorted[index]);
 		}
 		else
 		{
-			/* Spill the interval that stays alive the longest. */
-			int victim = -1;
-			for (cursor = 0; cursor < active_count; cursor += 1)
-			{
-				int candidate = active[cursor];
-				if (intervals[candidate].is_float != current->is_float) continue;
-				if (victim < 0 || intervals[candidate].end > intervals[victim].end) victim = candidate;
-			}
-			if (victim >= 0 && intervals[victim].end > current->end &&
-			    !register_is_blocked(backend, intervals[victim].reg, current->start, current->end))
-			{
-				current->reg = intervals[victim].reg;
-				backend->spill_of[intervals[victim].value] =
-					new_spill_slot(backend, ir_type_size((IrType)function->insts[intervals[victim].value].type));
-				intervals[victim].reg = -1;
-				for (cursor = 0; cursor < active_count; cursor += 1)
-				{
-					if (active[cursor] == victim)
-					{
-						active[cursor] = index;
-						break;
-					}
-				}
-			}
-			else
-			{
-				backend->spill_of[current->value] = new_spill_slot(backend,
-				                                                   ir_type_size(
-																	   (IrType)function->insts[current->value].type));
-			}
+			spill_value(backend, current->value);
 		}
 	}
 
-	for (index = 0; index < count; index += 1)
-	{
-		backend->reg_of[intervals[index].value] = intervals[index].reg;
-	}
+	for (index = 0; index < count; index += 1) backend->reg_of[intervals[index].value] = intervals[index].reg;
 
-	free(active);
+	for (index = 0; index < R_COUNT; index += 1) intvec_free(&assigned[index]);
+	free(sorted);
+	free(ranges);
+	free(phi_user);
+	free(interval_of);
 	free(intervals);
 	free(liveness.live_in);
 	free(liveness.live_out);
@@ -1141,7 +1495,50 @@ static int float_constant_label(Backend* backend, long long bits, int size)
 	return backend->float_count - 1;
 }
 
-/* Loads a value into a register, using a scratch when it lives on the stack. */
+/* Loads an integer constant into a register with mov, never xor, so that it
+   may sit between a comparison and its branch. */
+static void emit_constant(Backend* backend, int reg, int size, long long value)
+{
+	if (size < 4) size = 4;
+	if (backend->object != NULL)
+	{
+		xe_immediate(&backend->encoder, size, reg, (unsigned long long)value);
+		return;
+	}
+	line(backend, "mov %s, %lld", reg_name(reg, size), value);
+}
+
+static void object_relocation(Backend* backend, int section, unsigned int offset, int symbol, int type);
+
+/* Computes a global's or a stack slot's address into a register. */
+static void emit_address_of(Backend* backend, int value, int reg)
+{
+	IrInst* inst = &backend->func->insts[value];
+	if (inst->op == IR_FRAME_ADDR)
+	{
+		int offset = backend->slot_offset[(int)inst->imm];
+		if (backend->object != NULL) xe_lea(&backend->encoder, reg, encoded_memory(R_RBP, -1, 1, offset));
+		else line(backend, "lea %s, [rbp%+d]", reg_name(reg, 8), offset);
+		return;
+	}
+	if (backend->object != NULL)
+	{
+		xe_lea(&backend->encoder, reg, encoded_memory(-2, -1, 1, (int)inst->imm));
+		object_relocation(backend, COFF_TEXT, (unsigned int)backend->encoder.bytes->count - 4,
+		                  coff_symbol(backend->object, inst->symbol), COFF_REL32);
+	}
+	else if (inst->imm != 0)
+	{
+		line(backend, "lea %s, %s+%lld", reg_name(reg, 8), masm_symbol(inst->symbol), inst->imm);
+	}
+	else
+	{
+		line(backend, "lea %s, %s", reg_name(reg, 8), masm_symbol(inst->symbol));
+	}
+}
+
+/* Loads a value into a register, using a scratch when it lives on the stack
+   or is a constant or address that is rematerialised at each use. */
 static int operand(Backend* backend, int value, int scratch)
 {
 	IrFunc* function = backend->func;
@@ -1149,6 +1546,16 @@ static int operand(Backend* backend, int value, int scratch)
 	int size = value_size(function, value);
 	int is_float = ir_type_is_float((IrType)function->insts[value].type);
 	if (reg >= 0) return reg;
+	if (backend->folded[value])
+	{
+		emit_constant(backend, scratch, size, function->insts[value].imm);
+		return scratch;
+	}
+	if (backend->remat[value])
+	{
+		emit_address_of(backend, value, scratch);
+		return scratch;
+	}
 	if (backend->spill_of[value] == 0)
 	{
 		/* A value with no location is only reachable from dead code. */
@@ -1211,7 +1618,8 @@ static void emit_address(Backend* backend, int id, char* buffer, size_t capacity
 	/* A store can need three spilled operands, but only two integer scratch
 	   registers exist. Finish the address before reloading the stored value. */
 	if (inst->op == IR_STORE && index == SCRATCH_INT1 && !ir_type_is_float((IrType)inst->type) &&
-	    backend->spill_of[inst->arg1] != 0)
+	    backend->reg_of[inst->arg1] < 0 && !is_immediate(backend, inst->arg1) &&
+	    (backend->spill_of[inst->arg1] != 0 || backend->folded[inst->arg1] || backend->remat[inst->arg1]))
 	{
 		line(backend, "lea %s, %s", reg_name(SCRATCH_INT0, 8), buffer);
 		snprintf(buffer, capacity, "[%s]", reg_name(SCRATCH_INT0, 8));
@@ -1245,10 +1653,11 @@ static void finish_define(Backend* backend, int value, int reg)
 
 typedef struct
 {
-	int kind; /* 0 register, 1 stack, 2 immediate, 3 none */
+	int kind; /* 0 register, 1 stack, 2 immediate, 3 none, 4 the address `value` computes */
 	int reg;
 	int offset;
 	long long imm;
+	int value;
 } Loc;
 
 typedef struct
@@ -1267,6 +1676,7 @@ static Loc loc_none(void)
 	location.reg = -1;
 	location.offset = 0;
 	location.imm = 0;
+	location.value = IR_NONE;
 	return location;
 }
 
@@ -1300,12 +1710,20 @@ static int loc_equal(Loc a, Loc b)
 	if (a.kind == 0) return a.reg == b.reg;
 	if (a.kind == 1) return a.offset == b.offset;
 	if (a.kind == 2) return a.imm == b.imm;
+	if (a.kind == 4) return a.value == b.value;
 	return 1;
 }
 
 static void emit_move(Backend* backend, Loc destination, Loc source, int size, int is_float)
 {
 	if (loc_equal(destination, source)) return;
+	if (source.kind == 4)
+	{
+		int reg = destination.kind == 0 ? destination.reg : SCRATCH_INT0;
+		emit_address_of(backend, source.value, reg);
+		if (destination.kind != 0) emit_move(backend, destination, loc_reg(reg), 8, 0);
+		return;
+	}
 	if (backend->object != NULL)
 	{
 		int reg = source.kind == 0        ? source.reg
@@ -1384,6 +1802,12 @@ static void emit_move(Backend* backend, Loc destination, Loc source, int size, i
 	}
 	if (destination.kind == 1 && source.kind == 2)
 	{
+		if (size == 8 && !fits_int32(source.imm))
+		{
+			emit_move(backend, loc_reg(SCRATCH_INT0), source, size, 0);
+			emit_move(backend, destination, loc_reg(SCRATCH_INT0), size, 0);
+			return;
+		}
 		line(backend, "mov %s [rbp%+d], %lld", size_word(size), destination.offset, source.imm);
 		return;
 	}
@@ -1462,6 +1886,13 @@ static Loc value_location(Backend* backend, int value)
 	if (backend->folded[value]) return loc_imm(function->insts[value].imm);
 	if (backend->reg_of[value] >= 0) return loc_reg(backend->reg_of[value]);
 	if (backend->spill_of[value] != 0) return loc_stack(backend->spill_of[value]);
+	if (backend->remat[value])
+	{
+		Loc location = loc_none();
+		location.kind = 4;
+		location.value = value;
+		return location;
+	}
 	return loc_imm(0);
 }
 
@@ -1499,17 +1930,53 @@ static void emit_phi_copies(Backend* backend, int from_block, int to_block)
 
 /* ------------------------------------------------------------- instructions */
 
-static const char* condition_suffix(IrOp op)
+/* Conditions are x86 condition codes, as the encoder numbers them, so a
+   condition and its complement differ only in the lowest bit. */
+static int compare_condition(IrOp op)
 {
 	switch (op)
 	{
-	case IR_EQ: return "e";
-	case IR_NE: return "ne";
-	case IR_SLT: return "l";
-	case IR_SLE: return "le";
-	case IR_ULT: return "b";
-	case IR_ULE: return "be";
-	default: return "e";
+	case IR_EQ: return XE_EQUAL;
+	case IR_NE: return XE_NOT_EQUAL;
+	case IR_SLT: return XE_LESS;
+	case IR_SLE: return XE_LESS_EQUAL;
+	case IR_ULT: return XE_BELOW;
+	case IR_ULE: return XE_BELOW_EQUAL;
+	default: return -1;
+	}
+}
+
+/* The condition that holds once a comparison's operands are exchanged. */
+static int mirrored_condition(int condition)
+{
+	switch (condition)
+	{
+	case XE_LESS: return XE_LESS_EQUAL ^ 1;
+	case XE_LESS_EQUAL: return XE_LESS ^ 1;
+	case XE_LESS ^ 1: return XE_LESS_EQUAL;
+	case XE_LESS_EQUAL ^ 1: return XE_LESS;
+	case XE_BELOW: return XE_BELOW_EQUAL ^ 1;
+	case XE_BELOW_EQUAL: return XE_BELOW ^ 1;
+	case XE_BELOW ^ 1: return XE_BELOW_EQUAL;
+	case XE_BELOW_EQUAL ^ 1: return XE_BELOW;
+	default: return condition;
+	}
+}
+
+static const char* condition_name(int condition)
+{
+	switch (condition)
+	{
+	case XE_BELOW: return "b";
+	case XE_BELOW ^ 1: return "ae";
+	case XE_EQUAL: return "e";
+	case XE_NOT_EQUAL: return "ne";
+	case XE_BELOW_EQUAL: return "be";
+	case XE_BELOW_EQUAL ^ 1: return "a";
+	case XE_LESS: return "l";
+	case XE_LESS ^ 1: return "ge";
+	case XE_LESS_EQUAL: return "le";
+	default: return "g";
 	}
 }
 
@@ -1536,7 +2003,7 @@ static const char* binary_mnemonic(IrOp op)
 static void emit_operand_text(Backend* backend, char* buffer, size_t capacity, int value, int scratch, int size)
 {
 	IrFunc* function = backend->func;
-	if (backend->folded[value])
+	if (is_immediate(backend, value))
 	{
 		snprintf(buffer, capacity, "%lld", function->insts[value].imm);
 		return;
@@ -1548,6 +2015,21 @@ static void emit_operand_text(Backend* backend, char* buffer, size_t capacity, i
 		return;
 	}
 	snprintf(buffer, capacity, "%s", reg_name(operand(backend, value, scratch), size));
+}
+
+/* A selected rotation: rol by the count of the left shift it replaces. */
+static void emit_rotate(Backend* backend, int id)
+{
+	IrFunc* function = backend->func;
+	IrInst* shift = &function->insts[backend->rotation[id]];
+	int size = value_size(function, id);
+	int count = (int)function->insts[shift->arg1].imm;
+	int destination = define_target(backend, id, SCRATCH_INT0);
+	int source = operand(backend, shift->arg0, SCRATCH_INT0);
+	emit_move(backend, loc_reg(destination), loc_reg(source), size, 0);
+	if (backend->object != NULL) xe_shift(&backend->encoder, XE_ROL, size, destination, count);
+	else line(backend, "rol %s, %d", reg_name(destination, size), count);
+	finish_define(backend, id, destination);
 }
 
 static void emit_shift(Backend* backend, int id)
@@ -1610,6 +2092,11 @@ static void emit_binary(Backend* backend, int id)
 	char right[64];
 
 	if (size < 4) size = 4;
+	if (backend->rotation[id] != IR_NONE)
+	{
+		emit_rotate(backend, id);
+		return;
+	}
 	if (inst->op == IR_SHL || inst->op == IR_SHR || inst->op == IR_SAR)
 	{
 		emit_shift(backend, id);
@@ -1627,9 +2114,10 @@ static void emit_binary(Backend* backend, int id)
 		{
 			if (commutative)
 			{
-				left = operand(backend, inst->arg0, SCRATCH_INT0);
-				line(backend, "%s %s, %s", binary_mnemonic((IrOp)inst->op), reg_name(destination, size),
-				     reg_name(left, size));
+				/* The left operand may be a constant, which then stays an immediate. */
+				char other[64];
+				emit_operand_text(backend, other, sizeof(other), inst->arg0, SCRATCH_INT0, size);
+				line(backend, "%s %s, %s", binary_mnemonic((IrOp)inst->op), reg_name(destination, size), other);
 				finish_define(backend, id, destination);
 				return;
 			}
@@ -1645,7 +2133,9 @@ static void emit_binary(Backend* backend, int id)
 			return;
 		}
 
-		left = operand(backend, inst->arg0, SCRATCH_INT0);
+		/* A constant left operand goes straight into the destination, which no
+		   other operand occupies on this path. */
+		left = operand(backend, inst->arg0, backend->folded[inst->arg0] ? destination : SCRATCH_INT0);
 		emit_operand_text(backend, right, sizeof(right), inst->arg1, SCRATCH_INT1, size);
 		if (left != destination)
 		{
@@ -1663,11 +2153,13 @@ static void emit_multiply(Backend* backend, int id)
 	int size = value_size(function, id);
 	int destination = define_target(backend, id, SCRATCH_INT0);
 	if (size < 4) size = 4;
-	if (backend->folded[inst->arg1])
+	if (is_immediate(backend, inst->arg1) || is_immediate(backend, inst->arg0))
 	{
-		int left = operand(backend, inst->arg0, SCRATCH_INT0);
+		/* imul's three-operand form takes the constant from either side. */
+		int constant = is_immediate(backend, inst->arg1) ? inst->arg1 : inst->arg0;
+		int left = operand(backend, constant == inst->arg1 ? inst->arg0 : inst->arg1, SCRATCH_INT0);
 		line(backend, "imul %s, %s, %lld", reg_name(destination, size), reg_name(left, size),
-		     function->insts[inst->arg1].imm);
+		     function->insts[constant].imm);
 	}
 	else
 	{
@@ -1680,7 +2172,7 @@ static void emit_multiply(Backend* backend, int id)
 			finish_define(backend, id, destination);
 			return;
 		}
-		left = operand(backend, inst->arg0, SCRATCH_INT0);
+		left = operand(backend, inst->arg0, backend->folded[inst->arg0] ? destination : SCRATCH_INT0);
 		{
 			int right = operand(backend, inst->arg1, SCRATCH_INT1);
 			if (left != destination)
@@ -1746,9 +2238,157 @@ static void emit_compare(Backend* backend, int id)
 	left = operand(backend, inst->arg0, SCRATCH_INT0);
 	emit_operand_text(backend, right, sizeof(right), inst->arg1, SCRATCH_INT1, operand_size);
 	line(backend, "cmp %s, %s", reg_name(left, operand_size), right);
-	line(backend, "set%s %s", condition_suffix((IrOp)inst->op), reg_name(destination, 1));
+	line(backend, "set%s %s", condition_name(compare_condition((IrOp)inst->op)), reg_name(destination, 1));
 	line(backend, "movzx %s, %s", reg_name(destination, 4), reg_name(destination, 1));
 	finish_define(backend, id, destination);
+}
+
+/* Sets the flags for a branch and returns the condition under which it goes
+   to its first target. A fused comparison is evaluated here, with a constant
+   moved to the right, where x86 can encode it. */
+static int emit_branch_test(Backend* backend, int id)
+{
+	IrFunc* function = backend->func;
+	IrInst* inst = &function->insts[id];
+	int compare = backend->fused_compare[id];
+	int size;
+	int left;
+	if (compare != IR_NONE)
+	{
+		int left_value = function->insts[compare].arg0;
+		int right_value = function->insts[compare].arg1;
+		int condition = compare_condition((IrOp)function->insts[compare].op);
+		if (backend->folded[left_value] && !backend->folded[right_value])
+		{
+			int swap = left_value;
+			left_value = right_value;
+			right_value = swap;
+			condition = mirrored_condition(condition);
+		}
+		size = value_size(function, left_value);
+		left = operand(backend, left_value, SCRATCH_INT0);
+		if (backend->object != NULL)
+		{
+			if (is_immediate(backend, right_value))
+			{
+				xe_alu_immediate(&backend->encoder, XE_CMP, size, left, (int)function->insts[right_value].imm);
+			}
+			else
+			{
+				int right = operand(backend, right_value, SCRATCH_INT1);
+				xe_alu(&backend->encoder, XE_CMP, size, left, right);
+			}
+		}
+		else
+		{
+			char right[64];
+			emit_operand_text(backend, right, sizeof(right), right_value, SCRATCH_INT1, size);
+			line(backend, "cmp %s, %s", reg_name(left, size), right);
+		}
+		return condition;
+	}
+	size = value_size(function, inst->arg0);
+	left = operand(backend, inst->arg0, SCRATCH_INT0);
+	if (backend->object != NULL) xe_alu_immediate(&backend->encoder, XE_CMP, size, left, 0);
+	else line(backend, "test %s, %s", reg_name(left, size), reg_name(left, size));
+	return XE_NOT_EQUAL;
+}
+
+/* A loop's back edge into a header that does nothing but test its phis
+   repeats that test itself, once its phi copies are made, and branches
+   straight to the header's targets: the loop then takes one branch per
+   iteration rather than two. The test reads only the header's phis, now in
+   their locations, and values live into the header, which are live here. */
+static int repeats_test(Backend* backend, int from, int target)
+{
+	IrFunc* function = backend->func;
+	IrBlock* header = &function->blocks[target];
+	int cursor;
+	if (header->instructions.count == 0 || !ir_dominates(function, target, from)) return 0;
+	if (function->insts[header->instructions.data[header->instructions.count - 1]].op != IR_BRANCH) return 0;
+	for (cursor = 0; cursor + 1 < header->instructions.count; cursor += 1)
+	{
+		int id = header->instructions.data[cursor];
+		if (function->insts[id].op != IR_PHI && !backend->omitted[id] && !backend->folded[id]) return 0;
+	}
+	return 1;
+}
+
+static void emit_block_jump(Backend* backend, int condition, int target)
+{
+	if (condition < 0) line(backend, "jmp __ddc_L%s_%d", backend->label_prefix, target);
+	else line(backend, "j%s __ddc_L%s_%d", condition_name(condition), backend->label_prefix, target);
+}
+
+/* Marks the blocks a jump reaches from further down the layout: the heads of
+   loops, including the bodies that repeated loop tests branch back to. Their
+   code starts on a 16-byte boundary, so a small loop is fetched in as few
+   blocks as it can be rather than straddling an extra one each iteration. */
+static void mark_loop_heads(Backend* backend)
+{
+	IrFunc* function = backend->func;
+	int blocks = function->block_count > 0 ? function->block_count : 1;
+	int* position = (int*)xmalloc(sizeof(int) * (size_t)blocks);
+	int index;
+	backend->loop_head = (unsigned char*)xcalloc((size_t)blocks, 1);
+	for (index = 0; index < function->block_count; index += 1) position[index] = -1;
+	for (index = 0; index < backend->layout.count; index += 1) position[backend->layout.data[index]] = index;
+	for (index = 0; index < backend->layout.count; index += 1)
+	{
+		int block = backend->layout.data[index];
+		IrBlock* info = &function->blocks[block];
+		IrInst* last;
+		int targets[2];
+		int target;
+		if (info->instructions.count == 0) continue;
+		last = &function->insts[info->instructions.data[info->instructions.count - 1]];
+		targets[0] = IR_NONE;
+		targets[1] = IR_NONE;
+		if (last->op == IR_JUMP && repeats_test(backend, block, last->target0))
+		{
+			IrBlock* header = &function->blocks[last->target0];
+			IrInst* branch = &function->insts[header->instructions.data[header->instructions.count - 1]];
+			targets[0] = branch->target0;
+			targets[1] = branch->target1;
+		}
+		else if (last->op == IR_JUMP)
+		{
+			targets[0] = last->target0;
+		}
+		else if (last->op == IR_BRANCH)
+		{
+			targets[0] = last->target0;
+			targets[1] = last->target1;
+		}
+		for (target = 0; target < 2; target += 1)
+		{
+			int destination = targets[target];
+			if (destination != IR_NONE && position[destination] >= 0 && position[destination] <= index)
+			{
+				backend->loop_head[destination] = 1;
+			}
+		}
+	}
+	free(position);
+}
+
+/* Goes to `taken` when `condition` holds and to `not_taken` otherwise, falling
+   through to whichever is laid out next. */
+static void emit_branch_jumps(Backend* backend, int condition, int taken, int not_taken, int next)
+{
+	if (taken == not_taken)
+	{
+		if (taken != next) emit_block_jump(backend, -1, taken);
+	}
+	else if (taken == next)
+	{
+		emit_block_jump(backend, condition ^ 1, not_taken);
+	}
+	else
+	{
+		emit_block_jump(backend, condition, taken);
+		if (not_taken != next) emit_block_jump(backend, -1, not_taken);
+	}
 }
 
 static void emit_float_compare(Backend* backend, int id)
@@ -1834,7 +2474,7 @@ static void emit_call(Backend* backend, int id)
 			          is_float);
 			continue;
 		}
-		if (backend->folded[value])
+		if (is_immediate(backend, value))
 		{
 			line(backend, "mov QWORD PTR [rsp+%d], %lld", index * 8, function->insts[value].imm);
 			continue;
@@ -2373,23 +3013,12 @@ static void emit_instruction(Backend* backend, int id, int block_index)
 		return;
 	}
 	case IR_GLOBAL_ADDR:
-	{
-		int destination = define_target(backend, id, SCRATCH_INT0);
-		if (inst->imm != 0)
-		{
-			line(backend, "lea %s, %s+%lld", reg_name(destination, 8), masm_symbol(inst->symbol), inst->imm);
-		}
-		else
-		{
-			line(backend, "lea %s, %s", reg_name(destination, 8), masm_symbol(inst->symbol));
-		}
-		finish_define(backend, id, destination);
-		return;
-	}
 	case IR_FRAME_ADDR:
 	{
-		int destination = define_target(backend, id, SCRATCH_INT0);
-		line(backend, "lea %s, [rbp%+d]", reg_name(destination, 8), backend->slot_offset[(int)inst->imm]);
+		int destination;
+		if (backend->remat[id]) return;
+		destination = define_target(backend, id, SCRATCH_INT0);
+		emit_address_of(backend, id, destination);
 		finish_define(backend, id, destination);
 		return;
 	}
@@ -2518,7 +3147,7 @@ static void emit_instruction(Backend* backend, int id, int block_index)
 		char address[128];
 		emit_address(backend, id, address, sizeof(address));
 		if (size <= 0) size = 8;
-		if (backend->folded[inst->arg1])
+		if (is_immediate(backend, inst->arg1))
 		{
 			line(backend, "mov %s %s, %lld", size_word(size), address, function->insts[inst->arg1].imm);
 			return;
@@ -2543,49 +3172,27 @@ static void emit_instruction(Backend* backend, int id, int block_index)
 	case IR_JUMP:
 	{
 		int target = inst->target0;
+		int next = block_index + 1 < backend->layout.count ? backend->layout.data[block_index + 1] : IR_NONE;
 		emit_phi_copies(backend, function->insts[id].block, target);
-		if (block_index + 1 >= backend->layout.count || backend->layout.data[block_index + 1] != target)
+		if (target == next) return;
+		if (repeats_test(backend, function->insts[id].block, target))
 		{
-			line(backend, "jmp __ddc_L%s_%d", backend->label_prefix, target);
+			IrBlock* header = &function->blocks[target];
+			int branch = header->instructions.data[header->instructions.count - 1];
+			int condition = emit_branch_test(backend, branch);
+			emit_branch_jumps(backend, condition, function->insts[branch].target0, function->insts[branch].target1,
+			                  next);
+			return;
 		}
+		line(backend, "jmp __ddc_L%s_%d", backend->label_prefix, target);
 		return;
 	}
 	case IR_BRANCH:
 	{
-		int taken = inst->target0;
-		int not_taken = inst->target1;
-		int condition_value = inst->arg0;
-		IrInst* producer = &function->insts[condition_value];
-		int owner = function->insts[id].block;
-
-		/* Fuse the comparison into the branch when it feeds only this branch. */
-		if (!backend->folded[condition_value] && producer->block == owner &&
-		    (producer->op == IR_EQ || producer->op == IR_NE || producer->op == IR_SLT || producer->op == IR_SLE ||
-		     producer->op == IR_ULT || producer->op == IR_ULE) &&
-		    backend->reg_of[condition_value] < 0 && backend->spill_of[condition_value] == 0)
-		{
-			int operand_size = value_size(function, producer->arg0);
-			char right[64];
-			int left = operand(backend, producer->arg0, SCRATCH_INT0);
-			emit_operand_text(backend, right, sizeof(right), producer->arg1, SCRATCH_INT1, operand_size);
-			line(backend, "cmp %s, %s", reg_name(left, operand_size), right);
-			emit_phi_copies(backend, owner, taken);
-			line(backend, "j%s __ddc_L%s_%d", condition_suffix((IrOp)producer->op), backend->label_prefix, taken);
-		}
-		else
-		{
-			int size = value_size(function, condition_value);
-			int condition = operand(backend, condition_value, SCRATCH_INT0);
-			line(backend, "test %s, %s", reg_name(condition, size < 4 ? 4 : size),
-			     reg_name(condition, size < 4 ? 4 : size));
-			emit_phi_copies(backend, owner, taken);
-			line(backend, "jne __ddc_L%s_%d", backend->label_prefix, taken);
-		}
-		emit_phi_copies(backend, owner, not_taken);
-		if (block_index + 1 >= backend->layout.count || backend->layout.data[block_index + 1] != not_taken)
-		{
-			line(backend, "jmp __ddc_L%s_%d", backend->label_prefix, not_taken);
-		}
+		/* Edges out of a branch never carry phi copies: they were split. */
+		int next = block_index + 1 < backend->layout.count ? backend->layout.data[block_index + 1] : IR_NONE;
+		int condition = emit_branch_test(backend, id);
+		emit_branch_jumps(backend, condition, inst->target0, inst->target1, next);
 		return;
 	}
 	case IR_RETURN:
@@ -2615,7 +3222,8 @@ static void emit_instruction(Backend* backend, int id, int block_index)
 				}
 			}
 		}
-		line(backend, "jmp __ddc_epi_%s", backend->label_prefix);
+		/* The epilogue comes straight after the last block. */
+		if (block_index + 1 < backend->layout.count) line(backend, "jmp __ddc_epi_%s", backend->label_prefix);
 		return;
 	}
 	case IR_UNREACHABLE: line(backend, "int 3"); return;
@@ -2793,12 +3401,12 @@ static void build_layout(Backend* backend)
 	intvec_init(&backend->order);
 	backend->block_start = (int*)xcalloc((size_t)(function->block_count > 0 ? function->block_count : 1), sizeof(int));
 	backend->block_end = (int*)xcalloc((size_t)(function->block_count > 0 ? function->block_count : 1), sizeof(int));
+	ir_layout(function, &backend->layout);
 
-	for (index = 0; index < function->rpo.count; index += 1)
+	for (index = 0; index < backend->layout.count; index += 1)
 	{
-		int block = function->rpo.data[index];
+		int block = backend->layout.data[index];
 		int cursor;
-		intvec_push(&backend->layout, block);
 		backend->block_start[block] = backend->order.count;
 		for (cursor = 0; cursor < function->blocks[block].instructions.count; cursor += 1)
 		{
@@ -2938,7 +3546,9 @@ typedef struct
 	int epilogue;
 } DirectLabels;
 
-static void direct_jump(Backend* backend, DirectLabels* labels, int target)
+/* A jump, conditional unless `condition` is negative, to a block or to the
+   epilogue, patched once every target's offset is known. */
+static void direct_jump(Backend* backend, DirectLabels* labels, int condition, int target)
 {
 	if (target < 0 || target > labels->epilogue)
 	{
@@ -2950,27 +3560,35 @@ static void direct_jump(Backend* backend, DirectLabels* labels, int target)
 		labels->capacity = labels->capacity == 0 ? 16 : labels->capacity * 2;
 		labels->fixups = (DirectFixup*)xrealloc(labels->fixups, (size_t)labels->capacity * sizeof(DirectFixup));
 	}
-	xe_jump(&backend->encoder, 0);
+	if (condition < 0) xe_jump(&backend->encoder, 0);
+	else xe_jump_condition(&backend->encoder, condition, 0);
 	labels->fixups[labels->count].offset = backend->encoder.bytes->count - 4;
 	labels->fixups[labels->count].target = target;
 	labels->count += 1;
 }
 
-static int direct_condition(IrOp op)
+/* Goes to `taken` when `condition` holds and to `not_taken` otherwise, falling
+   through to whichever is laid out next. */
+static void direct_branch_jumps(Backend* backend, DirectLabels* labels, int condition, int taken, int not_taken,
+                                int next)
 {
-	switch (op)
+	if (taken == not_taken)
 	{
-	case IR_EQ: return XE_EQUAL;
-	case IR_NE: return XE_NOT_EQUAL;
-	case IR_SLT: return XE_LESS;
-	case IR_SLE: return XE_LESS_EQUAL;
-	case IR_ULT: return XE_BELOW;
-	case IR_ULE: return XE_BELOW_EQUAL;
-	default: return -1;
+		if (taken != next) direct_jump(backend, labels, -1, taken);
+	}
+	else if (taken == next)
+	{
+		direct_jump(backend, labels, condition ^ 1, not_taken);
+	}
+	else
+	{
+		direct_jump(backend, labels, condition, taken);
+		if (not_taken != next) direct_jump(backend, labels, -1, not_taken);
 	}
 }
 
-static void direct_instruction(Backend* backend, DirectLabels* labels, int id)
+/* `next` is the block laid out after this instruction's, or the epilogue. */
+static void direct_instruction(Backend* backend, DirectLabels* labels, int id, int next)
 {
 	IrFunc* function = backend->func;
 	IrInst* inst = &function->insts[id];
@@ -2980,7 +3598,12 @@ static void direct_instruction(Backend* backend, DirectLabels* labels, int id)
 	int destination = define_target(backend, id, is_float ? SCRATCH_XMM0 : SCRATCH_INT0);
 	int left;
 	int right;
-	if (backend->omitted[id] || backend->folded[id]) return;
+	if (backend->omitted[id] || backend->folded[id] || backend->remat[id]) return;
+	if (inst->op == IR_OR && backend->rotation[id] != IR_NONE)
+	{
+		emit_rotate(backend, id);
+		return;
+	}
 	if (inst->op == IR_ADD && backend->addresses[id].selected)
 	{
 		xe_lea(encoder, destination, direct_address(backend, id));
@@ -3012,16 +3635,7 @@ static void direct_instruction(Backend* backend, DirectLabels* labels, int id)
 	case IR_SELECT: emit_select(backend, id); return;
 	case IR_CONST: xe_immediate(encoder, size < 4 ? 4 : size, destination, (unsigned long long)inst->imm); break;
 	case IR_GLOBAL_ADDR:
-	{
-		unsigned int offset;
-		xe_lea(encoder, destination, encoded_memory(-2, -1, 1, (int)inst->imm));
-		offset = (unsigned int)encoder->bytes->count - 4;
-		object_relocation(backend, COFF_TEXT, offset, coff_symbol(backend->object, inst->symbol), COFF_REL32);
-		break;
-	}
-	case IR_FRAME_ADDR:
-		xe_lea(encoder, destination, encoded_memory(R_RBP, -1, 1, backend->slot_offset[(int)inst->imm]));
-		break;
+	case IR_FRAME_ADDR: emit_address_of(backend, id, destination); break;
 	case IR_ADD:
 	case IR_SUB:
 	case IR_AND:
@@ -3034,10 +3648,15 @@ static void direct_instruction(Backend* backend, DirectLabels* labels, int id)
 		                : inst->op == IR_AND ? XE_AND
 		                : inst->op == IR_OR  ? XE_OR
 		                                     : XE_XOR;
-		int immediate = backend->folded[inst->arg1];
+		/* A commutative operation's constant moves right, to be an immediate. */
+		int swap = ir_is_commutative((IrOp)inst->op) && is_immediate(backend, inst->arg0) &&
+		           !is_immediate(backend, inst->arg1);
+		int first = swap ? inst->arg1 : inst->arg0;
+		int second = swap ? inst->arg0 : inst->arg1;
+		int immediate = is_immediate(backend, second);
 		if (size < 4) size = 4;
-		left = operand(backend, inst->arg0, SCRATCH_INT0);
-		right = immediate ? SCRATCH_INT1 : operand(backend, inst->arg1, SCRATCH_INT1);
+		left = operand(backend, first, SCRATCH_INT0);
+		right = immediate ? SCRATCH_INT1 : operand(backend, second, SCRATCH_INT1);
 		if (!immediate && right == destination && left != right)
 		{
 			if (ir_is_commutative((IrOp)inst->op))
@@ -3056,13 +3675,13 @@ static void direct_instruction(Backend* backend, DirectLabels* labels, int id)
 		{
 			if (immediate)
 			{
-				xe_immediate(encoder, size, right, (unsigned long long)function->insts[inst->arg1].imm);
+				xe_immediate(encoder, size, right, (unsigned long long)function->insts[second].imm);
 			}
 			xe_multiply(encoder, size, destination, right);
 		}
 		else if (immediate)
 		{
-			xe_alu_immediate(encoder, operation, size, destination, (int)function->insts[inst->arg1].imm);
+			xe_alu_immediate(encoder, operation, size, destination, (int)function->insts[second].imm);
 		}
 		else
 		{
@@ -3084,7 +3703,7 @@ static void direct_instruction(Backend* backend, DirectLabels* labels, int id)
 	case IR_ULE:
 		size = value_size(function, inst->arg0);
 		left = operand(backend, inst->arg0, SCRATCH_INT0);
-		if (backend->folded[inst->arg1])
+		if (is_immediate(backend, inst->arg1))
 		{
 			xe_alu_immediate(encoder, XE_CMP, size, left, (int)function->insts[inst->arg1].imm);
 		}
@@ -3093,7 +3712,7 @@ static void direct_instruction(Backend* backend, DirectLabels* labels, int id)
 			right = operand(backend, inst->arg1, SCRATCH_INT1);
 			xe_alu(encoder, XE_CMP, size, left, right);
 		}
-		xe_set_condition(encoder, direct_condition((IrOp)inst->op), destination);
+		xe_set_condition(encoder, compare_condition((IrOp)inst->op), destination);
 		xe_extend(encoder, 0, 1, 4, destination, destination);
 		break;
 	case IR_SHL:
@@ -3140,21 +3759,23 @@ static void direct_instruction(Backend* backend, DirectLabels* labels, int id)
 	case IR_MEMSET: emit_memory_operation(backend, id); return;
 	case IR_JUMP:
 		emit_phi_copies(backend, inst->block, inst->target0);
-		direct_jump(backend, labels, inst->target0);
+		if (inst->target0 == next) return;
+		if (repeats_test(backend, inst->block, inst->target0))
+		{
+			IrBlock* header = &function->blocks[inst->target0];
+			int branch = header->instructions.data[header->instructions.count - 1];
+			int condition = emit_branch_test(backend, branch);
+			direct_branch_jumps(backend, labels, condition, function->insts[branch].target0,
+			                    function->insts[branch].target1, next);
+			return;
+		}
+		direct_jump(backend, labels, -1, inst->target0);
 		return;
 	case IR_BRANCH:
 	{
-		size_t not_taken;
-		left = operand(backend, inst->arg0, SCRATCH_INT0);
-		xe_alu_immediate(encoder, XE_CMP, value_size(function, inst->arg0), left, 0);
-		xe_jump_condition(encoder, XE_EQUAL, 0);
-		not_taken = encoder->bytes->count - 4;
-		/* Copies belong to the selected edge, never to both successors. */
-		emit_phi_copies(backend, inst->block, inst->target0);
-		direct_jump(backend, labels, inst->target0);
-		xe_patch_rel32(encoder, not_taken, encoder->bytes->count);
-		emit_phi_copies(backend, inst->block, inst->target1);
-		direct_jump(backend, labels, inst->target1);
+		/* Edges out of a branch never carry phi copies: they were split. */
+		int condition = emit_branch_test(backend, id);
+		direct_branch_jumps(backend, labels, condition, inst->target0, inst->target1, next);
 		return;
 	}
 	case IR_RETURN:
@@ -3166,7 +3787,7 @@ static void direct_instruction(Backend* backend, DirectLabels* labels, int id)
 			emit_move(backend, loc_reg(floating_result ? R_XMM0 : R_RAX), loc_reg(left), size < 4 ? 4 : size,
 			          floating_result);
 		}
-		direct_jump(backend, labels, labels->epilogue);
+		if (next != labels->epilogue) direct_jump(backend, labels, -1, labels->epilogue);
 		return;
 	case IR_UNREACHABLE: xe_trap(encoder); return;
 	default:
@@ -3175,6 +3796,29 @@ static void direct_instruction(Backend* backend, DirectLabels* labels, int id)
 		return;
 	}
 	finish_define(backend, id, destination);
+}
+
+/* Pads the code to a 16-byte boundary with the multi-byte NOPs that decode as
+   single instructions. */
+static void direct_align_code(StrBuf* text)
+{
+	static const char* const nops[10] = {"",
+	                                     "\x90",
+	                                     "\x66\x90",
+	                                     "\x0f\x1f\x00",
+	                                     "\x0f\x1f\x40\x00",
+	                                     "\x0f\x1f\x44\x00\x00",
+	                                     "\x66\x0f\x1f\x44\x00\x00",
+	                                     "\x0f\x1f\x80\x00\x00\x00\x00",
+	                                     "\x0f\x1f\x84\x00\x00\x00\x00\x00",
+	                                     "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00"};
+	size_t padding = (16 - text->count % 16) % 16;
+	while (padding > 0)
+	{
+		size_t chunk = padding > 9 ? 9 : padding;
+		sb_addn(text, nops[chunk], chunk);
+		padding -= chunk;
+	}
 }
 
 static void direct_function(Backend* backend)
@@ -3261,11 +3905,13 @@ static void direct_function(Backend* backend)
 	for (index = 0; index < backend->layout.count; index += 1)
 	{
 		int block = backend->layout.data[index];
+		int next = index + 1 < backend->layout.count ? backend->layout.data[index + 1] : labels.epilogue;
 		int cursor;
+		if (backend->loop_head[block]) direct_align_code(text);
 		labels.offsets[block] = text->count;
 		for (cursor = 0; cursor < function->blocks[block].instructions.count; cursor += 1)
 		{
-			direct_instruction(backend, &labels, function->blocks[block].instructions.data[cursor]);
+			direct_instruction(backend, &labels, function->blocks[block].instructions.data[cursor], next);
 		}
 	}
 	labels.offsets[labels.epilogue] = text->count;
@@ -3359,9 +4005,17 @@ static void generate_function(Backend* backend, IrFunc* function)
 	backend->spill_of = (int*)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), sizeof(int));
 	backend->folded = (unsigned char*)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), 1);
 	backend->omitted = (unsigned char*)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), 1);
+	backend->remat = (unsigned char*)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1), 1);
 	backend->addresses = (Address*)xcalloc((size_t)(function->inst_count > 0 ? function->inst_count : 1),
 	                                       sizeof(Address));
-	for (index = 0; index < function->inst_count; index += 1) backend->reg_of[index] = -1;
+	backend->fused_compare = (int*)xmalloc(sizeof(int) * (size_t)(function->inst_count > 0 ? function->inst_count : 1));
+	backend->rotation = (int*)xmalloc(sizeof(int) * (size_t)(function->inst_count > 0 ? function->inst_count : 1));
+	for (index = 0; index < function->inst_count; index += 1)
+	{
+		backend->reg_of[index] = -1;
+		backend->fused_compare[index] = IR_NONE;
+		backend->rotation[index] = IR_NONE;
+	}
 	backend->clobbers = (IntVec*)xcalloc(R_COUNT, sizeof(IntVec));
 	for (index = 0; index < R_COUNT; index += 1) intvec_init(&backend->clobbers[index]);
 	memset(backend->used_reg, 0, sizeof(backend->used_reg));
@@ -3372,6 +4026,7 @@ static void generate_function(Backend* backend, IrFunc* function)
 	mark_folded_constants(backend);
 	collect_clobbers(backend);
 	allocate_registers(backend);
+	mark_loop_heads(backend);
 	if (!assign_frame(backend)) goto cleanup;
 
 	if (backend->object != NULL)
@@ -3397,6 +4052,7 @@ static void generate_function(Backend* backend, IrFunc* function)
 	{
 		int block = backend->layout.data[index];
 		int cursor;
+		if (backend->loop_head[block]) sb_add(backend->out, "ALIGN 16\n");
 		sb_addf(backend->out, "__ddc_L%s_%d:\n", backend->label_prefix, block);
 		for (cursor = 0; cursor < function->blocks[block].instructions.count; cursor += 1)
 		{
@@ -3413,7 +4069,12 @@ cleanup:
 	free(backend->spill_of);
 	free(backend->folded);
 	free(backend->omitted);
+	free(backend->remat);
 	free(backend->addresses);
+	free(backend->fused_compare);
+	free(backend->rotation);
+	free(backend->loop_head);
+	backend->loop_head = NULL;
 	free(backend->block_start);
 	free(backend->block_end);
 	free(backend->slot_offset);
@@ -3502,6 +4163,28 @@ static int symbol_is_defined(TranslationUnit* unit, const char* name)
 	return 0;
 }
 
+/* An object whose every byte is zero, which can live in _BSS: the image then
+   reserves it instead of carrying it, and the assembler is not handed one
+   DB per byte. */
+static int is_zero_object(Obj* object)
+{
+	int offset;
+	if (object->init_size <= 0 || object->relocations != NULL) return 0;
+	for (offset = 0; offset < object->init_size; offset += 1)
+	{
+		if (object->init_bytes[offset] != 0) return 0;
+	}
+	return 1;
+}
+
+static void emit_object_label(Backend* backend, Obj* object)
+{
+	int alignment = object->align > 0 ? object->align : object->type->align;
+	if (!object->is_static) sb_addf(backend->out, "PUBLIC %s\n", masm_symbol(object->name));
+	sb_addf(backend->out, "ALIGN %d\n", alignment > 16 ? 16 : alignment);
+	sb_addf(backend->out, "%s LABEL BYTE\n", masm_symbol(object->name));
+}
+
 static void emit_data(Backend* backend, TranslationUnit* unit)
 {
 	Obj* object;
@@ -3510,16 +4193,8 @@ static void emit_data(Backend* backend, TranslationUnit* unit)
 	{
 		Relocation* relocation;
 		int offset = 0;
-		if (object->kind != OBJ_GLOBAL || !object->is_definition) continue;
-		if (!object->is_static)
-		{
-			sb_addf(backend->out, "PUBLIC %s\n", masm_symbol(object->name));
-		}
-		{
-			int alignment = object->align > 0 ? object->align : object->type->align;
-			sb_addf(backend->out, "ALIGN %d\n", alignment > 16 ? 16 : alignment);
-		}
-		sb_addf(backend->out, "%s LABEL BYTE\n", masm_symbol(object->name));
+		if (object->kind != OBJ_GLOBAL || !object->is_definition || is_zero_object(object)) continue;
+		emit_object_label(backend, object);
 		while (offset < object->init_size)
 		{
 			int is_relocation = 0;
@@ -3649,6 +4324,18 @@ int x64_generate(IrModule* module, TranslationUnit* unit, Diagnostics* diagnosti
 		}
 	}
 	sb_add(out, "_DATA ENDS\n\n");
+	{
+		int any = 0;
+		for (object = unit->globals; object != NULL; object = object->next)
+		{
+			if (object->kind != OBJ_GLOBAL || !object->is_definition || !is_zero_object(object)) continue;
+			if (!any) sb_add(out, "_BSS SEGMENT\n");
+			any = 1;
+			emit_object_label(&backend, object);
+			sb_addf(out, "    DB %d DUP(?)\n", object->init_size);
+		}
+		if (any) sb_add(out, "_BSS ENDS\n\n");
+	}
 
 	sb_add(out, "_TEXT SEGMENT\n");
 	for (function = module->functions; function != NULL; function = function->next)

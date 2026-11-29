@@ -109,12 +109,14 @@ void source_file_add_line_map(SourceFile* file, int offset, int line, const char
 	long long previous_line;
 	int column;
 	char* copy;
+	size_t name_size;
 	if (name == NULL)
 	{
 		name = source_file_presumed_position(file, offset, &previous_line, &column);
 	}
-	copy = (char*)xmalloc(strlen(name) + 1);
-	strcpy(copy, name);
+	name_size = strlen(name) + 1;
+	copy = (char*)xmalloc(name_size);
+	memcpy(copy, name, name_size);
 	if (file->line_map_count == file->line_map_capacity)
 	{
 		file->line_map_capacity = file->line_map_capacity != 0 ? file->line_map_capacity * 2 : 8;
@@ -801,7 +803,7 @@ void diag_note(Diagnostics* diagnostics, const char* code, int offset, const cha
 /* Renders the offending source line with a caret under the primary column, and
    tildes across the remainder of the span. Zero-extent spans render exactly as
    they did before spans existed: a bare caret. */
-static void render_snippet(FILE* stream, const SourceFile* file, DiagSpan span, int line, int column)
+static void render_snippet(StrBuf* out, const SourceFile* file, DiagSpan span, int line, int column)
 {
 	int start;
 	int end;
@@ -812,25 +814,25 @@ static void render_snippet(FILE* stream, const SourceFile* file, DiagSpan span, 
 	start = file->line_starts.data[line - 1];
 	end = line < file->line_starts.count ? file->line_starts.data[line] : (int)file->length;
 	while (end > start && (file->text[end - 1] == '\n' || file->text[end - 1] == '\r')) end -= 1;
-	fprintf(stream, "  %.*s\n  ", end - start, file->text + start);
+	sb_addf(out, "  %.*s\n  ", end - start, file->text + start);
 	for (index = 1; index < column; index += 1)
 	{
-		fputc(file->text[start + index - 1] == '\t' ? '\t' : ' ', stream);
+		sb_addch(out, file->text[start + index - 1] == '\t' ? '\t' : ' ');
 	}
-	fputc('^', stream);
+	sb_addch(out, '^');
 	extent = span.end - span.start;
 	if (local_start + extent > end) extent = end - local_start;
-	for (index = 1; index < extent; index += 1) fputc('~', stream);
-	fputc('\n', stream);
+	for (index = 1; index < extent; index += 1) sb_addch(out, '~');
+	sb_addch(out, '\n');
 }
 
 /* A fix renders as a help line and one line per edit, each located like any
    other diagnostic position so a human can apply it by hand and a tool by
    offset. */
-static void render_fix_text(FILE* stream, Diagnostics* diagnostics, const DiagFix* fix)
+static void render_fix_text(StrBuf* out, Diagnostics* diagnostics, const DiagFix* fix)
 {
 	const DiagEdit* edit;
-	fprintf(stream, "  %s: %s\n", diag_severity_name(DIAG_HELP), fix->description);
+	sb_addf(out, "  %s: %s\n", diag_severity_name(DIAG_HELP), fix->description);
 	for (edit = fix->edits; edit != NULL; edit = edit->next)
 	{
 		const SourceFile* file = diag_resolve(diagnostics, edit->span.start);
@@ -838,23 +840,23 @@ static void render_fix_text(FILE* stream, Diagnostics* diagnostics, const DiagFi
 		int column = 0;
 		if (file == NULL) continue;
 		source_file_position(file, edit->span.start - file->base, &line, &column);
-		fprintf(stream, "    %s(%d,%d): ", file->name, line, column);
+		sb_addf(out, "    %s(%d,%d): ", file->name, line, column);
 		if (edit->span.end <= edit->span.start)
 		{
-			fprintf(stream, "insert \"%s\"\n", edit->replacement);
+			sb_addf(out, "insert \"%s\"\n", edit->replacement);
 		}
 		else if (edit->replacement[0] != '\0')
 		{
-			fprintf(stream, "replace with \"%s\"\n", edit->replacement);
+			sb_addf(out, "replace with \"%s\"\n", edit->replacement);
 		}
 		else
 		{
-			fputs("remove\n", stream);
+			sb_add(out, "remove\n");
 		}
 	}
 }
 
-static void render_text(FILE* stream, Diagnostics* diagnostics, Diagnostic* diagnostic, int nested)
+static void render_text(StrBuf* out, Diagnostics* diagnostics, Diagnostic* diagnostic, int nested)
 {
 	const SourceFile* file = diag_resolve(diagnostics, diagnostic->span.start);
 	const char* severity = diag_severity_name(diagnostic->severity);
@@ -866,23 +868,23 @@ static void render_text(FILE* stream, Diagnostics* diagnostics, Diagnostic* diag
 	int column = 0;
 	int located = file != NULL && diagnostic->span.start >= 0;
 
-	if (nested) fputs("  ", stream);
+	if (nested) sb_add(out, "  ");
 	if (located)
 	{
 		const char* name = source_file_presumed_position(file, diagnostic->span.start - file->base, &presumed_line,
 		                                                 &column);
-		fprintf(stream, "%s(%lld,%d): %s: ", name, presumed_line, column, severity);
+		sb_addf(out, "%s(%lld,%d): %s: ", name, presumed_line, column, severity);
 	}
 	else
 	{
-		fprintf(stream, "ddc: %s: ", severity);
+		sb_addf(out, "ddc: %s: ", severity);
 	}
-	fputs(diagnostic->message, stream);
-	fputc('\n', stream);
+	sb_add(out, diagnostic->message);
+	sb_addch(out, '\n');
 	if (located && !nested)
 	{
 		source_file_position(file, diagnostic->span.start - file->base, &line, &column);
-		render_snippet(stream, file, diagnostic->span, line, column);
+		render_snippet(out, file, diagnostic->span, line, column);
 	}
 
 	for (label = diagnostic->labels; label != NULL; label = label->next)
@@ -892,26 +894,26 @@ static void render_text(FILE* stream, Diagnostics* diagnostics, Diagnostic* diag
 		{
 			const char* name = source_file_presumed_position(label_file, label->span.start - label_file->base,
 			                                                 &presumed_line, &column);
-			fprintf(stream, "  %s(%lld,%d): %s\n", name, presumed_line, column, label->message);
+			sb_addf(out, "  %s(%lld,%d): %s\n", name, presumed_line, column, label->message);
 		}
 		else
 		{
-			fprintf(stream, "  %s\n", label->message);
+			sb_addf(out, "  %s\n", label->message);
 		}
 	}
 	for (note = diagnostic->notes; note != NULL; note = note->next)
 	{
-		render_text(stream, diagnostics, note, 1);
+		render_text(out, diagnostics, note, 1);
 	}
 	for (fix = diagnostic->fixes; fix != NULL; fix = fix->next)
 	{
-		render_fix_text(stream, diagnostics, fix);
+		render_fix_text(out, diagnostics, fix);
 	}
 }
 
-static void render_json_string(FILE* stream, const char* text)
+static void render_json_string(StrBuf* out, const char* text)
 {
-	fputc('"', stream);
+	sb_addch(out, '"');
 	if (text != NULL)
 	{
 		for (; *text != '\0'; text += 1)
@@ -919,32 +921,32 @@ static void render_json_string(FILE* stream, const char* text)
 			unsigned char c = (unsigned char)*text;
 			switch (c)
 			{
-			case '"': fputs("\\\"", stream); break;
-			case '\\': fputs("\\\\", stream); break;
-			case '\n': fputs("\\n", stream); break;
-			case '\r': fputs("\\r", stream); break;
-			case '\t': fputs("\\t", stream); break;
-			case '\b': fputs("\\b", stream); break;
-			case '\f': fputs("\\f", stream); break;
+			case '"': sb_add(out, "\\\""); break;
+			case '\\': sb_add(out, "\\\\"); break;
+			case '\n': sb_add(out, "\\n"); break;
+			case '\r': sb_add(out, "\\r"); break;
+			case '\t': sb_add(out, "\\t"); break;
+			case '\b': sb_add(out, "\\b"); break;
+			case '\f': sb_add(out, "\\f"); break;
 			default:
 				if (c < 0x20)
 				{
-					fprintf(stream, "\\u%04x", (unsigned int)c);
+					sb_addf(out, "\\u%04x", (unsigned int)c);
 				}
 				else
 				{
-					fputc((int)c, stream);
+					sb_addch(out, (char)c);
 				}
 				break;
 			}
 		}
 	}
-	fputc('"', stream);
+	sb_addch(out, '"');
 }
 
 /* Emits both line/column and byte offset so a consumer never has to recompute
    either. Omitted entirely when the diagnostic carries no location. */
-static void render_json_position(FILE* stream, const SourceFile* file, const char* key, int offset, int presumed)
+static void render_json_position(StrBuf* out, const SourceFile* file, const char* key, int offset, int presumed)
 {
 	int line = 0;
 	long long displayed_line;
@@ -955,123 +957,123 @@ static void render_json_position(FILE* stream, const SourceFile* file, const cha
 	{
 		source_file_presumed_position(file, offset - file->base, &displayed_line, &column);
 	}
-	fprintf(stream, "\"%s\":{\"line\":%lld,\"column\":%d,\"offset\":%d}", key, displayed_line, column,
+	sb_addf(out, "\"%s\":{\"line\":%lld,\"column\":%d,\"offset\":%d}", key, displayed_line, column,
 	        offset - file->base);
 }
 
-static void render_json_span(FILE* stream, Diagnostics* diagnostics, DiagSpan span, const char* message)
+static void render_json_span(StrBuf* out, Diagnostics* diagnostics, DiagSpan span, const char* message)
 {
 	int end = span.end > span.start ? span.end : span.start;
 	const SourceFile* file = diag_resolve(diagnostics, span.start);
-	fputc('{', stream);
+	sb_addch(out, '{');
 	if (file != NULL && span.start >= 0)
 	{
 		long long line;
 		int column;
 		const char* name = source_file_presumed_position(file, span.start - file->base, &line, &column);
-		fputs("\"file\":", stream);
-		render_json_string(stream, name);
+		sb_add(out, "\"file\":");
+		render_json_string(out, name);
 		if (file->line_map_count > 0)
 		{
-			fputs(",\"physicalFile\":", stream);
-			render_json_string(stream, file->name);
+			sb_add(out, ",\"physicalFile\":");
+			render_json_string(out, file->name);
 		}
-		fputc(',', stream);
-		render_json_position(stream, file, "start", span.start, 1);
-		fputc(',', stream);
-		render_json_position(stream, file, "end", end, 1);
-		fputc(',', stream);
+		sb_addch(out, ',');
+		render_json_position(out, file, "start", span.start, 1);
+		sb_addch(out, ',');
+		render_json_position(out, file, "end", end, 1);
+		sb_addch(out, ',');
 	}
-	fputs("\"message\":", stream);
-	render_json_string(stream, message);
-	fputc('}', stream);
+	sb_add(out, "\"message\":");
+	render_json_string(out, message);
+	sb_addch(out, '}');
 }
 
-static void render_json_edit(FILE* stream, Diagnostics* diagnostics, const DiagEdit* edit)
+static void render_json_edit(StrBuf* out, Diagnostics* diagnostics, const DiagEdit* edit)
 {
 	int end = edit->span.end > edit->span.start ? edit->span.end : edit->span.start;
 	const SourceFile* file = diag_resolve(diagnostics, edit->span.start);
-	fputc('{', stream);
+	sb_addch(out, '{');
 	if (file != NULL)
 	{
-		fputs("\"file\":", stream);
-		render_json_string(stream, file->name);
-		fputc(',', stream);
-		render_json_position(stream, file, "start", edit->span.start, 0);
-		fputc(',', stream);
-		render_json_position(stream, file, "end", end, 0);
-		fputc(',', stream);
+		sb_add(out, "\"file\":");
+		render_json_string(out, file->name);
+		sb_addch(out, ',');
+		render_json_position(out, file, "start", edit->span.start, 0);
+		sb_addch(out, ',');
+		render_json_position(out, file, "end", end, 0);
+		sb_addch(out, ',');
 	}
-	fputs("\"replacement\":", stream);
-	render_json_string(stream, edit->replacement);
-	fputc('}', stream);
+	sb_add(out, "\"replacement\":");
+	render_json_string(out, edit->replacement);
+	sb_addch(out, '}');
 }
 
-static void render_json_fix(FILE* stream, Diagnostics* diagnostics, const DiagFix* fix)
+static void render_json_fix(StrBuf* out, Diagnostics* diagnostics, const DiagFix* fix)
 {
 	const DiagEdit* edit;
 	int first = 1;
-	fputs("{\"description\":", stream);
-	render_json_string(stream, fix->description);
-	fputs(",\"edits\":[", stream);
+	sb_add(out, "{\"description\":");
+	render_json_string(out, fix->description);
+	sb_add(out, ",\"edits\":[");
 	for (edit = fix->edits; edit != NULL; edit = edit->next)
 	{
-		if (!first) fputc(',', stream);
+		if (!first) sb_addch(out, ',');
 		first = 0;
-		render_json_edit(stream, diagnostics, edit);
+		render_json_edit(out, diagnostics, edit);
 	}
-	fputs("]}", stream);
+	sb_add(out, "]}");
 }
 
-static void render_json(FILE* stream, Diagnostics* diagnostics, Diagnostic* diagnostic)
+static void render_json(StrBuf* out, Diagnostics* diagnostics, Diagnostic* diagnostic)
 {
 	DiagLabel* label;
 	Diagnostic* note;
 	DiagFix* fix;
 	int first;
 
-	fputs("{\"code\":", stream);
-	render_json_string(stream, diagnostic->code);
-	fputs(",\"severity\":", stream);
-	render_json_string(stream, diag_severity_name(diagnostic->severity));
-	fputs(",\"group\":", stream);
+	sb_add(out, "{\"code\":");
+	render_json_string(out, diagnostic->code);
+	sb_add(out, ",\"severity\":");
+	render_json_string(out, diag_severity_name(diagnostic->severity));
+	sb_add(out, ",\"group\":");
 	if (diagnostic->group != NULL)
 	{
-		render_json_string(stream, diagnostic->group);
+		render_json_string(out, diagnostic->group);
 	}
 	else
 	{
-		fputs("null", stream);
+		sb_add(out, "null");
 	}
 
-	fputs(",\"primary\":", stream);
-	render_json_span(stream, diagnostics, diagnostic->span, diagnostic->message);
+	sb_add(out, ",\"primary\":");
+	render_json_span(out, diagnostics, diagnostic->span, diagnostic->message);
 
-	fputs(",\"labels\":[", stream);
+	sb_add(out, ",\"labels\":[");
 	first = 1;
 	for (label = diagnostic->labels; label != NULL; label = label->next)
 	{
-		if (!first) fputc(',', stream);
+		if (!first) sb_addch(out, ',');
 		first = 0;
-		render_json_span(stream, diagnostics, label->span, label->message);
+		render_json_span(out, diagnostics, label->span, label->message);
 	}
-	fputs("],\"notes\":[", stream);
+	sb_add(out, "],\"notes\":[");
 	first = 1;
 	for (note = diagnostic->notes; note != NULL; note = note->next)
 	{
-		if (!first) fputc(',', stream);
+		if (!first) sb_addch(out, ',');
 		first = 0;
-		render_json_span(stream, diagnostics, note->span, note->message);
+		render_json_span(out, diagnostics, note->span, note->message);
 	}
-	fputs("],\"fixes\":[", stream);
+	sb_add(out, "],\"fixes\":[");
 	first = 1;
 	for (fix = diagnostic->fixes; fix != NULL; fix = fix->next)
 	{
-		if (!first) fputc(',', stream);
+		if (!first) sb_addch(out, ',');
 		first = 0;
-		render_json_fix(stream, diagnostics, fix);
+		render_json_fix(out, diagnostics, fix);
 	}
-	fputs("]}\n", stream);
+	sb_add(out, "]}\n");
 }
 
 /* Located diagnostics sort by byte offset; unlocated ones sort last. Emission
@@ -1087,7 +1089,7 @@ static int compare_diagnostics(const void* left, const void* right)
 	return 0;
 }
 
-void diag_flush(Diagnostics* diagnostics, FILE* stream)
+void diag_render(Diagnostics* diagnostics, DiagFormat format, StrBuf* out)
 {
 	Diagnostic** ordered;
 	Diagnostic* diagnostic;
@@ -1103,16 +1105,26 @@ void diag_flush(Diagnostics* diagnostics, FILE* stream)
 	qsort(ordered, (size_t)diagnostics->count, sizeof(Diagnostic*), compare_diagnostics);
 	for (index = 0; index < diagnostics->count; index += 1)
 	{
-		if (diagnostics->format == DIAG_FORMAT_JSON)
+		if (format == DIAG_FORMAT_JSON)
 		{
-			render_json(stream, diagnostics, ordered[index]);
+			render_json(out, diagnostics, ordered[index]);
 		}
 		else
 		{
-			render_text(stream, diagnostics, ordered[index], 0);
+			render_text(out, diagnostics, ordered[index], 0);
 		}
 	}
 	free(ordered);
+}
+
+void diag_flush(Diagnostics* diagnostics, FILE* stream)
+{
+	StrBuf rendered;
+	if (diagnostics->count == 0) return;
+	sb_init(&rendered);
+	diag_render(diagnostics, diagnostics->format, &rendered);
+	if (rendered.count > 0) fwrite(rendered.data, 1, rendered.count, stream);
+	sb_free(&rendered);
 	fflush(stream);
 	clear_diagnostics(diagnostics);
 }

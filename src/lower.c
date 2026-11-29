@@ -8,6 +8,7 @@
    work with from the very first instruction. */
 #include "lower.h"
 #include "parse.h"
+#include "target.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,29 +87,32 @@ static IrType ir_type_of(Type* type)
 	case TY_BOOL:
 	case TY_CHAR:
 	case TY_SCHAR:
-	case TY_UCHAR: return IRT_I8;
+	case TY_UCHAR:
 	case TY_SHORT:
-	case TY_USHORT: return IRT_I16;
+	case TY_USHORT:
 	case TY_ENUM:
-		/* A C23 fixed underlying type can make an enumeration wider or
-		   narrower than int, so map by size rather than by kind. */
-		if (type->size == 1) return IRT_I8;
-		if (type->size == 2) return IRT_I16;
-		if (type->size == 8) return IRT_I64;
-		return IRT_I32;
 	case TY_INT:
 	case TY_UINT:
 	case TY_LONG:
-	case TY_ULONG: return IRT_I32;
+	case TY_ULONG:
 	case TY_LLONG:
 	case TY_ULLONG:
-	case TY_PTR: return IRT_I64;
+		/* By size, since the data model decides how wide int and long are and
+		   a C23 fixed underlying type can make an enumeration any width. */
+		return ir_integer_type(type->size);
 	case TY_FLOAT: return IRT_F32;
 	case TY_DOUBLE: return IRT_F64;
+	case TY_PTR:
 	case TY_ARRAY:
-	case TY_FUNC: return IRT_I64;
+	case TY_FUNC: return ir_pointer_type();
 	default: return IRT_VOID;
 	}
+}
+
+/* The type of C's int, which comparisons and truth values produce. */
+static IrType int_ir(void)
+{
+	return ir_type_of(type_int());
 }
 
 static int type_needs_memory(Type* type)
@@ -556,7 +560,7 @@ static int lower_address(Lower* lower, Node* node)
 				diag_error(lower->diagnostics, "ddc.internal.address-of-register-local", node->offset,
 				           "internal: address of register-allocated local '%s'",
 				           object->name != NULL ? object->name : "?");
-				return emit_const(lower, IRT_I64, 0);
+				return emit_const(lower, ir_pointer_type(), 0);
 			}
 			return ir_emit_frame_addr(lower->func, open_block(lower), slot);
 		}
@@ -569,12 +573,12 @@ static int lower_address(Lower* lower, Node* node)
 		int offset;
 		if (lower->current_block == IR_NONE) return IR_NONE;
 		if (node->member == NULL || node->member->offset == 0) return base;
-		offset = emit_const(lower, IRT_I64, node->member->offset);
-		return emit(lower, IR_ADD, IRT_I64, base, offset, IR_NONE);
+		offset = emit_const(lower, ir_pointer_type(), node->member->offset);
+		return emit(lower, IR_ADD, ir_pointer_type(), base, offset, IR_NONE);
 	}
 	default:
 		diag_error(lower->diagnostics, "ddc.type.not-addressable", node->offset, "expression is not addressable");
-		return emit_const(lower, IRT_I64, 0);
+		return emit_const(lower, ir_pointer_type(), 0);
 	}
 }
 
@@ -667,7 +671,7 @@ static int lower_comparison(Lower* lower, Node* node)
 		default: op = is_unsigned ? IR_ULE : IR_SLE; break;
 		}
 	}
-	return emit(lower, op, IRT_I32, left, right, IR_NONE);
+	return emit(lower, op, int_ir(), left, right, IR_NONE);
 }
 
 /* Lowers a value that participates in control flow into a 0/1 integer. */
@@ -685,10 +689,10 @@ static int lower_truth(Lower* lower, Node* node)
 	if (ir_type_is_float(type))
 	{
 		zero = emit_fconst(lower, type, 0.0);
-		return emit(lower, IR_FNE, IRT_I32, value, zero, IR_NONE);
+		return emit(lower, IR_FNE, int_ir(), value, zero, IR_NONE);
 	}
 	zero = emit_const(lower, type, 0);
-	return emit(lower, IR_NE, IRT_I32, value, zero, IR_NONE);
+	return emit(lower, IR_NE, int_ir(), value, zero, IR_NONE);
 }
 
 static int lower_logical(Lower* lower, Node* node)
@@ -704,7 +708,7 @@ static int lower_logical(Lower* lower, Node* node)
 	int pairs[4];
 
 	if (lower->current_block == IR_NONE) return IR_NONE;
-	short_circuit = emit_const(lower, IRT_I32, is_and ? 0 : 1);
+	short_circuit = emit_const(lower, int_ir(), is_and ? 0 : 1);
 	left_block = lower->current_block;
 	if (is_and)
 	{
@@ -727,7 +731,7 @@ static int lower_logical(Lower* lower, Node* node)
 	pairs[1] = short_circuit;
 	pairs[2] = right_exit;
 	pairs[3] = right_value;
-	return ir_emit_phi(lower->func, join, IRT_I32, pairs, 2);
+	return ir_emit_phi(lower->func, join, int_ir(), pairs, 2);
 }
 
 static int lower_conditional(Lower* lower, Node* node)
@@ -835,7 +839,7 @@ static int lower_call(Lower* lower, Node* node)
 		{
 			diag_error(lower->diagnostics, "ddc.limit.aggregate-argument", argument->offset,
 			           "passing aggregates by value is not supported yet");
-			intvec_push(&arguments, emit_const(lower, IRT_I64, 0));
+			intvec_push(&arguments, emit_const(lower, ir_pointer_type(), 0));
 			continue;
 		}
 		intvec_push(&arguments, lower_expression(lower, argument));
@@ -892,13 +896,13 @@ static int lower_compound_assign(Lower* lower, Node* node)
 	if (node->lhs->type != NULL && node->lhs->type->kind == TY_PTR)
 	{
 		int scale = node->lhs->type->base != NULL ? node->lhs->type->base->size : 1;
-		right = convert_value(lower, right, node->rhs->type, type_llong());
+		right = convert_value(lower, right, node->rhs->type, type_ptrdiff_t());
 		if (scale != 1)
 		{
-			int factor = emit_const(lower, IRT_I64, scale);
-			right = emit(lower, IR_MUL, IRT_I64, right, factor, IR_NONE);
+			int factor = emit_const(lower, ir_pointer_type(), scale);
+			right = emit(lower, IR_MUL, ir_pointer_type(), right, factor, IR_NONE);
 		}
-		result = emit(lower, node->op == ND_ADD ? IR_ADD : IR_SUB, IRT_I64, old_value, right, IR_NONE);
+		result = emit(lower, node->op == ND_ADD ? IR_ADD : IR_SUB, ir_pointer_type(), old_value, right, IR_NONE);
 	}
 	else if (value_type != NULL && type_is_float(value_type))
 	{
@@ -953,8 +957,8 @@ static int lower_post_increment(Lower* lower, Node* node)
 		/* The arithmetic happens in int and the result converts back, so a
 		   _Bool holds 1 after `b++` and toggles on `b--`. */
 		int widened = convert_value(lower, old_value, node->lhs->type, type_int());
-		delta = emit_const(lower, IRT_I32, 1);
-		updated = emit(lower, node->kind == ND_POSTINC ? IR_ADD : IR_SUB, IRT_I32, widened, delta, IR_NONE);
+		delta = emit_const(lower, int_ir(), 1);
+		updated = emit(lower, node->kind == ND_POSTINC ? IR_ADD : IR_SUB, int_ir(), widened, delta, IR_NONE);
 		updated = convert_value(lower, updated, type_int(), node->lhs->type);
 	}
 	else
@@ -973,15 +977,47 @@ static int lower_post_increment(Lower* lower, Node* node)
 	return old_value;
 }
 
+/* The position of a parameter among the function's parameters. */
+static int parameter_index(Lower* lower, Obj* parameter)
+{
+	Obj* local;
+	int index = 0;
+	for (local = lower->function_obj->locals; local != NULL && index < lower->func->param_count; local = local->next)
+	{
+		if (local->slot < 0) continue;
+		if (local == parameter) return index;
+		index += 1;
+	}
+	return -1;
+}
+
+/* A target without floating point at run time refuses a floating value where
+   one would be computed. The parser has already folded the floating constant
+   expressions that convert to an integer type. */
+static int refuse_floating(Lower* lower, Node* node)
+{
+	if (target_model()->has_floating || node->type == NULL || !type_is_float(node->type)) return 0;
+	diag_error(lower->diagnostics, "ddc.limit.floating-point", node->offset,
+	           "floating-point arithmetic at run time is not supported on this target");
+	return 1;
+}
+
 static int lower_expression(Lower* lower, Node* node)
 {
 	if (node == NULL || lower->current_block == IR_NONE) return IR_NONE;
+	if (refuse_floating(lower, node)) return emit_const(lower, int_ir(), 0);
 
 	switch (node->kind)
 	{
 	case ND_NUM: return emit_const(lower, ir_type_of(node->type), node->int_value);
 	case ND_FNUM: return emit_fconst(lower, ir_type_of(node->type), node->float_value);
 	case ND_VAR: return lower_load(lower, node);
+	case ND_ARGS_ADDR:
+	{
+		int id = emit(lower, IR_ARGS_ADDR, ir_pointer_type(), IR_NONE, IR_NONE, IR_NONE);
+		lower->func->insts[id].imm = parameter_index(lower, node->var);
+		return id;
+	}
 	case ND_UNREACHABLE:
 		/* Control must not arrive here. Terminating the block lets the
 		   optimiser treat everything after it as dead. */
@@ -1022,8 +1058,8 @@ static int lower_expression(Lower* lower, Node* node)
 	{
 		int value = lower_truth(lower, node->lhs);
 		if (lower->current_block == IR_NONE) return IR_NONE;
-		int zero = emit_const(lower, IRT_I32, 0);
-		return emit(lower, IR_EQ, IRT_I32, value, zero, IR_NONE);
+		int zero = emit_const(lower, int_ir(), 0);
+		return emit(lower, IR_EQ, int_ir(), value, zero, IR_NONE);
 	}
 	case ND_ADD:
 	case ND_SUB:
@@ -1076,7 +1112,7 @@ static int lower_expression(Lower* lower, Node* node)
 	default:
 		diag_error(lower->diagnostics, "ddc.internal.cannot-lower", node->offset, "internal: cannot lower '%s'",
 		           node_kind_name(node->kind));
-		return emit_const(lower, IRT_I32, 0);
+		return emit_const(lower, int_ir(), 0);
 	}
 }
 
@@ -1113,8 +1149,8 @@ static void lower_initializer(Lower* lower, Obj* object, InitElem* elements)
 		int address = base;
 		if (element->offset != 0)
 		{
-			int offset = emit_const(lower, IRT_I64, element->offset);
-			address = emit(lower, IR_ADD, IRT_I64, base, offset, IR_NONE);
+			int offset = emit_const(lower, ir_pointer_type(), element->offset);
+			address = emit(lower, IR_ADD, ir_pointer_type(), base, offset, IR_NONE);
 		}
 		if (element->raw != NULL)
 		{
@@ -1125,8 +1161,8 @@ static void lower_initializer(Lower* lower, Obj* object, InitElem* elements)
 				int value = emit_const(lower, IRT_I8, (long long)(signed char)element->raw[index]);
 				if (index != 0)
 				{
-					int offset = emit_const(lower, IRT_I64, index);
-					byte_address = emit(lower, IR_ADD, IRT_I64, address, offset, IR_NONE);
+					int offset = emit_const(lower, ir_pointer_type(), index);
+					byte_address = emit(lower, IR_ADD, ir_pointer_type(), address, offset, IR_NONE);
 				}
 				ir_emit_store(lower->func, open_block(lower), IRT_I8, byte_address, value, 0);
 			}
@@ -1185,7 +1221,7 @@ static void defer_initialize_scope(Lower* lower, FlowScope* scope)
 	if (lower->current_block == IR_NONE) return;
 	for (entry = scope->defers; entry != NULL; entry = entry->next)
 	{
-		int zero = emit_const(lower, IRT_I32, 0);
+		int zero = emit_const(lower, int_ir(), 0);
 		write_variable(lower, lower->function_obj->local_count + entry->index, open_block(lower), zero);
 	}
 }
@@ -1198,7 +1234,7 @@ static void defer_register(Lower* lower, Node* node)
 	{
 		if (entry->node == node)
 		{
-			int one = emit_const(lower, IRT_I32, 1);
+			int one = emit_const(lower, int_ir(), 1);
 			write_variable(lower, lower->function_obj->local_count + entry->index, open_block(lower), one);
 			return;
 		}
@@ -1230,7 +1266,7 @@ static void defer_run_down_to(Lower* lower, int target)
 			emit_branch(lower, active, body, next);
 			seal_block(lower, body);
 			lower->current_block = body;
-			zero = emit_const(lower, IRT_I32, 0);
+			zero = emit_const(lower, int_ir(), 0);
 			write_variable(lower, variable, body, zero);
 			lower->scope = scope;
 			lower->replay = ++lower->next_replay;
@@ -1375,7 +1411,7 @@ static void lower_switch(Lower* lower, Node* node)
 		target = case_dispatch_block(lower, entry);
 		next_test = new_block(lower, "switch.test");
 		constant = emit_const(lower, ir_type_of(node->cond->type), entry->int_value);
-		condition = emit(lower, IR_EQ, IRT_I32, value, constant, IR_NONE);
+		condition = emit(lower, IR_EQ, int_ir(), value, constant, IR_NONE);
 		emit_branch(lower, condition, target, next_test);
 		seal_block(lower, next_test);
 		lower->current_block = next_test;
@@ -1635,6 +1671,7 @@ static void lower_statement(Lower* lower, Node* node)
 static void lower_function(Lower* lower, IrModule* module, Obj* object)
 {
 	Type* type = object->type;
+	Param* param;
 	Obj* local;
 	int index;
 	int entry;
@@ -1645,6 +1682,31 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 	lower->func->is_variadic = type->is_variadic;
 	lower->func->is_static = object->is_static;
 	lower->func->source_offset = object->offset;
+	/* A structure or union has no way in or out of a function by value, so a
+	   definition that takes or returns one is refused as its calls are. */
+	if (type_needs_memory(type->base))
+	{
+		diag_error(lower->diagnostics, "ddc.limit.aggregate-return", object->offset,
+		           "returning aggregates by value is not supported yet");
+	}
+	for (param = type->params; param != NULL; param = param->next)
+	{
+		if (type_needs_memory(param->type))
+		{
+			diag_error(lower->diagnostics, "ddc.limit.aggregate-argument", param->offset,
+			           "passing aggregates by value is not supported yet");
+		}
+	}
+	if (!target_model()->has_floating)
+	{
+		int floating = type_is_float(type->base);
+		for (param = type->params; param != NULL; param = param->next) floating |= type_is_float(param->type);
+		if (floating)
+		{
+			diag_error(lower->diagnostics, "ddc.limit.floating-point", object->offset,
+			           "floating-point arithmetic at run time is not supported on this target");
+		}
+	}
 
 	parse_control_flow(object->body, lower->arena, &lower->flow);
 	lower->scope = NULL;
@@ -1664,7 +1726,7 @@ static void lower_function(Lower* lower, IrModule* module, Obj* object)
 	for (index = 0; index < slot_count; index += 1) lower->slot_of_local[index] = -1;
 	for (index = object->local_count; index < lower->var_count; index += 1)
 	{
-		lower->type_of_local[index] = IRT_I32;
+		lower->type_of_local[index] = int_ir();
 	}
 
 	for (local = object->locals; local != NULL; local = local->next)

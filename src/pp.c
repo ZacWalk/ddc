@@ -6,6 +6,8 @@
    expanded, so `#define X X + 1` terminates. */
 #include "pp.h"
 
+#include "target.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +62,7 @@ typedef struct
 	Arena* arena;
 	LangOptions options;
 	IncludePaths includes;
+	const PPFiles* files; /* NULL: the host file system */
 	Macro* macros;
 	SourceFile* primary;
 	OnceFile* once_files;
@@ -455,10 +458,12 @@ static void expand_sequence(Preprocessor* pp, Token* tokens, int count, TokenBuf
 	buf_free(&nested.pushback);
 }
 
-static int parameter_index(Macro* macro, const Token* token)
+/* The index of the parameter a token names, or -1. An object-like macro is
+   substituted without arguments, and none of its tokens names one. */
+static int parameter_index(Macro* macro, const TokenBuf* arguments, const Token* token)
 {
 	int index;
-	if (token->kind != T_IDENT || token->text == NULL) return -1;
+	if (arguments == NULL || token->kind != T_IDENT || token->text == NULL) return -1;
 	for (index = 0; index < macro->param_count; index += 1)
 	{
 		if (strcmp(macro->params[index], token->text) == 0) return index;
@@ -525,7 +530,7 @@ static void collect_arguments(Preprocessor* pp, Macro* macro, TokenBuf* argument
 static void substitute(Preprocessor* pp, Macro* macro, TokenBuf* arguments, int offset, TokenBuf* out)
 {
 	int index;
-	int variadic_slot = macro->is_variadic ? macro->param_count - 1 : -1;
+	int variadic_slot = arguments != NULL && macro->is_variadic ? macro->param_count - 1 : -1;
 	int variadic_present = variadic_slot >= 0 && arguments[variadic_slot].count > 0;
 
 	for (index = 0; index < macro->body_count; index += 1)
@@ -535,9 +540,10 @@ static void substitute(Preprocessor* pp, Macro* macro, TokenBuf* arguments, int 
 
 		if (token.kind == T_HASH && macro->is_function_like && index + 1 < macro->body_count)
 		{
-			param = parameter_index(macro, &macro->body[index + 1]);
+			param = parameter_index(macro, arguments, &macro->body[index + 1]);
 			if (param >= 0)
 			{
+				/* NOLINTNEXTLINE(clang-analyzer-core.NullDereference): a parameter is found only with arguments */
 				Token text = stringify(pp, arguments[param].data, arguments[param].count, offset);
 				text.has_space = token.has_space;
 				buf_push(out, text);
@@ -566,7 +572,7 @@ static void substitute(Preprocessor* pp, Macro* macro, TokenBuf* arguments, int 
 				int inner;
 				for (inner = index + 2; inner < cursor; inner += 1)
 				{
-					int inner_param = parameter_index(macro, &macro->body[inner]);
+					int inner_param = parameter_index(macro, arguments, &macro->body[inner]);
 					if (inner_param >= 0)
 					{
 						int argument_index;
@@ -588,11 +594,12 @@ static void substitute(Preprocessor* pp, Macro* macro, TokenBuf* arguments, int 
 		{
 			TokenBuf pending;
 			int cursor = index;
-			int left_param = parameter_index(macro, &token);
+			int left_param = parameter_index(macro, arguments, &token);
 			buf_init(&pending);
 			if (left_param >= 0)
 			{
 				int argument_index;
+				/* NOLINTNEXTLINE(clang-analyzer-core.NullDereference): a parameter is found only with arguments */
 				for (argument_index = 0; argument_index < arguments[left_param].count; argument_index += 1)
 				{
 					buf_push(&pending, arguments[left_param].data[argument_index]);
@@ -607,11 +614,12 @@ static void substitute(Preprocessor* pp, Macro* macro, TokenBuf* arguments, int 
 			       cursor + 1 < macro->body_count)
 			{
 				Token right = macro->body[cursor + 1];
-				int right_param = parameter_index(macro, &right);
+				int right_param = parameter_index(macro, arguments, &right);
 				Token pasted;
 				if (right_param >= 0)
 				{
 					int argument_index;
+					/* NOLINTNEXTLINE(clang-analyzer-core.NullDereference): a parameter is found only with arguments */
 					if (arguments[right_param].count == 0)
 					{
 						cursor += 2;
@@ -653,12 +661,13 @@ static void substitute(Preprocessor* pp, Macro* macro, TokenBuf* arguments, int 
 			continue;
 		}
 
-		param = parameter_index(macro, &token);
+		param = parameter_index(macro, arguments, &token);
 		if (param >= 0)
 		{
 			TokenBuf expanded;
 			int argument_index;
 			buf_init(&expanded);
+			/* NOLINTNEXTLINE(clang-analyzer-core.NullDereference): a parameter is found only with arguments */
 			expand_sequence(pp, arguments[param].data, arguments[param].count, &expanded);
 			for (argument_index = 0; argument_index < expanded.count; argument_index += 1)
 			{
@@ -737,7 +746,11 @@ static int try_expand(Preprocessor* pp, Token token, TokenBuf* out)
 	const DiagExpansion* backtrace;
 	int index;
 
-	if (token.kind != T_IDENT || hidden(token.hide, token.text)) return 0;
+	/* Keywords exist only after preprocessing, so a macro may be named like
+	   one: #define bool int. */
+	if ((token.kind != T_IDENT && (token.kind < T_KW_AUTO || token.kind > T_KW_DEFER)) || token.text == NULL ||
+	    hidden(token.hide, token.text))
+		return 0;
 	macro = find_macro(pp, token.text);
 	if (macro == NULL) return 0;
 
@@ -1150,13 +1163,27 @@ static char* read_file_text(const char* path, size_t* length_out)
 	text = (char*)xmalloc((size_t)size + 1);
 	read = fread(text, 1, (size_t)size, handle);
 	fclose(handle);
+	/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound): fread reads at most size, and text holds size + 1 */
 	text[read] = '\0';
 	*length_out = read;
 	return text;
 }
 
-/* Joins a directory and a file name. Result is malloc'd. */
-static char* join_path(const char* directory, size_t directory_length, const char* name)
+static char* pp_read(Preprocessor* pp, const char* path, size_t* length_out)
+{
+	if (pp->files != NULL) return pp->files->read(pp->files->context, path, length_out);
+	return read_file_text(path, length_out);
+}
+
+static int pp_identity(Preprocessor* pp, const char* path, unsigned long long* device, unsigned long long* number)
+{
+	if (pp->files != NULL) return pp->files->identity(pp->files->context, path, device, number);
+	return read_file_identity(path, device, number);
+}
+
+/* Joins a directory and a file name. Result is malloc'd. Files supplied by a
+   caller are named with '/', whatever the host. */
+static char* join_path(const Preprocessor* pp, const char* directory, size_t directory_length, const char* name)
 {
 	size_t name_length = strlen(name);
 	char* result;
@@ -1166,8 +1193,9 @@ static char* join_path(const char* directory, size_t directory_length, const cha
 	if (directory_length > 0 && result[directory_length - 1] != '\\' && result[directory_length - 1] != '/')
 	{
 #ifdef _WIN32
-		result[directory_length] = '\\';
+		result[directory_length] = pp->files != NULL ? '/' : '\\';
 #else
+		(void)pp;
 		result[directory_length] = '/';
 #endif
 		directory_length += 1;
@@ -1213,7 +1241,7 @@ static void handle_pragma(Preprocessor* pp, int offset)
 		return;
 	}
 	file = diag_resolve(pp->diagnostics, offset);
-	if (file == NULL || !read_file_identity(file->name, &device, &number))
+	if (file == NULL || !pp_identity(pp, file->name, &device, &number))
 	{
 		diag_error(pp->diagnostics, "ddc.pp.file-identity", offset,
 		           "cannot determine physical file identity for #pragma once");
@@ -1408,6 +1436,7 @@ static char* include_name(Preprocessor* pp, int* is_system, int offset)
 	{
 		StrBuf buffer;
 		char* name;
+		size_t name_size;
 		sb_init(&buffer);
 		pp->input.pos += 1;
 		while (!raw_at_line_end(pp) && raw_peek(pp, 0)->kind != T_GT)
@@ -1420,8 +1449,9 @@ static char* include_name(Preprocessor* pp, int* is_system, int offset)
 			pp->input.pos += 1;
 		}
 		if (raw_peek(pp, 0)->kind == T_GT) pp->input.pos += 1;
-		name = (char*)xmalloc((buffer.data != NULL ? strlen(buffer.data) : 0) + 1);
-		strcpy(name, buffer.data != NULL ? buffer.data : "");
+		name_size = (buffer.data != NULL ? strlen(buffer.data) : 0) + 1;
+		name = (char*)xmalloc(name_size);
+		memcpy(name, buffer.data != NULL ? buffer.data : "", name_size);
 		sb_free(&buffer);
 		*is_system = 1;
 		return name;
@@ -1452,8 +1482,8 @@ static void handle_include(Preprocessor* pp, int offset, TokenBuf* out)
 		SourceFile* current = diag_resolve(pp->diagnostics, offset);
 		const char* base = current != NULL ? current->name : (pp->primary != NULL ? pp->primary->name : "");
 		directory_of(base, &directory_length);
-		path = join_path(base, directory_length, name);
-		text = read_file_text(path, &length);
+		path = join_path(pp, base, directory_length, name);
+		text = pp_read(pp, path, &length);
 		if (text == NULL)
 		{
 			free(path);
@@ -1462,8 +1492,8 @@ static void handle_include(Preprocessor* pp, int offset, TokenBuf* out)
 	}
 	for (index = 0; text == NULL && index < pp->includes.count; index += 1)
 	{
-		path = join_path(pp->includes.paths[index], strlen(pp->includes.paths[index]), name);
-		text = read_file_text(path, &length);
+		path = join_path(pp, pp->includes.paths[index], strlen(pp->includes.paths[index]), name);
+		text = pp_read(pp, path, &length);
 		if (text == NULL)
 		{
 			free(path);
@@ -1472,11 +1502,12 @@ static void handle_include(Preprocessor* pp, int offset, TokenBuf* out)
 	}
 	if (text == NULL)
 	{
-		text = read_file_text(name, &length);
+		text = pp_read(pp, name, &length);
 		if (text != NULL)
 		{
-			path = (char*)xmalloc(strlen(name) + 1);
-			strcpy(path, name);
+			size_t name_size = strlen(name) + 1;
+			path = (char*)xmalloc(name_size);
+			memcpy(path, name, name_size);
 		}
 	}
 	if (text == NULL)
@@ -1490,7 +1521,7 @@ static void handle_include(Preprocessor* pp, int offset, TokenBuf* out)
 	{
 		unsigned long long device;
 		unsigned long long number;
-		int known = read_file_identity(path, &device, &number);
+		int known = pp_identity(pp, path, &device, &number);
 		if (!known)
 		{
 			diag_error(pp->diagnostics, "ddc.pp.file-identity", offset,
@@ -1584,7 +1615,14 @@ static void handle_define(Preprocessor* pp, int offset)
 			pp->input.pos += 1;
 		}
 		if (!raw_at_line_end(pp) && raw_peek(pp, 0)->kind == T_RPAREN) pp->input.pos += 1;
-		macro->params = params;
+		/* The names live in the arena, as long as the macro does. */
+		if (count > 0)
+		{
+			const char** names = (const char**)arena_alloc(pp->arena, (size_t)count * sizeof(const char*));
+			memcpy((void*)names, (const void*)params, (size_t)count * sizeof(const char*));
+			macro->params = names;
+		}
+		free((void*)params);
 		macro->param_count = count;
 	}
 
@@ -1883,8 +1921,90 @@ static int run_tokens(Preprocessor* pp, Token* tokens, int count, TokenBuf* out)
 	return pp->diagnostics->error_count == 0;
 }
 
+/* Runs text the preprocessor itself supplies, the target's prelude or the -D
+   definitions, as though it were a file included before the source. */
+static void run_text(Preprocessor* pp, const char* name, const char* text, TokenBuf* out)
+{
+	size_t length = strlen(text);
+	char* copy = (char*)xmalloc(length + 1);
+	SourceFile* file = (SourceFile*)xcalloc(1, sizeof(SourceFile));
+	TokenStream tokens;
+	memcpy(copy, text, length + 1);
+	source_file_init(file, name, copy, length);
+	diag_add_owned_file(pp->diagnostics, file);
+	memset(&tokens, 0, sizeof(tokens));
+	lex_preprocessing_file(file, pp->diagnostics, pp->arena, &pp->options, &tokens);
+	run_tokens(pp, tokens.tokens, tokens.count, out);
+	free(tokens.tokens);
+}
+
+/* What a DOS source written for libdos's cc expects to find: its builtins
+   declared, and the memory-model and calling-convention keywords of 16-bit
+   compilers accepted and ignored, as cc ignores them. */
+static const char dos_prelude[] = "#define __far\n#define _far\n#define __near\n#define _near\n"
+								  "#define __huge\n#define _huge\n#define __interrupt\n#define _interrupt\n"
+								  "#define __cdecl\n#define _cdecl\n#define __attribute__(x)\n"
+								  "int __int21(int, int, int, int);\n"
+								  "int __int21si(int, int, int, int, int);\n"
+								  "int __int10(int, int, int, int);\n"
+								  "int __int13(int, int, int, int);\n"
+								  "int __int13si(int, int, int, int, int);\n"
+								  "unsigned int __seg(void);\n"
+								  "extern int __cf;\nextern int __bx;\nextern int __cx;\nextern int __dx;\n";
+
+static void define_target(Preprocessor* pp, TokenBuf* out)
+{
+	if (target_kind() == TARGET_DOS)
+	{
+		define_number(pp, "__DOS__", 1);
+		define_number(pp, "_M_I86", 1);
+		define_number(pp, "__LIBDOS__", 1);
+		run_text(pp, "<dos>", dos_prelude, out);
+		return;
+	}
+	define_number(pp, "_WIN32", 1);
+	define_number(pp, "_WIN64", 1);
+	define_number(pp, "__x86_64__", 1);
+}
+
+/* -D NAME is NAME defined as 1, and -D NAME=VALUE defines it as VALUE. */
+static void define_from_command_line(Preprocessor* pp, const PPConfig* config, TokenBuf* out)
+{
+	StrBuf text;
+	int index;
+	if (config->define_count == 0) return;
+	sb_init(&text);
+	for (index = 0; index < config->define_count; index += 1)
+	{
+		const char* definition = config->defines[index];
+		const char* equals = strchr(definition, '=');
+		sb_add(&text, "#define ");
+		if (equals == NULL)
+		{
+			sb_add(&text, definition);
+			sb_add(&text, " 1\n");
+			continue;
+		}
+		sb_addn(&text, definition, (size_t)(equals - definition));
+		sb_add(&text, " ");
+		sb_add(&text, equals + 1);
+		sb_add(&text, "\n");
+	}
+	run_text(pp, "<command line>", text.data, out);
+	sb_free(&text);
+}
+
 int pp_run(TokenStream* input, SourceFile* primary, Diagnostics* diagnostics, Arena* arena, const LangOptions* options,
            const IncludePaths* includes, TokenStream* out)
+{
+	PPConfig config;
+	memset(&config, 0, sizeof(config));
+	if (includes != NULL) config.includes = *includes;
+	return pp_run_config(input, primary, diagnostics, arena, options, &config, out);
+}
+
+int pp_run_config(TokenStream* input, SourceFile* primary, Diagnostics* diagnostics, Arena* arena,
+                  const LangOptions* options, const PPConfig* config, TokenStream* out)
 {
 	Preprocessor pp;
 	TokenBuf result;
@@ -1897,8 +2017,10 @@ int pp_run(TokenStream* input, SourceFile* primary, Diagnostics* diagnostics, Ar
 	pp.options = *options;
 	pp.primary = primary;
 	if (primary != NULL) source_file_clear_line_maps(primary);
-	if (includes != NULL) pp.includes = *includes;
+	pp.includes = config->includes;
+	pp.files = config->files;
 	buf_init(&pp.pushback);
+	buf_init(&result);
 
 	define_number(&pp, "__STDC__", 1);
 	define_number(&pp, "__STDC_HOSTED__", 1);
@@ -1907,13 +2029,11 @@ int pp_run(TokenStream* input, SourceFile* primary, Diagnostics* diagnostics, Ar
 	              : options->standard == LANG_C17 ? 201710LL
 	                                              : 201112LL);
 	define_number(&pp, "__ddc__", 1);
-	define_number(&pp, "_WIN32", 1);
-	define_number(&pp, "_WIN64", 1);
-	define_number(&pp, "__x86_64__", 1);
 	define_builtin(&pp, "__LINE__");
 	define_builtin(&pp, "__FILE__");
+	define_target(&pp, &result);
+	define_from_command_line(&pp, config, &result);
 
-	buf_init(&result);
 	ok = run_tokens(&pp, input->tokens, input->count, &result);
 
 	/* Publish the backtraces of the tokens that survived expansion, so a

@@ -121,6 +121,7 @@ void intvec_push(IntVec* vec, int value)
 {
 	if (vec->count == INT_MAX) fatal("integer vector is too large");
 	intvec_reserve(vec, vec->count + 1);
+	/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound): intvec_reserve made room for count + 1 */
 	vec->data[vec->count] = value;
 	vec->count += 1;
 }
@@ -302,6 +303,7 @@ char* read_entire_file(const char* path, size_t* length_out)
 	buffer = (char*)xmalloc((size_t)size + 1);
 	got = fread(buffer, 1, (size_t)size, stream);
 	fclose(stream);
+	/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound): fread reads at most size, and buffer holds size + 1 */
 	buffer[got] = '\0';
 	if (length_out != NULL) *length_out = got;
 	return buffer;
