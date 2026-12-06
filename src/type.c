@@ -120,8 +120,16 @@ Type* type_array_of(Arena* arena, Type* base, long long length)
 	type->align = base != NULL ? base->align : 1;
 	if (length >= 0 && base != NULL)
 	{
-		type->size = (int)(base->size * length);
-		type->is_complete = 1;
+		if (base->size > 0 && length > 2147483647LL / base->size)
+		{
+			type->size = 0;
+			type->is_complete = 0;
+		}
+		else
+		{
+			type->size = (int)(base->size * length);
+			type->is_complete = 1;
+		}
 	}
 	else
 	{
@@ -234,6 +242,7 @@ int type_rank(const Type* type)
 	case TY_SHORT:
 	case TY_USHORT: return 2;
 	case TY_ENUM:
+		if (type->has_fixed_underlying && type->underlying != NULL) return type_rank(type->underlying);
 		if (type->has_fixed_underlying && type->size == 8) return 5;
 		return 3;
 	case TY_INT:
@@ -279,21 +288,45 @@ Type* type_promote(Type* type)
 	return type;
 }
 
+static Type* unsigned_counterpart(Type* type)
+{
+	if (type->kind == TY_ENUM && type->has_fixed_underlying && type->underlying != NULL)
+	{
+		return unsigned_counterpart(type->underlying);
+	}
+	switch (type->kind)
+	{
+	case TY_INT: return type_uint();
+	case TY_LONG: return type_ulong();
+	case TY_LLONG: return type_ullong();
+	default: return type;
+	}
+}
+
 Type* type_usual_arithmetic(Type* left, Type* right)
 {
 	Type* promoted_left;
 	Type* promoted_right;
+	Type* unsigned_type;
+	Type* signed_type;
 	if (left->kind == TY_DOUBLE || right->kind == TY_DOUBLE) return type_double();
 	if (left->kind == TY_FLOAT || right->kind == TY_FLOAT) return type_float();
 	promoted_left = type_promote(left);
 	promoted_right = type_promote(right);
-	if (promoted_left->size == promoted_right->size)
+	if (promoted_left->kind == promoted_right->kind && promoted_left->is_unsigned == promoted_right->is_unsigned &&
+	    promoted_left->size == promoted_right->size)
 	{
-		if (promoted_left->is_unsigned) return promoted_left;
-		if (promoted_right->is_unsigned) return promoted_right;
 		return promoted_left;
 	}
-	return promoted_left->size > promoted_right->size ? promoted_left : promoted_right;
+	if (promoted_left->is_unsigned == promoted_right->is_unsigned)
+	{
+		return type_rank(promoted_left) >= type_rank(promoted_right) ? promoted_left : promoted_right;
+	}
+	unsigned_type = promoted_left->is_unsigned ? promoted_left : promoted_right;
+	signed_type = promoted_left->is_unsigned ? promoted_right : promoted_left;
+	if (type_rank(unsigned_type) >= type_rank(signed_type)) return unsigned_type;
+	if (signed_type->size > unsigned_type->size) return signed_type;
+	return unsigned_counterpart(signed_type);
 }
 
 int type_equal(const Type* left, const Type* right)

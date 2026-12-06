@@ -76,7 +76,11 @@ foreach(source IN LISTS sources)
 			set(emulated 386)
 		endif()
 		foreach(level -O0 -O2)
-			set(image "${WORK_DIR}/${name}-${cpu}${level}.com")
+			set(ext ".com")
+			if("--format=exe" IN_LIST flags)
+				set(ext ".exe")
+			endif()
+			set(image "${WORK_DIR}/${name}-${cpu}${level}${ext}")
 			file(REMOVE "${image}")
 			execute_process(
 				COMMAND "${DDC}" --target=dos --cpu=${cpu} ${level} -I "${test_dir}/include" ${flags} ${units} -o "${image}"

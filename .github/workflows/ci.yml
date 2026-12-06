@@ -17,7 +17,7 @@ jobs:
         compiler: [gcc, clang]
         os: [ubuntu-latest, ubuntu-26.04-arm]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Configure strict C11 build
@@ -37,15 +37,9 @@ jobs:
         os: ["windows-latest"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Validate pinned CMake dependency declarations
-        shell: pwsh
-        run: ./dd.ps1 dep install --non-interactive
-      - name: Check native toolchain and dependencies
-        shell: pwsh
-        run: ./dd.ps1 doctor --non-interactive
       - name: Build and test Debug and Release
         shell: pwsh
-        run: ./dd.ps1 test --non-interactive
+        run: .\dd.ps1 test

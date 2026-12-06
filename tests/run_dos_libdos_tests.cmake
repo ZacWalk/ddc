@@ -6,18 +6,19 @@
 #   cmake -DDDC=<ddc> -DDEMU=<demu> -DLIBDOS=<libdos sources> -DSOURCE_DIR=<repository>
 #         -DWORK_DIR=<dir> -P tests/run_dos_libdos_tests.cmake
 #
-# The programs are shell/hello.c, dos/bench/bench.c, dos/bench/roundtrip.c,
-# tests/dos/libdos/libc_tour.c on dos/lib/libc.c, and shell/shell.c driven
-# through a script of its commands, one of which runs a program. The driver
-# builds each at -O0 and -O2 for the 8086 and the 386; `demu --cc` builds it for
-# the 8086 at -O2. Sizes are reported for the driver at -O2 and for demu.
+# The programs are examples/hello/hello.c, examples/bench/bench.c,
+# examples/bench/roundtrip.c, tests/dos/libdos/libc_tour.c on dos/lib/libc.c,
+# and examples/shell/shell.c driven through a script of its commands, one of
+# which runs a program. The driver builds each at -O0 and -O2 for the 8086 and
+# the 386; `demu --cc` builds it for the 8086 at -O2. Sizes are reported for
+# the driver at -O2 and for demu.
 
 foreach(required DDC DEMU LIBDOS SOURCE_DIR WORK_DIR)
 	if(NOT DEFINED ${required})
 		message(FATAL_ERROR "run_dos_libdos_tests.cmake needs -D${required}=...")
 	endif()
 endforeach()
-if(NOT EXISTS "${DEMU}" OR NOT EXISTS "${LIBDOS}/shell/shell.c")
+if(NOT EXISTS "${DEMU}" OR NOT EXISTS "${LIBDOS}/examples/shell/shell.c")
 	message(STATUS "libdos program tests skipped: they need demu ('${DEMU}') and libdos's sources ('${LIBDOS}'). "
 	               "Build libdos beside ddc, or configure ddc with -DDDC_DEMU=<demu> -DDDC_LIBDOS=<libdos>.")
 	return()
@@ -25,16 +26,16 @@ endif()
 
 set(libc_flags -I "${LIBDOS}/dos/include" -I "${LIBDOS}/dos/lib")
 set(programs hello bench roundtrip libc_tour shell)
-set(hello_source "${LIBDOS}/shell/hello.c")
+set(hello_source "${LIBDOS}/examples/hello/hello.c")
 set(hello_shows "Hello from C")
-set(bench_source "${LIBDOS}/dos/bench/bench.c")
+set(bench_source "${LIBDOS}/examples/bench/bench.c")
 set(bench_shows "checksum 865786815")
-set(roundtrip_source "${LIBDOS}/dos/bench/roundtrip.c")
+set(roundtrip_source "${LIBDOS}/examples/bench/roundtrip.c")
 set(roundtrip_shows "read 19 bytes")
 set(libc_tour_source "${SOURCE_DIR}/tests/dos/libdos/libc_tour.c")
 set(libc_tour_flags ${libc_flags})
 set(libc_tour_shows "rand: 16838 5758 10113 17515 31051")
-set(shell_source "${LIBDOS}/shell/shell.c")
+set(shell_source "${LIBDOS}/examples/shell/shell.c")
 # The script's echo, and the program it runs.
 set(shell_shows "hello from the script" "Hello from C")
 

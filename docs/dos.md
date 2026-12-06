@@ -1,21 +1,26 @@
 # The DOS target
 
-`--target=dos` compiles C for 16-bit real-mode DOS into a `.COM` program, and
-[include/ddc.h](../include/ddc.h) does the same in memory for a program that
-embeds ddc. The language is ddc's own, the same for every target
-([c23-conformance.md](./c23-conformance.md)); this document says what the
-target adds to it, changes in it and refuses. How the backend works is in
-[design.md](./design.md#the-dos-backend).
+`--target=dos` compiles C for 16-bit real-mode DOS into a `.COM` or small-model
+MZ `.EXE` program, and [include/ddc.h](../include/ddc.h) does the same in
+memory for a program that embeds ddc. The language is ddc's own, the same for
+every target ([c23-conformance.md](./c23-conformance.md)); this document says
+what the target adds to it, changes in it and refuses. How the backend works is
+in [design.md](./design.md#the-dos-backend).
 
 ```powershell
 & $ddc --target=dos hello.c -o hello.com
+& $ddc --target=dos --format=exe main.c util.c -o program.exe
 & $ddc --target=dos --cpu=386 -I include main.c util.c -o program.com
 & $ddc --target=dos --map --stack=4096 program.c
 & $ddc --target=dos --emit-ir program.c
 ```
 
 - Every source is a translation unit, and ddc links them itself into one
-  program, named after the first source unless `-o` names it.
+  program, named after the first source with `.com` (or `.exe` with
+  `--format=exe`) unless `-o` names it.
+- `--format=com` (the default) writes a tiny-model `.COM`; `--format=exe`
+  writes a small-model MZ `.EXE`. Without `--format`, an output named `*.exe`
+  also selects `.EXE`.
 - `--cpu=8086` (the default) uses only the 8086's instructions. `--cpu=386`
   adds those a 386 has in real mode - `SETcc`, `MOVZX` and `MOVSX`, near
   conditional branches, the two- and three-operand `IMUL`, shifts by a
@@ -23,24 +28,37 @@ target adds to it, changes in it and refuses. How the backend works is in
 - `--stack` sets the bytes of stack, from 256 to 61440; 2048 unless given.
 - `--map` lists the sizes, and each function kept with its address and size.
 - `-D`, `-I`, `-O`, `--std`, the warning options and `--diagnostics=json` work
-  as they do for Windows; `-c`, `-S`, `--direct-coff`, `--emit-ast` and object
-  files as inputs do not apply.
+  as they do for Windows; `-c`, `-S`, `--direct-coff`, `--emit-ast`, `-msse2`
+  and object files as inputs do not apply.
 
 ## The program
 
-A program is the tiny model: code, data and stack share one 64 KiB segment,
-loaded at 100h. The file holds the startup, the code and the initialised data;
-storage that starts zeroed and the stack lie above it and take no room in the
-file. Code, data, zeroed storage and stack together have to fit below FFF0h
-(`ddc.dos.image-too-large`).
+In the default tiny model (`.COM`), code, data and stack share one 64 KiB
+segment, loaded at 100h. The file holds the startup, the code and the
+initialised data; storage that starts zeroed and the stack lie above it and
+take no room in the file. Code, data, zeroed storage and stack together have to
+fit below FFF0h (`ddc.dos.image-too-large`).
+
+In the small model (`--format=exe`, MZ `.EXE`), code has its own 64 KiB
+segment (`CS`, from 0) and initialised data, zeroed storage and stack share a
+separate 64 KiB segment (`DS = SS = ES`, starting at offset 2 so no valid
+object address is ever zero). Both code and the data-plus-stack segment must
+individually fit below FFF0h (`ddc.dos.image-too-large`). Because DOS
+relocates `SS` on load from the MZ header's `initial_ss`, the executable needs
+no relocation table entries.
 
 The startup
 
-1. points SP at the top of the stack;
+1. sets `SP` (for `.COM`; DOS sets `SS:SP` from the MZ header for `.EXE`) and,
+   for `.EXE`, points `DS` at `SS`;
 2. shrinks the program's memory block to what the program keeps, with INT 21h
-   AH=4Ah, so that a program it starts with AH=4Bh has somewhere to load;
-3. clears the direction flag, and clears the zeroed storage if there is any;
-4. calls `main` with no arguments - the command line is in the PSP, at 80h;
+   AH=4Ah, so that a program it starts with AH=4Bh or an AH=48h allocation has
+   somewhere to load;
+3. points `ES` at `DS` (for `.EXE`), clears the direction flag, clears the
+   zeroed storage if there is any, and saves the PSP segment if `__psp` is
+   used;
+4. calls `main` with no arguments - the command line is at offset 80h of the
+   PSP segment (`__psp()`);
 5. exits with INT 21h AH=4Ch, `main`'s return value the exit code.
 
 ## Data model
@@ -89,17 +107,23 @@ DOS translation unit has these declared:
 | --- | --- |
 | `int __int21(ax, bx, cx, dx)` | INT 21h with those registers, returning AX |
 | `int __int21si(ax, bx, cx, dx, si)` | the same with SI |
+| `int __int21di(ax, bx, cx, dx, di)` | the same with DI (for example AH=56h rename, ES:DI) |
 | `int __int10(ax, bx, cx, dx)` | INT 10h |
 | `int __int13(ax, bx, cx, dx)`, `int __int13si(ax, bx, cx, dx, si)` | INT 13h |
-| `extern int __cf, __bx, __cx, __dx` | after any of those, the carry flag (0 or 1) and the registers the service left |
-| `unsigned int __seg(void)` | the program's segment, for handing DOS a far pointer |
+| `int __int16(ax, bx, cx, dx)` | INT 16h, also recording the zero flag in `__zf` |
+| `extern int __cf, __zf, __bx, __cx, __dx` | after an INT call, the carry flag (0 or 1), the zero flag (`__int16`), and what the service left in BX, CX and DX |
+| `unsigned int __seg(void)` | the program's data segment (`DS`), for handing DOS a far pointer |
+| `unsigned int __psp(void)` | the program's PSP segment (equals `__seg()` in a `.COM`, saved by startup in an `.EXE`) |
+| `void __far_copy(dst_seg, dst_off, src_seg, src_off, count)` | copies `count` bytes between real-mode `seg:off` addresses (`REP MOVSW` + odd `MOVSB`) |
+| `int __inb(port)`, `void __outb(port, value)` | reads or writes one byte on an x86 I/O port |
 | `char *__args(last)` | the address of the arguments after the parameter `last` (`ddc.sema.invalid-args-builtin` for anything else) |
 
-The INT builtins put SI, DI and ES back, so a function may keep a value in SI
-or DI across them. The runtime also holds the startup and the helpers that
-32-bit division and remainder, and 64-bit multiplication, division, remainder
-and shifts call; 32-bit multiplication and shifts and all addition, subtraction
-and logic are inline. A routine the program never reaches is left out.
+The INT builtins put SI, DI, DS and ES back, so a function may keep a value in
+SI or DI across them and services that clobber DS or ES remain safe. The
+runtime also holds the startup and the helpers that 32-bit division and
+remainder, and 64-bit multiplication, division, remainder and shifts call;
+32-bit multiplication and shifts and all addition, subtraction and logic are
+inline. A routine the program never reaches is left out.
 
 `__far`, `__near`, `__huge`, `__interrupt` and `__cdecl`, and their
 one-underscore forms, are accepted and mean nothing; `__attribute__(...)`
@@ -119,8 +143,8 @@ ddc links each translation unit's object with the runtime in memory
 ([how](./design.md#the-dos-backend)). An external name means the same thing in
 every unit and a `static` one stays in its own; two units defining a name are
 `ddc.dos.duplicate-symbol`, and a name the program reaches that nothing defines
-is `ddc.dos.undefined-symbol`. Only what the startup reaches is kept: the
-startup first at 100h, then the code, then the initialised data. An address
+is `ddc.dos.undefined-symbol`. Only what the startup reaches is kept, laid out
+for `.COM` or small-model `.EXE` as described [above](#the-program). An address
 stored in data narrower than a word is `ddc.dos.invalid-relocation`.
 
 ## The library
@@ -143,8 +167,9 @@ void ddc_dos_result_free(DdcDosResult *result);
   directory, joined with `/`, then as written; a file is the same file for
   `#pragma once` whatever its case or slashes.
 - The options carry what the command line does - include directories, defines,
-  warnings, `-O`, the processor, the standard, the stack - and `emit_ir`
-  returns the optimised IR instead of linking.
+  warnings, `-O`, the processor, the `.COM`/`.EXE` format, the standard,
+  `-fdefer` and the stack - and `emit_ir` returns the optimised IR instead of
+  linking.
 - A process may compile any number of times, one compilation at a time.
 
 Another CMake project takes it with `add_subdirectory` or `FetchContent`, with
@@ -170,8 +195,9 @@ prototype; and nothing is inlined across functions.
 `-O2` for both processors and run in libdos's emulator `demu`, on its strict
 8086 and on its 386: arithmetic at every width, generated with every expected
 value worked out under this data model, conversions, control flow, memory,
-calls and variadic functions, register pressure, the builtins, and two units
-linked together. `tests/run_dos_libdos_tests.cmake` builds libdos's hello,
+calls and variadic functions, register pressure, the builtins, small-model
+`.EXE` builds, and two units linked together; `ddc_dos_map` also checks
+`--map`. `tests/run_dos_libdos_tests.cmake` builds libdos's hello,
 benchmark, file round trip and shell, and a program on its C library, with
 ddc's driver and with libdos's `demu --cc`, which compiles through
 `ddc::core`, and requires the same output and exit status. The unit tests

@@ -26,9 +26,9 @@ default and labelled as heuristic.
 
 ### 2. Diagnostics must not vary with `-O`
 
-A build that is quiet at `-O0` and noisy at `-O2` destroys trust in both. So an
-analysis derived from the e-graph must run unconditionally, on its own fixed
-saturation budget, while `-O` sets only the optimisation budget, and its
+A build that is quiet at `-O0` and noisy at `-O2` destroys trust in both. Any
+analysis derived from the e-graph must therefore run unconditionally on its own
+fixed saturation budget, while `-O` sets only the optimisation budget, and its
 results must be computed before extraction, never depending on which nodes
 extraction chooses.
 
@@ -195,9 +195,6 @@ to prevent.
 
 ## Warning groups
 
-Warnings belong to named groups, controlled by `-W` options; which groups
-exist, which are off by default and how the options combine is in
-[diagnostic-codes.md](./diagnostic-codes.md#warning-groups). A group is off by
-default when it reports code that is legal and often deliberate, such as an
-unused local or a shadowed name, where reporting it unconditionally would train
-the reader to ignore the output.
+Warnings belong to named groups controlled by `-W` options; the groups, their
+defaults and how options combine are owned by
+[diagnostic-codes.md](./diagnostic-codes.md#warning-groups).

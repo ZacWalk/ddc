@@ -52,19 +52,58 @@ enum
 	XE_FXOR = 0x57
 };
 
+enum
+{
+	XE_PADDD = 0xfe,
+	XE_PSUBD = 0xfa,
+	XE_PADDQ = 0xd4,
+	XE_PSUBQ = 0xfb,
+	XE_PMULUDQ = 0xf4,
+	XE_PAND = 0xdb,
+	XE_PANDN = 0xdf,
+	XE_POR = 0xeb,
+	XE_PXOR = 0xef,
+	XE_PCMPGTD = 0x66,
+	XE_PUNPCKLDQ = 0x62,
+	XE_PUNPCKLQDQ = 0x6c,
+	XE_UNPCKLPD = 0x14
+};
+
+enum
+{
+	XE_PSLLD = 0,
+	XE_PSRLD = 1,
+	XE_PSRAD = 2,
+	XE_PSLLQ = 3,
+	XE_PSRLQ = 4,
+	XE_PSRLDQ = 5
+};
+
 void xe_init(X64Encoder* encoder, StrBuf* bytes);
 void xe_mov(X64Encoder* encoder, int size, int destination, int source);
 void xe_immediate(X64Encoder* encoder, int size, int destination, unsigned long long value);
 void xe_load(X64Encoder* encoder, int size, int destination, X64Memory memory);
 void xe_store(X64Encoder* encoder, int size, X64Memory memory, int source);
 void xe_lea(X64Encoder* encoder, int destination, X64Memory memory);
+void xe_lea32(X64Encoder* encoder, int destination, X64Memory memory);
 /* XMM and GPR indices are both 0..15. Sizes are bytes, not register indices. */
 void xe_sse_move(X64Encoder* encoder, int destination, int source);
+void xe_sse_movdqa(X64Encoder* encoder, int destination, int source);
 /* Loads/stores accept 4, 8 or 16 bytes; move always copies all 128 bits. */
 void xe_sse_load(X64Encoder* encoder, int size, int destination, X64Memory memory);
 void xe_sse_store(X64Encoder* encoder, int size, X64Memory memory, int source);
+void xe_sse_movdqu_load(X64Encoder* encoder, int destination, X64Memory memory);
+void xe_sse_movdqu_store(X64Encoder* encoder, X64Memory memory, int source);
 /* Scalar sizes are 4 or 8; XE_FXOR instead selects packed xorps/xorpd. */
 void xe_sse_binary(X64Encoder* encoder, int operation, int size, int destination, int source);
+void xe_sse_binary_memory(X64Encoder* encoder, int operation, int size, int destination, X64Memory memory);
+void xe_sse_packed_int(X64Encoder* encoder, int operation, int destination, int source);
+void xe_sse_packed_int_memory(X64Encoder* encoder, int operation, int destination, X64Memory memory);
+void xe_sse_pshufd(X64Encoder* encoder, int destination, int source, int mask);
+void xe_sse_pshift_imm(X64Encoder* encoder, int shift, int reg, int count);
+void xe_sse_packed_fp(X64Encoder* encoder, int operation, int is_double, int destination, int source);
+void xe_sse_packed_fp_memory(X64Encoder* encoder, int operation, int is_double, int destination, X64Memory memory);
+void xe_sse_shufps(X64Encoder* encoder, int destination, int source, int mask);
 void xe_sse_compare(X64Encoder* encoder, int size, int left, int right);
 /* Only 4-to-8 and 8-to-4 floating-point conversions are supported. */
 void xe_sse_convert(X64Encoder* encoder, int result_size, int source_size, int destination, int source);
@@ -76,8 +115,12 @@ void xe_float_to_int(X64Encoder* encoder, int int_size, int float_size, int dest
 void xe_gpr_to_xmm(X64Encoder* encoder, int size, int destination, int source);
 void xe_xmm_to_gpr(X64Encoder* encoder, int size, int destination, int source);
 void xe_alu(X64Encoder* encoder, int operation, int size, int destination, int source);
+void xe_alu_memory(X64Encoder* encoder, int operation, int size, int destination, X64Memory memory);
 void xe_alu_immediate(X64Encoder* encoder, int operation, int size, int destination, int value);
 void xe_multiply(X64Encoder* encoder, int size, int destination, int source);
+void xe_multiply_memory(X64Encoder* encoder, int size, int destination, X64Memory memory);
+void xe_imul_immediate(X64Encoder* encoder, int size, int destination, int source, int value);
+void xe_cmov(X64Encoder* encoder, int condition, int size, int destination, int source);
 void xe_unary(X64Encoder* encoder, int negate, int size, int reg);
 void xe_shift(X64Encoder* encoder, int operation, int size, int reg, int count);
 void xe_shift_cl(X64Encoder* encoder, int operation, int size, int reg);
@@ -85,6 +128,8 @@ void xe_shift_cl(X64Encoder* encoder, int operation, int size, int reg);
 void xe_sign_extend_dividend(X64Encoder* encoder, int size);
 void xe_divide(X64Encoder* encoder, int sign, int size, int divisor);
 void xe_extend(X64Encoder* encoder, int sign, int source_size, int result_size, int destination, int source);
+void xe_extend_memory(X64Encoder* encoder, int sign, int source_size, int result_size, int destination,
+                      X64Memory memory);
 void xe_push(X64Encoder* encoder, int reg);
 void xe_pop(X64Encoder* encoder, int reg);
 void xe_return(X64Encoder* encoder);

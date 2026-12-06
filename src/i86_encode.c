@@ -458,6 +458,14 @@ void i86_mov_from_segment(I86Asm* assembler, int reg, int segment)
 	put_modrm(assembler, segment, i86_reg(&destination, reg));
 }
 
+void i86_mov_to_segment(I86Asm* assembler, int segment, int reg)
+{
+	I86Operand source;
+	if (segment == I86_CS) assembler->failed = 1;
+	put(assembler, 0x8e);
+	put_modrm(assembler, segment, i86_reg(&source, reg));
+}
+
 void i86_extend(I86Asm* assembler, int is_signed, int reg, const I86Operand* source)
 {
 	if (assembler->cpu < I86_CPU_386) assembler->failed = 1;

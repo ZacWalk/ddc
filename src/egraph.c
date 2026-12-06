@@ -18,6 +18,7 @@ void egraph_free(EGraph* graph)
 	free(graph->classes);
 	free(graph->nodes);
 	free(graph->node_class);
+	free(graph->node_canonical);
 	free(graph->parent);
 	free(graph->table);
 	memset(graph, 0, sizeof(*graph));
@@ -118,8 +119,11 @@ static void table_grow(EGraph* graph)
 	graph->table = (int*)xcalloc((size_t)graph->table_size, sizeof(int));
 	for (index = 0; index < graph->node_count; index += 1)
 	{
-		unsigned int mask = (unsigned int)graph->table_size - 1;
-		unsigned int slot = node_hash(&graph->nodes[index]) & mask;
+		unsigned int mask;
+		unsigned int slot;
+		if (!graph->node_canonical[index]) continue;
+		mask = (unsigned int)graph->table_size - 1;
+		slot = node_hash(&graph->nodes[index]) & mask;
 		while (graph->table[slot] != 0) slot = (slot + 1) & mask;
 		graph->table[slot] = index + 1;
 	}
@@ -174,7 +178,7 @@ static int fold_node(EGraph* graph, const ENode* node, long long* out)
 	if (node->child_count >= 1 && !egraph_class_is_constant(graph, node->children[0], &a)) return 0;
 	if (node->child_count >= 2 && !egraph_class_is_constant(graph, node->children[1], &b)) return 0;
 	if (node->child_count >= 3) return 0;
-	if (ir_type_is_float((IrType)node->type)) return 0;
+	if (ir_type_is_float((IrType)node->type) || ir_type_is_vector((IrType)node->type)) return 0;
 
 	switch (node->op)
 	{
@@ -328,9 +332,11 @@ int egraph_add(EGraph* graph, unsigned short op, IrType type, const int* childre
 		graph->node_capacity = graph->node_capacity != 0 ? graph->node_capacity * 2 : 256;
 		graph->nodes = (ENode*)xrealloc(graph->nodes, (size_t)graph->node_capacity * sizeof(ENode));
 		graph->node_class = (int*)xrealloc(graph->node_class, (size_t)graph->node_capacity * sizeof(int));
+		graph->node_canonical = (unsigned char*)xrealloc(graph->node_canonical, (size_t)graph->node_capacity);
 	}
 	node_id = graph->node_count;
 	graph->nodes[node_id] = node;
+	graph->node_canonical[node_id] = 1;
 	graph->node_count += 1;
 
 	class_id = new_class(graph, type);
@@ -393,7 +399,9 @@ void egraph_rebuild(EGraph* graph)
 		changed = 0;
 		rounds += 1;
 
-		while (graph->table_size < graph->node_count * 2)
+		/* Strictly larger than (node_count + 1) * 2 so table_insert never
+		   triggers table_grow while nodes are half-canonicalised. */
+		while (graph->table_size <= (graph->node_count + 1) * 2)
 		{
 			graph->table_size *= 2;
 		}
@@ -411,6 +419,7 @@ void egraph_rebuild(EGraph* graph)
 			}
 			graph->node_class[index] = egraph_find(graph, graph->node_class[index]);
 			duplicate = table_insert(graph, index);
+			graph->node_canonical[index] = (unsigned char)(duplicate == index);
 			if (duplicate != index)
 			{
 				if (egraph_union(graph, graph->node_class[index], graph->node_class[duplicate]))
@@ -421,7 +430,7 @@ void egraph_rebuild(EGraph* graph)
 		}
 	}
 
-	/* Rebuild the per-class node lists without duplicates. */
+	/* Rebuild the per-class node lists with only canonical (deduplicated) nodes. */
 	{
 		int index;
 		for (index = 0; index < graph->class_count; index += 1) intvec_clear(&graph->classes[index].nodes);
@@ -429,7 +438,7 @@ void egraph_rebuild(EGraph* graph)
 		{
 			int owner = egraph_find(graph, graph->node_class[index]);
 			graph->node_class[index] = owner;
-			intvec_push(&graph->classes[owner].nodes, index);
+			if (graph->node_canonical[index]) intvec_push(&graph->classes[owner].nodes, index);
 		}
 	}
 

@@ -15,6 +15,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 static int checks_run = 0;
 static int checks_failed = 0;
 
@@ -689,7 +696,7 @@ static void test_register_coalescing(void)
 	               "add r8d, edx");
 	/* t lives across the call, so it is made in a callee-saved register. */
 	check_assembly("int identity(int x); int f(int x, int y) { int t = x + y; return t + identity(y); }", 0,
-	               "mov ebx, ecx\n    add ebx, edx", "add ecx, edx");
+	               "lea ebx, [rcx+rdx]", "add ecx, edx");
 	check_assembly("int identity(int x); double f(double x, double y) {"
 	               " double t = x + y; int v = identity(5); return t * v; }",
 	               0, "addsd xmm6, xmm1", "addsd xmm0, xmm1");
@@ -752,7 +759,7 @@ static void test_select_types(void)
 	int direct;
 	for (condition_type = IRT_I8; condition_type <= IRT_I64; condition_type += 1)
 	{
-		for (value_type = IRT_I8; value_type < IRT_TYPE_COUNT; value_type += 1)
+		for (value_type = IRT_I8; value_type <= IRT_F64; value_type += 1)
 		{
 			for (direct = 0; direct <= 1; direct += 1)
 			{
@@ -772,8 +779,16 @@ static void test_select_types(void)
 				CHECK(count_op(function, IR_SELECT) == 1);
 				if (!direct)
 				{
-					CHECK(strstr(output.data, "je __ddc_local") != NULL);
-					CHECK(strstr(output.data, "cmovne") == NULL);
+					if (ir_type_is_float((IrType)value_type))
+					{
+						CHECK(strstr(output.data, "je __ddc_local") != NULL);
+						CHECK(strstr(output.data, "cmovne") == NULL);
+					}
+					else
+					{
+						CHECK(strstr(output.data, "cmovne") != NULL);
+						CHECK(strstr(output.data, "je __ddc_local") == NULL);
+					}
 				}
 				sb_free(&output);
 				fixture_free(&pipeline.fixture);
@@ -966,29 +981,86 @@ static void test_diagnostic_spans_and_labels(void)
 	fixture_free(&fixture);
 }
 
+static char* make_temp_path(const char* prefix)
+{
+	static unsigned long counter = 0;
+	unsigned long pid;
+	StrBuf path;
+#ifdef _WIN32
+	char dir[MAX_PATH + 1];
+	DWORD dir_length = GetTempPathA((DWORD)sizeof(dir), dir);
+	pid = (unsigned long)GetCurrentProcessId();
+	sb_init(&path);
+	if (dir_length > 0 && dir_length < (DWORD)sizeof(dir))
+	{
+		sb_addn(&path, dir, (size_t)dir_length);
+	}
+	else
+	{
+		const char* env = getenv("TEMP");
+		if (env == NULL || env[0] == '\0') env = getenv("TMP");
+		if (env != NULL && env[0] != '\0') sb_add(&path, env);
+		else sb_addch(&path, '.');
+	}
+	if (path.count > 0 && path.data[path.count - 1] != '\\' && path.data[path.count - 1] != '/')
+	{
+		sb_addch(&path, '\\');
+	}
+#else
+	const char* dir = getenv("TMPDIR");
+	pid = (unsigned long)getpid();
+	sb_init(&path);
+	if (dir != NULL && dir[0] != '\0') sb_add(&path, dir);
+	else sb_add(&path, "/tmp");
+	if (path.count > 0 && path.data[path.count - 1] != '/') sb_addch(&path, '/');
+#endif
+	counter += 1;
+	sb_addf(&path, "%s_%lu_%lu.tmp", prefix, pid, counter);
+	return path.data;
+}
+
 /* Renders the accumulated diagnostics through a temporary file so both output
    formats can be checked against the schema in docs/diagnostics.md. */
 static char* render_diagnostics(Diagnostics* diagnostics, DiagFormat format)
 {
-	const char* path = "unit_diag_render.tmp";
-	FILE* stream = fopen(path, "wb");
-	char* buffer;
+	char* path = make_temp_path("ddc_unit_diag_render");
+	FILE* stream;
+	char* buffer = NULL;
 	long size;
-	if (stream == NULL) return NULL;
+	size_t read_count;
+	int created = 0;
+
+	stream = fopen(path, "wb");
+	if (stream == NULL) goto cleanup;
+	created = 1;
 	diag_set_format(diagnostics, format);
 	diag_flush(diagnostics, stream);
-	fclose(stream);
+	if (fclose(stream) != 0)
+	{
+		stream = NULL;
+		goto cleanup;
+	}
 	stream = fopen(path, "rb");
-	if (stream == NULL) return NULL;
-	fseek(stream, 0, SEEK_END);
+	if (stream == NULL) goto cleanup;
+	if (fseek(stream, 0, SEEK_END) != 0) goto cleanup;
 	size = ftell(stream);
-	fseek(stream, 0, SEEK_SET);
-	if (size < 0) size = 0;
+	if (size < 0) goto cleanup;
+	if (fseek(stream, 0, SEEK_SET) != 0) goto cleanup;
 	buffer = (char*)xmalloc((size_t)size + 1);
+	read_count = size > 0 ? fread(buffer, 1, (size_t)size, stream) : 0;
+	if (read_count != (size_t)size && ferror(stream))
+	{
+		free(buffer);
+		buffer = NULL;
+		goto cleanup;
+	}
 	/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound): fread reads at most size, and buffer holds size + 1 */
-	buffer[fread(buffer, 1, (size_t)size, stream)] = '\0';
-	fclose(stream);
-	remove(path);
+	buffer[read_count] = '\0';
+
+cleanup:
+	if (stream != NULL) fclose(stream);
+	if (created) remove(path);
+	free(path);
 	return buffer;
 }
 
@@ -3174,6 +3246,64 @@ static void test_preprocessor_errors(void)
 	}
 }
 
+static void test_sse2_opt_in(void)
+{
+	const char* source = "int sum(int *p, int n) { int s = 0; int i; for (i = 0; i < n; i++) s += p[i]; return s; }\n"
+						 "int dot(int *a, int *b, int n) { int s = 0; int i; for (i = 0; i < n; i++) s += a[i] * b[i]; "
+						 "return s; }\n"
+						 "int vmax(int *p, int n) { int m = p[0]; int i; for (i = 0; i < n; i++) if (p[i] > m) m = "
+						 "p[i]; return m; }\n"
+						 "void saxpy(float *y, float *x, float a, int n) { int i; for (i = 0; i < n; i++) y[i] += a * "
+						 "x[i]; }\n";
+	int enable;
+	for (enable = 0; enable <= 1; enable += 1)
+	{
+		Fixture fixture;
+		IrModule module;
+		OptOptions opt;
+		OptStats stats;
+		StrBuf output;
+		fixture_init(&fixture, source);
+		parse_translation_unit(&fixture.tokens, &fixture.diagnostics, &fixture.arena, &fixture.options, &fixture.unit);
+		CHECK(fixture.diagnostics.error_count == 0);
+		ir_module_init(&module, &fixture.arena);
+		CHECK(lower_translation_unit(&fixture.unit, &fixture.diagnostics, &fixture.arena, &module));
+		opt_defaults(&opt, 2);
+		CHECK(opt.vectorize_sse2 == 0);
+		opt.vectorize_sse2 = enable;
+		memset(&stats, 0, sizeof(stats));
+		opt_module(&module, &opt, &stats);
+		sb_init(&output);
+		CHECK(x64_generate(&module, &fixture.unit, &fixture.diagnostics, &output));
+		CHECK(fixture.diagnostics.error_count == 0);
+		if (!enable)
+		{
+			CHECK(strstr(output.data, "paddd") == NULL);
+			CHECK(strstr(output.data, "movdqu") == NULL);
+		}
+		else
+		{
+			CHECK(strstr(output.data, "paddd") != NULL);
+			CHECK(strstr(output.data, "movdqu") != NULL);
+			CHECK(strstr(output.data, "pmuludq") != NULL);
+			CHECK(strstr(output.data, "pcmpgtd") != NULL);
+			CHECK(strstr(output.data, "addps") != NULL);
+			CHECK(strstr(output.data, "mulps") != NULL);
+			/* Pure SSE2 only: never emit SSE4.1 instructions. */
+			CHECK(strstr(output.data, "pmulld") == NULL);
+			CHECK(strstr(output.data, "pmaxsd") == NULL);
+			CHECK(strstr(output.data, "pminsd") == NULL);
+		}
+		sb_clear(&output);
+		CHECK(x64_generate_object(&module, &fixture.unit, &fixture.diagnostics, &output));
+		CHECK(fixture.diagnostics.error_count == 0);
+		CHECK(output.count > 0);
+		sb_free(&output);
+		ir_module_free(&module);
+		fixture_free(&fixture);
+	}
+}
+
 int main(void)
 {
 	test_lexer_basics();
@@ -3201,6 +3331,7 @@ int main(void)
 	test_address_spills();
 	test_register_coalescing();
 	test_direct_coff_scope();
+	test_sse2_opt_in();
 	test_select_types();
 	test_select_optimisation();
 	test_direct_ir_rejections();

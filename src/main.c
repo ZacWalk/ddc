@@ -19,6 +19,7 @@ static void print_usage(void)
 	printf("  -O0              disable the optimiser\n");
 	printf("  -O1 -O2          run equality saturation (default -O2)\n");
 	printf("  -O3              as -O2 with a larger e-graph and saturation budget\n");
+	printf("  -msse2           enable opt-in SSE2 auto-vectorisation on win64 (-mno-sse2 disables)\n");
 	printf("  --emit-ast       list the parsed declarations\n");
 	printf("  --emit-ir        print each input's SSA representation in order and stop\n");
 	printf("  --opt-stats      report e-graph size, saturation and modelled cost\n");
@@ -26,8 +27,9 @@ static void print_usage(void)
 	printf("  -D NAME[=VALUE]  define NAME as VALUE, or as 1\n");
 	printf("  --std=STANDARD   language standard: c11, c17 or c23 (default c23)\n");
 	printf("  -fdefer          enable the 'defer' statement (N3199, an extension)\n");
-	printf("  --target=TARGET  win64 (default), or dos for a 16-bit DOS .COM\n");
+	printf("  --target=TARGET  win64 (default), or dos for a 16-bit DOS .COM or .EXE\n");
 	printf("  --cpu=CPU        with --target=dos: 8086 (default) or 386\n");
+	printf("  --format=FORMAT  with --target=dos: com (default) or exe (small model MZ)\n");
 	printf("  --stack=BYTES    with --target=dos: the stack above the program (default 2048)\n");
 	printf("  --map            with --target=dos: list each function kept, its address and its size\n");
 	printf("  --diagnostics=FORMAT\n");
@@ -164,6 +166,23 @@ int main(int argc, char** argv)
 			}
 			continue;
 		}
+		if (strncmp(argument, "--format=", 9) == 0)
+		{
+			if (strcmp(argument + 9, "com") == 0)
+			{
+				options.dos_format = 1;
+			}
+			else if (strcmp(argument + 9, "exe") == 0)
+			{
+				options.dos_format = 2;
+			}
+			else
+			{
+				fprintf(stderr, "ddc: unknown DOS format '%s' (use com or exe)\n", argument + 9);
+				goto cleanup;
+			}
+			continue;
+		}
 		if (strncmp(argument, "--stack=", 8) == 0)
 		{
 			char* end = NULL;
@@ -224,6 +243,16 @@ int main(int argc, char** argv)
 		if (strcmp(argument, "-fno-defer") == 0)
 		{
 			options.language.enable_defer = 0;
+			continue;
+		}
+		if (strcmp(argument, "-msse2") == 0)
+		{
+			options.enable_sse2 = 1;
+			continue;
+		}
+		if (strcmp(argument, "-mno-sse2") == 0)
+		{
+			options.enable_sse2 = 0;
 			continue;
 		}
 		if (strncmp(argument, "--diagnostics=", 14) == 0)
@@ -303,9 +332,10 @@ int main(int argc, char** argv)
 		print_usage();
 		goto cleanup;
 	}
-	if (!options.target_dos && (options.cpu_386 || options.stack_size != 0 || options.show_map))
+	if (!options.target_dos &&
+	    (options.cpu_386 || options.dos_format != 0 || options.stack_size != 0 || options.show_map))
 	{
-		fprintf(stderr, "ddc: --cpu, --stack and --map apply only to --target=dos\n");
+		fprintf(stderr, "ddc: --cpu, --format, --stack and --map apply only to --target=dos\n");
 		goto cleanup;
 	}
 	if (options.direct_coff && options.stage == STAGE_ASSEMBLY)

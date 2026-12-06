@@ -58,17 +58,29 @@ function Assert-PressureSpills {
     foreach ($tag in @('i8', 'i16', 'i32', 'i64', 'f32', 'f64')) {
         $size = switch ($tag) { 'i8' { 'BYTE' } 'i16' { 'WORD' } { $_ -in 'i32', 'f32' } { 'DWORD' } default { 'QWORD' } }
         $register = switch ($tag) { 'i8' { 'r10b' } 'i16' { 'r10w' } 'i32' { 'r10d' } 'i64' { 'r10' } default { 'xmm4' } }
+        $reg11 = switch ($tag) { 'i8' { 'r11b' } 'i16' { 'r11w' } 'i32' { 'r11d' } 'i64' { 'r11' } default { 'xmm5' } }
+        $wreg10 = if ($tag -eq 'i64') { 'r10' } else { 'r10d' }
+        $wreg11 = if ($tag -eq 'i64') { 'r11' } else { 'r11d' }
         $move = switch ($tag) { 'f32' { 'movss' } 'f64' { 'movsd' } default { 'mov' } }
         $body = [regex]::Match($text, "(?ms)^ir_pressure_$tag PROC\r?\n(?<body>.*?)^ir_pressure_$tag ENDP")
         # Check the shared emitter's complete select sequence, not merely that
         # this large function has some unrelated spills elsewhere.
-        $pattern = '(?m)^[ \t]*mov r10, QWORD PTR \[rbp-\d+\]\r?\n' +
-                   '[ \t]*test r10, r10\r?\n[ \t]*je (?<false>__ddc_local\d+)\r?\n' +
-                   "[ \t]*$move $register, $size PTR \[rbp-\d+\]\r?\n" +
-                   '[ \t]*jmp (?<end>__ddc_local\d+)\r?\n\k<false>:\r?\n' +
-                   "[ \t]*$move $register, $size PTR \[rbp-\d+\]\r?\n" +
-                   '\k<end>:\r?\n' +
-                   "[ \t]*$move $size PTR \[rbp-\d+\], $register\r?\n"
+        if ($tag -in 'f32', 'f64') {
+            $pattern = '(?m)^[ \t]*mov r10, QWORD PTR \[rbp-\d+\]\r?\n' +
+                       '[ \t]*test r10, r10\r?\n[ \t]*je (?<false>__ddc_local\d+)\r?\n' +
+                       "[ \t]*$move $register, $size PTR \[rbp-\d+\]\r?\n" +
+                       '[ \t]*jmp (?<end>__ddc_local\d+)\r?\n\k<false>:\r?\n' +
+                       "[ \t]*$move $register, $size PTR \[rbp-\d+\]\r?\n" +
+                       '\k<end>:\r?\n' +
+                       "[ \t]*$move $size PTR \[rbp-\d+\], $register\r?\n"
+        } else {
+            $pattern = '(?m)^[ \t]*mov r10, QWORD PTR \[rbp-\d+\]\r?\n' +
+                       '[ \t]*test r10, r10\r?\n' +
+                       "[ \t]*mov $reg11, $size PTR \[rbp-\d+\]\r?\n" +
+                       "[ \t]*mov $register, $size PTR \[rbp-\d+\]\r?\n" +
+                       "[ \t]*cmovne $wreg10, $wreg11\r?\n" +
+                       "[ \t]*mov $size PTR \[rbp-\d+\], $register\r?\n"
+        }
         if (-not $body.Success -or -not [regex]::IsMatch($body.Groups['body'].Value, $pattern)) {
             throw "ir_pressure_$tag no longer exercises spilled condition/true/false/result: $Assembly"
         }

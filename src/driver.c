@@ -319,6 +319,7 @@ static int compile_source(const DriverOptions* options, const char* input, const
 		OptOptions optimisation;
 		OptStats statistics;
 		opt_defaults(&optimisation, options->optimisation);
+		if (options->enable_sse2 && options->optimisation >= 2) optimisation.vectorize_sse2 = 1;
 		memset(&statistics, 0, sizeof(statistics));
 		opt_module(&module, &optimisation, &statistics);
 		if (options->show_optimiser_stats && optimisation.level > 0)
@@ -694,13 +695,24 @@ static int load_host_file(DdcSources* self, const char* path, const void** bytes
 	return 1;
 }
 
-/* --target=dos: compiles and links every input into one .COM. */
+static int has_exe_extension(const char* path)
+{
+	size_t length;
+	if (path == NULL) return 0;
+	length = strlen(path);
+	if (length < 4 || path[length - 4] != '.') return 0;
+	return (path[length - 3] == 'e' || path[length - 3] == 'E') &&
+	       (path[length - 2] == 'x' || path[length - 2] == 'X') && (path[length - 1] == 'e' || path[length - 1] == 'E');
+}
+
+/* --target=dos: compiles and links every input into one .COM or MZ .EXE. */
 static int driver_run_dos(const DriverOptions* options)
 {
 	DriverFiles files;
 	HostSources sources;
 	DdcDosOptions dos;
 	DdcDosResult result;
+	int is_exe;
 	int index;
 	int status = 2;
 	memset(&files, 0, sizeof(files));
@@ -712,10 +724,10 @@ static int driver_run_dos(const DriverOptions* options)
 		fprintf(stderr, "ddc: no input files\n");
 		return 2;
 	}
-	if (options->stage != STAGE_EXECUTABLE || options->direct_coff || options->emit_ast)
+	if (options->stage != STAGE_EXECUTABLE || options->direct_coff || options->emit_ast || options->enable_sse2)
 	{
-		fprintf(stderr, "ddc: --target=dos produces a linked .COM; -c, -S, --direct-coff and --emit-ast are not "
-		                "available for it\n");
+		fprintf(stderr, "ddc: --target=dos produces a linked .COM or .EXE; -c, -S, --direct-coff, --emit-ast and "
+		                "-msse2 are not available for it\n");
 		return 2;
 	}
 	for (index = 0; index < files.input_count; index += 1)
@@ -734,9 +746,11 @@ static int driver_run_dos(const DriverOptions* options)
 		}
 		fclose(input);
 	}
+	is_exe = options->dos_format == 2 ? 1 : options->dos_format == 1 ? 0 : has_exe_extension(options->output);
 	files.output_count = 1;
 	files.outputs = (char**)xcalloc(1, sizeof(char*));
-	files.outputs[0] = options->output != NULL ? duplicate(options->output) : with_extension(files.inputs[0], ".com");
+	files.outputs[0] = options->output != NULL ? duplicate(options->output)
+	                                           : with_extension(files.inputs[0], is_exe ? ".exe" : ".com");
 	if (!output_is_safe(&files, 0)) goto cleanup;
 
 	ddc_dos_options_init(&dos);
@@ -749,6 +763,7 @@ static int driver_run_dos(const DriverOptions* options)
 	dos.suppress_warnings = options->suppress_warnings;
 	dos.optimisation = options->optimisation;
 	dos.cpu = options->cpu_386 ? DDC_CPU_386 : DDC_CPU_8086;
+	dos.format = is_exe ? DDC_DOS_EXE : DDC_DOS_COM;
 	dos.standard = options->language.standard == LANG_C11 ? 11 : options->language.standard == LANG_C17 ? 17 : 23;
 	dos.defer = options->language.enable_defer;
 	if (options->stack_size > 0) dos.stack_size = options->stack_size;

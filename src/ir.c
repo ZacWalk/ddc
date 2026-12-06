@@ -84,6 +84,20 @@ static void init_op_table(void)
 	define_op(IR_BITCAST, "bitcast", 1, 0, 0);
 	define_op(IR_SELECT, "select", 1, 0, 0);
 
+	define_op(IR_VZERO, "vzero", 1, 0, 0);
+	define_op(IR_VSPLAT, "vsplat", 1, 0, 0);
+	define_op(IR_VSHL_IMM, "vshl", 1, 0, 0);
+	define_op(IR_VSHR_IMM, "vshr", 1, 0, 0);
+	define_op(IR_VSAR_IMM, "vsar", 1, 0, 0);
+	define_op(IR_VSMAX, "vsmax", 1, 0, 1);
+	define_op(IR_VSMIN, "vsmin", 1, 0, 1);
+	define_op(IR_VHADD, "vhadd", 1, 0, 0);
+	define_op(IR_VHAND, "vhand", 1, 0, 0);
+	define_op(IR_VHOR, "vhor", 1, 0, 0);
+	define_op(IR_VHXOR, "vhxor", 1, 0, 0);
+	define_op(IR_VHMAX, "vhmax", 1, 0, 0);
+	define_op(IR_VHMIN, "vhmin", 1, 0, 0);
+
 	define_op(IR_LOAD, "load", 0, 0, 0);
 	define_op(IR_STORE, "store", 0, 0, 0);
 	define_op(IR_CALL, "call", 0, 0, 0);
@@ -113,6 +127,24 @@ int ir_is_pure(IrOp op)
 	return op_table[op].pure;
 }
 
+int ir_inst_is_pure(IrFunc* function, int id)
+{
+	IrInst* inst;
+	if (id < 0 || id >= function->inst_count) return 0;
+	inst = &function->insts[id];
+	if (!ir_is_pure((IrOp)inst->op)) return 0;
+	if (inst->op == IR_SDIV || inst->op == IR_SREM || inst->op == IR_UDIV || inst->op == IR_UREM)
+	{
+		IrInst* divisor;
+		if (inst->arg1 < 0 || inst->arg1 >= function->inst_count) return 0;
+		divisor = &function->insts[inst->arg1];
+		if (divisor->op != IR_CONST) return 0;
+		if (divisor->imm == 0) return 0;
+		if ((inst->op == IR_SDIV || inst->op == IR_SREM) && divisor->imm == -1) return 0;
+	}
+	return 1;
+}
+
 int ir_is_terminator(IrOp op)
 {
 	init_op_table();
@@ -137,6 +169,10 @@ int ir_type_size(IrType type)
 	case IRT_I64: return 8;
 	case IRT_F32: return 4;
 	case IRT_F64: return 8;
+	case IRT_V4I32:
+	case IRT_V2I64:
+	case IRT_V4F32:
+	case IRT_V2F64: return 16;
 	default: return 0;
 	}
 }
@@ -144,6 +180,16 @@ int ir_type_size(IrType type)
 int ir_type_is_float(IrType type)
 {
 	return type == IRT_F32 || type == IRT_F64;
+}
+
+int ir_type_is_vector(IrType type)
+{
+	return type >= IRT_V4I32 && type <= IRT_V2F64;
+}
+
+int ir_type_uses_xmm(IrType type)
+{
+	return ir_type_is_float(type) || ir_type_is_vector(type);
 }
 
 IrType ir_integer_type(int size)
@@ -173,6 +219,10 @@ const char* ir_type_name(IrType type)
 	case IRT_I64: return "i64";
 	case IRT_F32: return "f32";
 	case IRT_F64: return "f64";
+	case IRT_V4I32: return "v4i32";
+	case IRT_V2I64: return "v2i64";
+	case IRT_V4F32: return "v4f32";
+	case IRT_V2F64: return "v2f64";
 	default: return "?";
 	}
 }
@@ -802,7 +852,7 @@ int ir_remove_dead_code(IrFunc* function)
 		for (cursor = 0; cursor < block->instructions.count; cursor += 1)
 		{
 			int id = block->instructions.data[cursor];
-			if (!ir_is_pure((IrOp)function->insts[id].op))
+			if (!ir_inst_is_pure(function, id))
 			{
 				live[id] = 1;
 				intvec_push(&worklist, id);
@@ -1023,6 +1073,10 @@ void ir_print_func(IrFunc* function, StrBuf* out)
 			if ((inst->op == IR_LOAD || inst->op == IR_STORE) && inst->imm != 0)
 			{
 				sb_addf(out, " +%lld", inst->imm);
+			}
+			if (inst->op == IR_VSHL_IMM || inst->op == IR_VSHR_IMM || inst->op == IR_VSAR_IMM)
+			{
+				sb_addf(out, ", %lld", inst->imm);
 			}
 			if (inst->op == IR_MEMCPY || inst->op == IR_MEMSET) sb_addf(out, " size %lld", inst->imm);
 			sb_add(out, "\n");

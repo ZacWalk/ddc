@@ -4,37 +4,43 @@
 
 This is a target, not the current position, and no document should imply
 otherwise. The measured figures are in the
-[top-level README](../README.md#where-it-stands); this document owns how they
-are measured and why they are what they are.
+[top-level README](../README.md#where-it-stands), and the mechanics of each
+optimisation pass are in [optimisation.md](./optimisation.md); this document
+owns how performance is measured and why the benchmark results are what they
+are.
 
-## Why the gap is what it is
+## Why the results are what they are
 
-The benchmarks stress different things, and the gaps that remain have
-different causes:
+The benchmarks stress different parts of the compiler:
 
-1. **No vectorisation.** MSVC vectorises reduce's loop with SSE4.1 `pmulld`,
-   behind a run-time check of the processor, eight elements per iteration;
-   ddc runs a scalar loop, unrolled four times. This is most of what remains
-   of reduce's gap.
-2. **Unrolling needs a constant trip count.** A loop runs several iterations
-   per test only when its trip count is a known multiple of the factor; there
-   is no remainder loop, so a loop whose bound is a variable stays rolled and
-   pays a counter, a compare and a branch for every element.
-3. **Loads are opaque to the e-graph.** Loads are pinned effectful nodes with
-   no alias information, so `p[i] + p[i]` still issues two loads: there is no
-   redundant-load elimination and no store forwarding.
-4. **Loads are not folded into arithmetic.** Each load is a `mov` of its own,
-   where MSVC multiplies straight from memory, `imul ecx, DWORD PTR [...]`.
+1. **Scalar default vs opt-in `-msse2`.** Default `-O2` emits scalar code, so
+   on `reduce` MSVC wins by vectorising the loop with SSE4.1 `pmulld` behind a
+   run-time CPU check. With `-msse2`, ddc emits baseline 128-bit SSE2 code
+   (no SSE3/SSSE3/SSE4.1), factoring loop-invariant multipliers and additive
+   biases out of integer sum reductions and unrolling across independent XMM
+   accumulators ([optimisation.md](./optimisation.md#4-opt-in-sse2-auto-vectorisation-vectorize_loops)).
+2. **Baseline SSE2 vs SSE4.1 on general vector loops.** Staying strictly within
+   baseline SSE2 keeps `-msse2` compatible with every x86-64 processor. Loops
+   that need 32-bit lane-by-lane products (`a[i] * b[i]`) or signed 32-bit lane
+   min/max lower to multi-instruction SSE2 sequences where `cl /O2` uses single
+   SSE4.1 instructions (`pmulld`, `pmaxsd`, `pminsd`). Element-wise
+   `i32`/`i64`/`f32`/`f64` loops and additive/bitwise reductions map directly
+   to native SSE2 instructions.
+3. **Conservative memory alias analysis.** Load forwarding invalidates
+   conservatively on any store or call without general inter-statement alias
+   analysis; vectorised store loops rely on static object disjointness, exact
+   in-place matching, or a run-time non-overlap guard that falls back to the
+   scalar loop.
 
-hashmix is one serial chain of dependent operations, through inlined helpers,
-a rotation and the hash's multiplications, and the chains both compilers
-produce are the same length: scalar code like it is where the two compilers'
-output is most alike.
+`hashmix` is one serial chain of dependent operations through inlined helpers,
+a rotation and the hash's multiplications. Both compilers emit the same
+critical-path dependency length, so wall-clock time sits at the processor's
+latency floor.
 
-matmul is where ddc does best. Both compilers unroll its inner loop, ddc four
-times and MSVC sixteen, but MSVC computes each element's column address from
-the counters, four instructions an element, while ddc's two addresses step as
-pointers and its products are summed in pairs as they arrive.
+`matmul` is where ddc's scalar pipeline does best. Its inner loop steps two
+pointers via strength reduction, unrolls four times, folds the column load
+directly into `imul reg, DWORD PTR [...]`, and sums the products as they
+arrive, while MSVC computes each element's column address from loop counters.
 
 ## Methodology
 

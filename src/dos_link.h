@@ -70,12 +70,13 @@ void dos_atom_relocate(DosObject* object, int atom, int offset, int kind, const 
 int dos_object_add_code(DosObject* object, const char* name, int is_local, const StrBuf* code, const I86Asm* assembler);
 
 /* The runtime every program links against: the startup, the INT thunks and the
-   arithmetic helpers, built afresh for the instruction set in use. */
-void dos_runtime_build(DosObject* object, I86Cpu cpu);
+   arithmetic helpers, built afresh for the instruction set and format in use. */
+void dos_runtime_build(DosObject* object, I86Cpu cpu, int exe);
 
 typedef struct
 {
 	int stack_size;
+	int exe; /* 0: tiny-model .COM, 1: small-model MZ .EXE */
 } DosLinkOptions;
 
 typedef struct

@@ -9,8 +9,8 @@
 void source_file_init(SourceFile* file, const char* name, char* owned_text, size_t length)
 {
 	size_t index;
-	file->name = (char*)xmalloc(strlen(name) + 1);
-	memcpy(file->name, name, strlen(name) + 1);
+	size_t name_length = strlen(name) + 1;
+	file->name = NULL;
 	file->text = owned_text;
 	file->length = length;
 	file->base = 0;
@@ -18,6 +18,8 @@ void source_file_init(SourceFile* file, const char* name, char* owned_text, size
 	file->line_map_count = 0;
 	file->line_map_capacity = 0;
 	intvec_init(&file->line_starts);
+	file->name = (char*)xmalloc(name_length);
+	memcpy(file->name, name, name_length);
 	intvec_push(&file->line_starts, 0);
 	for (index = 0; index < length; index += 1)
 	{
