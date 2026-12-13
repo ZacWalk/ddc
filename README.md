@@ -25,8 +25,9 @@ program declares the C runtime functions it calls
 
 ## Build and test
 
-Requires CMake 3.24+, Ninja, and MSVC with a Windows SDK (Windows PowerShell 5.1
-or PowerShell 7+ for `.\dd.ps1`, or POSIX `sh` for `./dd` on Linux/macOS).
+Requires CMake 3.24+, Ninja, and MSVC with a Windows SDK on Windows (Windows
+PowerShell 5.1 or PowerShell 7+ for `.\dd.ps1`), or GCC on Linux and Clang on
+macOS (POSIX `sh` for `./dd`).
 
 ```powershell
 .\dd.ps1 build    # Debug and Release (./dd build on Linux/macOS)
