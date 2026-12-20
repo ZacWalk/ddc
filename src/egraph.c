@@ -15,12 +15,12 @@ void egraph_free(EGraph* graph)
 {
 	int index;
 	for (index = 0; index < graph->class_count; index += 1) intvec_free(&graph->classes[index].nodes);
-	free(graph->classes);
-	free(graph->nodes);
-	free(graph->node_class);
-	free(graph->node_canonical);
-	free(graph->parent);
-	free(graph->table);
+	xfree(graph->classes);
+	xfree(graph->nodes);
+	xfree(graph->node_class);
+	xfree(graph->node_canonical);
+	xfree(graph->parent);
+	xfree(graph->table);
 	memset(graph, 0, sizeof(*graph));
 }
 
@@ -115,7 +115,7 @@ static void table_grow(EGraph* graph)
 {
 	int index;
 	graph->table_size = graph->table_size * 2;
-	free(graph->table);
+	xfree(graph->table);
 	graph->table = (int*)xcalloc((size_t)graph->table_size, sizeof(int));
 	for (index = 0; index < graph->node_count; index += 1)
 	{
@@ -405,7 +405,7 @@ void egraph_rebuild(EGraph* graph)
 		{
 			graph->table_size *= 2;
 		}
-		free(graph->table);
+		xfree(graph->table);
 		graph->table = (int*)xcalloc((size_t)graph->table_size, sizeof(int));
 
 		for (index = 0; index < graph->node_count; index += 1)

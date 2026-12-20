@@ -9,6 +9,7 @@
 #include "util.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures;
@@ -321,7 +322,7 @@ static void data_model_tests(void)
 
 typedef struct
 {
-	DdcSources base;
+	ddc_sources base;
 	const char* const* names;
 	const char* const* texts;
 	int count;
@@ -340,54 +341,149 @@ static int same_name(const char* left, const char* right)
 	}
 }
 
-static int load_memory(DdcSources* self, const char* path, const void** bytes, size_t* size)
+static dd_status load_memory(void* context, const dd_string* path, dd_view_u8* bytes, dd_error* error)
 {
-	MemorySources* sources = (MemorySources*)self;
+	MemorySources* sources = (MemorySources*)context;
 	int index;
+	(void)error;
 	sources->asked += 1;
 	for (index = 0; index < sources->count; index += 1)
 	{
-		if (!same_name(sources->names[index], path)) continue;
-		*bytes = sources->texts[index];
-		*size = strlen(sources->texts[index]);
-		return 1;
+		if (!same_name(sources->names[index], (const char*)path->p)) continue;
+		bytes->p = (const uint8_t*)sources->texts[index];
+		bytes->len = strlen(sources->texts[index]);
+		return DD_OK;
 	}
-	return 0;
+	return DD_NOT_FOUND;
+}
+
+static dd_status load_broken(void* context, const dd_string* path, dd_view_u8* bytes, dd_error* error)
+{
+	(void)context;
+	(void)path;
+	(void)bytes;
+	error->status = DD_IO;
+	memcpy(error->text, "read failed: \"bad disk\"\nretry later", sizeof("read failed: \"bad disk\"\nretry later"));
+	return DD_IO;
+}
+
+static dd_status load_broken_include(void* context, const dd_string* path, dd_view_u8* bytes, dd_error* error)
+{
+	MemorySources* sources = (MemorySources*)context;
+	if (same_name((const char*)path->p, "lib.h"))
+	{
+		sources->asked += 1;
+		return load_broken(context, path, bytes, error);
+	}
+	return load_memory(context, path, bytes, error);
 }
 
 static void memory_sources(MemorySources* sources, const char* const* names, const char* const* texts, int count)
 {
 	sources->base.load = load_memory;
+	sources->base.ctx = sources;
 	sources->names = names;
 	sources->texts = texts;
 	sources->count = count;
 	sources->asked = 0;
 }
 
+/* The caller's heap: counts what is live, so a result freed with the wrong size
+   or not at all shows, and refuses when told to. */
+typedef struct
+{
+	int live;
+	size_t bytes;
+	int refuse;
+} TestHeap;
+
+static TestHeap test_heap_state;
+static dd_allocator test_heap;
+static dd_error last_error;
+
+static void* test_alloc(void* context, size_t size)
+{
+	TestHeap* heap = (TestHeap*)context;
+	void* block;
+	if (heap->refuse) return NULL;
+	block = malloc(size);
+	if (block == NULL) return NULL;
+	heap->live += 1;
+	heap->bytes += size;
+	return block;
+}
+
+static void test_free(void* context, void* pointer, size_t size)
+{
+	TestHeap* heap = (TestHeap*)context;
+	if (pointer == NULL) return;
+	heap->live -= 1;
+	heap->bytes -= size;
+	free(pointer);
+}
+
+/* At most four strings, as the library takes them. */
+static void strings_of(dd_view_string* view, dd_string* storage, const char* const* texts, int count)
+{
+	int index;
+	for (index = 0; index < count; index += 1)
+	{
+		storage[index].p = (const uint8_t*)texts[index];
+		storage[index].len = strlen(texts[index]);
+	}
+	view->p = count > 0 ? storage : NULL;
+	view->len = count > 0 ? (size_t)count : 0;
+}
+
+static dd_status compile_units(const char* const* names, int count, MemorySources* sources,
+                               const ddc_dos_options* options, ddc_dos_result** result)
+{
+	dd_string storage[4];
+	dd_view_string units;
+	strings_of(&units, storage, names, count);
+	last_error.status = DD_OK;
+	last_error.text[0] = '\0';
+	return ddc_dos_compile(&units, &sources->base, options, &test_heap, result, &last_error);
+}
+
+static dd_status load_reentrant(void* context, const dd_string* path, dd_view_u8* bytes, dd_error* error)
+{
+	ddc_dos_result* result = NULL;
+	dd_error nested_error;
+	dd_status status = ddc_dos_compile(NULL, NULL, NULL, &test_heap, &result, &nested_error);
+	check(status == DD_INVALID_ARGUMENT && result == NULL && strstr(nested_error.text, "recursive") != NULL,
+	      "a source callback cannot recursively enter the compiler");
+	ddc_dos_result_free(result, &test_heap);
+	return load_memory(context, path, bytes, error);
+}
+
 /* Compiles one unit called main.c and returns whether it built. */
-static int compile_one(const char* text, const DdcDosOptions* options, DdcDosResult* result)
+static int compile_one(const char* text, const ddc_dos_options* options, ddc_dos_result** result)
 {
 	MemorySources sources;
 	const char* names[1];
 	const char* texts[1];
-	const char* units[1];
 	names[0] = "main.c";
 	texts[0] = text;
-	units[0] = "main.c";
 	memory_sources(&sources, names, texts, 1);
-	return ddc_dos_compile(units, 1, &sources.base, options, result);
+	return compile_units(names, 1, &sources, options, result) == DD_OK;
 }
 
-static int mentions(const char* text, const char* needle)
+static int mentions(const dd_string* text, const char* needle)
 {
-	return text != NULL && strstr(text, needle) != NULL;
+	return text != NULL && text->p != NULL && strstr((const char*)text->p, needle) != NULL;
+}
+
+static int named(const ddc_function* function, const char* name)
+{
+	return strcmp((const char*)function->name.p, name) == 0;
 }
 
 static void library_tests(void)
 {
-	static const char* const names[] = {"main.c", "inc/lib.h", "other.c"};
+	static const char* const names[] = {"main.c", "inc/lib.h", "other.c", "inc/./lib.h"};
 	static const char* const texts[] =
-		{"#include \"lib.h\"\n#include <lib.h>\n#include \"LIB.H\"\n"
+		{"#include \"lib.h\"\n#include <lib.h>\n#include \"LIB.H\"\n#include <./lib.h>\n"
 	     "#ifndef __DOS__\n#error not DOS\n#endif\n"
 	     "static_assert(sizeof(int) == 2 && sizeof(long) == 4 && sizeof(long long) == 8 && sizeof(void*) == 2);\n"
 	     "static_assert(sizeof(40000) == 4 && sizeof(40000u) == 2 && sizeof(0x8000) == 2);\n"
@@ -398,173 +494,239 @@ static void library_tests(void)
 	     "static_assert((long)(1.02 * 65536) == 66846L);\n"
 	     "int twice(int value);\n"
 	     "int main(void) { return twice(ANSWER) + helper(); }\n",
-	     "#pragma once\nstatic int helper(void) { return 0; }\n", "int twice(int value) { return 2 * value; }\n"};
+	     "#pragma once\nstatic int helper(void) { return 0; }\n", "int twice(int value) { return 2 * value; }\n",
+	     "#pragma once\nstatic int helper(void) { return 0; }\n"};
 	static const char* const units[] = {"main.c", "other.c"};
 	static const char* const includes[] = {"inc"};
 	static const char* const defines[] = {"ANSWER=21"};
+	dd_string include_storage[1];
+	dd_string define_storage[1];
 	MemorySources sources;
-	DdcDosOptions options;
-	DdcDosResult first;
-	DdcDosResult second;
-	DdcDosResult result;
-	int index;
+	ddc_dos_options options;
+	ddc_dos_result* first = NULL;
+	ddc_dos_result* second = NULL;
+	ddc_dos_result* result = NULL;
+	size_t index;
 	int ordered = 1;
 	int has_main = 0;
+
+	memset(&test_heap_state, 0, sizeof(test_heap_state));
+	test_heap.alloc = test_alloc;
+	test_heap.free = test_free;
+	test_heap.ctx = &test_heap_state;
 
 	ddc_dos_options_init(&options);
 	check(options.optimisation == 2 && options.cpu == DDC_CPU_8086 && options.stack_size == 2048,
 	      "the library's defaults: -O2, the 8086 and a 2048-byte stack");
-	options.include_dirs = includes;
-	options.include_dir_count = 1;
-	options.defines = defines;
-	options.define_count = 1;
-	memory_sources(&sources, names, texts, 3);
-	ddc_dos_compile(units, 2, &sources.base, &options, &first);
-	check(first.ok && first.error_count == 0, "two units, an include directory and a define build");
-	if (!first.ok) printf("%s", first.diagnostics);
-	check(first.image_size > 0 && first.image[0] == 0xbc, "the image starts with the startup's MOV SP");
-	check(first.stack_top % 2 == 0 && first.stack_top >= 0x100 + (int)first.image_size + first.bss_size + 2048,
+	strings_of(&options.include_dirs, include_storage, includes, 1);
+	strings_of(&options.defines, define_storage, defines, 1);
+	memory_sources(&sources, names, texts, 4);
+	check(compile_units(units, 2, &sources, &options, &first) == DD_OK && first != NULL && first->error_count == 0,
+	      "two units, an include directory and a define build");
+	if (first == NULL) return;
+	if (first->error_count != 0) printf("%s", (const char*)first->diagnostics.p);
+	check(first->image.len > 0 && first->image.p[0] == 0xbc, "the image starts with the startup's MOV SP");
+	check(first->stack_top % 2 == 0 && first->stack_top >= 0x100u + first->image.len + first->bss_size + 2048u,
 	      "the stack sits above the image and its zeroed storage");
-	for (index = 0; index < first.function_count; index += 1)
+	for (index = 0; index < first->functions.len; index += 1)
 	{
-		if (index > 0 && first.functions[index].address < first.functions[index - 1].address) ordered = 0;
-		if (strcmp(first.functions[index].name, "main") == 0) has_main = 1;
+		if (index > 0 && first->functions.p[index].address < first->functions.p[index - 1].address) ordered = 0;
+		if (named(&first->functions.p[index], "main")) has_main = 1;
 	}
-	check(first.function_count >= 3 && strcmp(first.functions[0].name, "__ddc_start") == 0 &&
-	          first.functions[0].address == 0x100 && ordered && has_main,
+	check(first->functions.len >= 3 && named(&first->functions.p[0], "__ddc_start") &&
+	          first->functions.p[0].address == 0x100 && ordered && has_main,
 	      "the function list starts with the startup at 100h, in address order");
+	check(first->diagnostics.p != NULL && first->diagnostics.p[first->diagnostics.len] == 0 &&
+	          first->functions.len > 0 && first->functions.p[0].name.p[first->functions.p[0].name.len] == 0,
+	      "every string in the result is followed by a zero byte");
 
-	memory_sources(&sources, names, texts, 3);
-	ddc_dos_compile(units, 2, &sources.base, &options, &second);
-	check(second.ok && second.image_size == first.image_size &&
-	          memcmp(second.image, first.image, first.image_size) == 0,
+	memory_sources(&sources, names, texts, 4);
+	compile_units(units, 2, &sources, &options, &second);
+	check(second != NULL && second->error_count == 0 && second->image.len == first->image.len &&
+	          memcmp(second->image.p, first->image.p, first->image.len) == 0,
 	      "compiling again in the same process gives the same image");
-	ddc_dos_result_free(&second);
+	ddc_dos_result_free(second, &test_heap);
 
 	options.stack_size = 4096;
-	memory_sources(&sources, names, texts, 3);
-	ddc_dos_compile(units, 2, &sources.base, &options, &second);
-	check(second.ok && second.stack_top == first.stack_top + 2048, "the stack size moves the top of the stack");
-	ddc_dos_result_free(&second);
+	memory_sources(&sources, names, texts, 4);
+	check(compile_units(units, 2, &sources, &options, &second) == DD_OK && second->stack_top == first->stack_top + 2048,
+	      "the stack size moves the top of the stack");
+	ddc_dos_result_free(second, &test_heap);
 	options.cpu = DDC_CPU_386;
-	memory_sources(&sources, names, texts, 3);
-	ddc_dos_compile(units, 2, &sources.base, &options, &second);
-	check(second.ok, "the same units build for the 386");
-	ddc_dos_result_free(&second);
-	ddc_dos_result_free(&first);
+	memory_sources(&sources, names, texts, 4);
+	check(compile_units(units, 2, &sources, &options, &second) == DD_OK, "the same units build for the 386");
+	ddc_dos_result_free(second, &test_heap);
+	ddc_dos_result_free(first, &test_heap);
 
 	ddc_dos_options_init(&options);
-	options.emit_ir = 1;
-	check(compile_one("int main(void) { return 7; }\n", &options, &result) && mentions(result.ir, "func main") &&
-	          result.image == NULL,
+	options.emit_ir = true;
+	check(compile_one("int main(void) { return 7; }\n", &options, &result) && mentions(&result->ir, "func main") &&
+	          result->image.len == 0,
 	      "emit_ir returns the optimised IR and links nothing");
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &test_heap);
 
 	ddc_dos_options_init(&options);
-	check(compile_one("int main(void) { return 42; }\n", &options, &result) && result.function_count == 2 &&
-	          result.bss_size == 0 && result.data_size == 0,
+	check(compile_one("int main(void) { return 42; }\n", &options, &result) && result->functions.len == 2 &&
+	          result->bss_size == 0 && result->data_size == 0 && result->ir.len == 0,
 	      "a program that calls nothing gets only the startup from the runtime");
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &test_heap);
+
+	{
+		static const char* const single_text[] = {"int main(void) { return 0; }\n"};
+		memory_sources(&sources, units, single_text, 1);
+		sources.base.load = load_reentrant;
+		check(compile_units(units, 1, &sources, &options, &result) == DD_OK && result->image.len != 0,
+		      "rejecting a recursive call leaves the outer compilation intact");
+		ddc_dos_result_free(result, &test_heap);
+	}
 
 	check(!compile_one("alignas(4) int word;\nint main(void) { return word; }\n", &options, &result) &&
-	          mentions(result.diagnostics_json, "\"ddc.limit.over-alignment\""),
+	          mentions(&result->diagnostics_json, "\"ddc.limit.over-alignment\""),
 	      "DOS aligns nothing past a word");
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &test_heap);
 
 	check(!compile_one("int missing(void);\nint main(void) { return missing(); }\n", &options, &result) &&
-	          mentions(result.diagnostics_json, "\"ddc.dos.undefined-symbol\"") &&
-	          mentions(result.diagnostics, "missing"),
+	          mentions(&result->diagnostics_json, "\"ddc.dos.undefined-symbol\"") &&
+	          mentions(&result->diagnostics, "missing"),
 	      "an undefined function is a link error");
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &test_heap);
 
 	check(!compile_one("double scale;\nint main(void) { scale = 1.5; return 0; }\n", &options, &result) &&
-	          mentions(result.diagnostics_json, "\"ddc.limit.floating-point\""),
+	          mentions(&result->diagnostics_json, "\"ddc.limit.floating-point\""),
 	      "floating point at run time is refused");
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &test_heap);
 
 	check(!compile_one("struct pair { int a; int b; };\nint first(struct pair p) { return p.a; }\n"
 	                   "int main(void) { return 0; }\n",
 	                   &options, &result) &&
-	          mentions(result.diagnostics_json, "\"ddc.limit.aggregate-argument\"") &&
-	          mentions(result.diagnostics, "main.c(2,") && !mentions(result.diagnostics, "internal"),
+	          mentions(&result->diagnostics_json, "\"ddc.limit.aggregate-argument\"") &&
+	          mentions(&result->diagnostics, "main.c(2,") && !mentions(&result->diagnostics, "internal"),
 	      "a function taking a structure by value is refused where it is defined");
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &test_heap);
 
 	check(!compile_one("struct pair { int a; int b; };\n"
 	                   "struct pair make(void) { struct pair p; p.a = 1; p.b = 2; return p; }\n"
 	                   "int main(void) { return 0; }\n",
 	                   &options, &result) &&
-	          mentions(result.diagnostics_json, "\"ddc.limit.aggregate-return\""),
+	          mentions(&result->diagnostics_json, "\"ddc.limit.aggregate-return\""),
 	      "a function returning a structure by value is refused where it is defined");
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &test_heap);
 
 	check(!compile_one("char big[65000];\nint main(void) { return big[0]; }\n", &options, &result) &&
-	          mentions(result.diagnostics_json, "\"ddc.dos.image-too-large\""),
+	          mentions(&result->diagnostics_json, "\"ddc.dos.image-too-large\""),
 	      "a program that does not fit 64 KiB is refused");
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &test_heap);
 
 	/* Small-model MZ .EXE: separate 64 KiB code and data segments. */
 	{
-		DdcDosOptions exe_options;
+		ddc_dos_options exe_options;
 		ddc_dos_options_init(&exe_options);
 		exe_options.format = DDC_DOS_EXE;
-		check(compile_one("int main(void) { return 42; }\n", &exe_options, &result) && result.ok &&
-		          result.image_size >= 34 && result.image[0] == 'M' && result.image[1] == 'Z' &&
-		          result.data_size == 0 && result.bss_size == 0 && result.function_count == 2 &&
-		          strcmp(result.functions[0].name, "__ddc_start") == 0 && result.functions[0].address == 0,
+		check(compile_one("int main(void) { return 42; }\n", &exe_options, &result) && result->image.len >= 34 &&
+		          result->image.p[0] == 'M' && result->image.p[1] == 'Z' && result->data_size == 0 &&
+		          result->bss_size == 0 && result->functions.len == 2 &&
+		          named(&result->functions.p[0], "__ddc_start") && result->functions.p[0].address == 0,
 		      "small-model .EXE produces an MZ image starting at CS:0000 with no BSS");
-		ddc_dos_result_free(&result);
+		ddc_dos_result_free(result, &test_heap);
 
 		check(compile_one("char big[60000];\nint main(void) { return big[0]; }\n", &exe_options, &result) &&
-		          result.ok && result.image[0] == 'M' && result.image[1] == 'Z' && result.bss_size == 60000 &&
-		          result.image_size < 1024,
+		          result->image.p[0] == 'M' && result->image.p[1] == 'Z' && result->bss_size == 60000 &&
+		          result->image.len < 1024,
 		      "a 60 KiB BSS fits small-model .EXE without inflating the file");
-		ddc_dos_result_free(&result);
+		ddc_dos_result_free(result, &test_heap);
 
-		check(compile_one("int main(void) { return (int)__psp(); }\n", &exe_options, &result) && result.ok &&
-		          result.bss_size == 2,
+		check(compile_one("int main(void) { return (int)__psp(); }\n", &exe_options, &result) && result->bss_size == 2,
 		      "__psp() pulls in the 2-byte PSP storage in an .EXE");
-		ddc_dos_result_free(&result);
+		ddc_dos_result_free(result, &test_heap);
 
 		check(!compile_one("char huge[65000];\nint main(void) { return huge[0]; }\n", &exe_options, &result) &&
-		          mentions(result.diagnostics_json, "\"ddc.dos.image-too-large\""),
+		          mentions(&result->diagnostics_json, "\"ddc.dos.image-too-large\""),
 		      "an .EXE whose data and stack exceed 64 KiB is still refused");
-		ddc_dos_result_free(&result);
+		ddc_dos_result_free(result, &test_heap);
 	}
 
 	check(!compile_one("int x;\nchar c = (char)&x;\nint main(void) { return c; }\n", &options, &result) &&
-	          mentions(result.diagnostics_json, "\"ddc.dos.invalid-relocation\""),
+	          mentions(&result->diagnostics_json, "\"ddc.dos.invalid-relocation\""),
 	      "an address does not fit a byte of initialised data");
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &test_heap);
 
 	check(!compile_one("int main(void) { int local = 0; return *__args(local); }\n", &options, &result) &&
-	          mentions(result.diagnostics_json, "\"ddc.sema.invalid-args-builtin\""),
+	          mentions(&result->diagnostics_json, "\"ddc.sema.invalid-args-builtin\""),
 	      "__args takes a parameter of its own function");
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &test_heap);
 
-	check(!compile_one("int main(void) { return 0 }\n", &options, &result) && result.error_count == 1 &&
-	          mentions(result.diagnostics, "main.c(1,"),
-	      "a syntax error comes back as text naming the file");
-	ddc_dos_result_free(&result);
+	check(!compile_one("int main(void) { return 0 }\n", &options, &result) && result->error_count == 1 &&
+	          mentions(&result->diagnostics, "main.c(1,") && last_error.status == DD_MALFORMED &&
+	          strstr(last_error.text, "main.c(1,") != NULL,
+	      "a syntax error comes back as text naming the file, the first error in the dd_error");
+	ddc_dos_result_free(result, &test_heap);
 
 	{
 		static const char* const duplicate_names[] = {"a.c", "b.c"};
 		static const char* const duplicate_texts[] = {"int value = 1;\nint main(void) { return value; }\n",
 		                                              "int value = 2;\n"};
 		memory_sources(&sources, duplicate_names, duplicate_texts, 2);
-		check(!ddc_dos_compile(duplicate_names, 2, &sources.base, &options, &result) &&
-		          mentions(result.diagnostics_json, "\"ddc.dos.duplicate-symbol\""),
+		check(compile_units(duplicate_names, 2, &sources, &options, &result) == DD_MALFORMED &&
+		          mentions(&result->diagnostics_json, "\"ddc.dos.duplicate-symbol\""),
 		      "a name defined by two units is a link error");
-		ddc_dos_result_free(&result);
+		ddc_dos_result_free(result, &test_heap);
 	}
 
 	{
 		static const char* const missing[] = {"absent.c"};
 		memory_sources(&sources, names, texts, 0);
-		check(!ddc_dos_compile(missing, 1, &sources.base, &options, &result) &&
-		          mentions(result.diagnostics, "cannot open 'absent.c'") && sources.asked == 1,
-		      "a source the caller cannot supply is an error, not a file opened");
-		ddc_dos_result_free(&result);
+		check(compile_units(missing, 1, &sources, &options, &result) == DD_NOT_FOUND &&
+		          mentions(&result->diagnostics, "cannot open 'absent.c'") &&
+		          mentions(&result->diagnostics_json, "{\"code\":\"ddc.input.not-found\"") &&
+		          strstr(last_error.text, "absent.c") != NULL && sources.asked == 1,
+		      "a source the caller cannot supply is DD_NOT_FOUND, not a file opened");
+		ddc_dos_result_free(result, &test_heap);
+
+		memory_sources(&sources, names, texts, 3);
+		sources.base.load = load_broken;
+		check(compile_units(units, 1, &sources, &options, &result) == DD_IO && result != NULL &&
+		          last_error.status == DD_IO && strcmp(last_error.text, "read failed: \"bad disk\"\nretry later") == 0,
+		      "the sources' own failure is the compilation's, with its words");
+		ddc_dos_result_free(result, &test_heap);
+
+		strings_of(&options.include_dirs, include_storage, includes, 1);
+		memory_sources(&sources, names, texts, 4);
+		sources.base.load = load_broken_include;
+		check(compile_units(units, 2, &sources, &options, &result) == DD_IO && result != NULL && sources.asked == 2 &&
+		          result->image.len == 0 && result->functions.len == 0 && result->error_count == 1 &&
+		          mentions(&result->diagnostics_json, "{\"code\":\"ddc.input.read\"") &&
+		          mentions(&result->diagnostics_json, "\\\"bad disk\\\"\\nretry later"),
+		      "a fatal include read aborts before fallback, further units and linking, with escaped JSON diagnostics");
+		ddc_dos_result_free(result, &test_heap);
+		ddc_dos_options_init(&options);
+
+		memory_sources(&sources, names, texts, 3);
+		check(compile_units(units, 0, &sources, &options, &result) == DD_INVALID_ARGUMENT && result != NULL &&
+		          mentions(&result->diagnostics_json, "{\"code\":\"ddc.input.no-units\""),
+		      "no units is an invalid argument, and the diagnostics say so");
+		ddc_dos_result_free(result, &test_heap);
+
+		{
+			static const char* const unnamed_group[] = {"error="};
+			dd_string warning_storage[1];
+			strings_of(&options.warnings, warning_storage, unnamed_group, 1);
+			memory_sources(&sources, names, texts, 3);
+			check(compile_units(units, 2, &sources, &options, &result) == DD_INVALID_ARGUMENT && result != NULL &&
+			          result->error_count == 1 && result->image.len == 0 && sources.asked == 0 &&
+			          mentions(&result->diagnostics_json, "{\"code\":\"ddc.input.warning-option\"") &&
+			          mentions(&result->diagnostics, "unknown warning option '-Werror='") &&
+			          last_error.status == DD_INVALID_ARGUMENT &&
+			          strstr(last_error.text, "unknown warning option") != NULL,
+			      "an ill-formed warning option is an invalid argument, refused once before any unit is read");
+			ddc_dos_result_free(result, &test_heap);
+			ddc_dos_options_init(&options);
+		}
+
+		test_heap_state.refuse = 1;
+		memory_sources(&sources, names, texts, 3);
+		check(compile_units(units, 2, &sources, &options, &result) == DD_NO_MEMORY && result == NULL,
+		      "an allocator that refuses the result is DD_NO_MEMORY, with no result");
+		test_heap_state.refuse = 0;
 	}
 
 	{
@@ -573,45 +735,53 @@ static void library_tests(void)
 		                                          "int main(void) { return helper(41); }\n"};
 		static const size_t fail_points[] = {1, 2, 3, 5, 10, 20, 40, 80, 160, 320};
 		TargetKind saved_target = target_kind();
-		DdcDosResult baseline;
+		ddc_dos_result* baseline = NULL;
+		dd_string single_storage[1];
+		dd_view_string single_units;
 		int oom_hits = 0;
 		size_t point;
 
 		target_select(TARGET_WIN64);
 		memory_sources(&sources, single, single_text, 1);
-		check(!ddc_dos_compile(single, 1, &sources.base, &options, NULL) && target_kind() == TARGET_WIN64,
-		      "ddc_dos_compile rejects a NULL result pointer without crashing or changing target");
-		ddc_dos_result_free(NULL);
+		strings_of(&single_units, single_storage, single, 1);
+		check(ddc_dos_compile(&single_units, &sources.base, &options, &test_heap, NULL, NULL) == DD_INVALID_ARGUMENT &&
+		          ddc_dos_compile(&single_units, &sources.base, &options, NULL, &result, NULL) == DD_INVALID_ARGUMENT &&
+		          target_kind() == TARGET_WIN64,
+		      "ddc_dos_compile rejects a null result pointer or allocator without crashing or changing target");
+		ddc_dos_result_free(NULL, &test_heap);
 
-		check(ddc_dos_compile(single, 1, &sources.base, &options, &baseline) && baseline.image_size > 0,
+		check(compile_units(single, 1, &sources, &options, &baseline) == DD_OK && baseline->image.len > 0,
 		      "baseline compilation succeeds before OOM fault injection");
 
 		for (point = 0; point < sizeof(fail_points) / sizeof(fail_points[0]); point += 1)
 		{
-			int ok;
+			dd_status status;
 			memory_sources(&sources, single, single_text, 1);
 			util_fail_allocation_after(fail_points[point]);
-			ok = ddc_dos_compile(single, 1, &sources.base, &options, &result);
+			status = compile_units(single, 1, &sources, &options, &result);
 			util_fail_allocation_after(0);
-			if (!ok)
+			if (status != DD_OK)
 			{
 				oom_hits += 1;
-				check(!result.ok && result.error_count == 1 && result.image == NULL && result.functions == NULL &&
-				          result.ir == NULL && mentions(result.diagnostics, "out of memory") &&
-				          mentions(result.diagnostics_json, "out of memory") && target_kind() == TARGET_WIN64,
-				      "simulated OOM returns an error result cleanly and restores target");
+				check(status == DD_NO_MEMORY && result != NULL && result->error_count == 1 && result->image.len == 0 &&
+				          result->functions.len == 0 && result->ir.len == 0 &&
+				          strcmp((const char*)result->diagnostics.p, "ddc: error: out of memory\n") == 0 &&
+				          strcmp(last_error.text, "ddc: error: out of memory") == 0 &&
+				          mentions(&result->diagnostics_json, "\"ddc.input.out-of-memory\",\"severity\":\"error\"") &&
+				          target_kind() == TARGET_WIN64,
+				      "simulated OOM returns DD_NO_MEMORY and an error result, with its severity, and restores target");
 			}
-			ddc_dos_result_free(&result);
+			ddc_dos_result_free(result, &test_heap);
 		}
 		check(oom_hits >= 4, "simulated OOM triggered across multiple compilation stages");
 
 		memory_sources(&sources, single, single_text, 1);
-		check(ddc_dos_compile(single, 1, &sources.base, &options, &result) && result.ok &&
-		          result.image_size == baseline.image_size &&
-		          memcmp(result.image, baseline.image, baseline.image_size) == 0 && target_kind() == TARGET_WIN64,
+		check(compile_units(single, 1, &sources, &options, &result) == DD_OK && baseline != NULL &&
+		          result->image.len == baseline->image.len &&
+		          memcmp(result->image.p, baseline->image.p, baseline->image.len) == 0 && target_kind() == TARGET_WIN64,
 		      "subsequent compilation succeeds with identical output after OOM recovery");
-		ddc_dos_result_free(&result);
-		ddc_dos_result_free(&baseline);
+		ddc_dos_result_free(result, &test_heap);
+		ddc_dos_result_free(baseline, &test_heap);
 		target_select(saved_target);
 	}
 
@@ -623,7 +793,7 @@ static void library_tests(void)
 			"int pick(int a, int b) { return a > 0 && b < 10; }\n"
 			"int main(void) { return pick(1, 2); }\n",
 		};
-		DdcDosOptions ir_options;
+		ddc_dos_options ir_options;
 
 		target_select(TARGET_DOS);
 		opt_defaults(&opt, 2);
@@ -634,13 +804,16 @@ static void library_tests(void)
 		target_select(saved_target);
 
 		ddc_dos_options_init(&ir_options);
-		ir_options.emit_ir = 1;
+		ir_options.emit_ir = true;
 		memory_sources(&sources, sc_name, sc_text, 1);
-		check(ddc_dos_compile(sc_name, 1, &sources.base, &ir_options, &result) && result.ir != NULL &&
-		          !mentions(result.ir, "select "),
+		check(compile_units(sc_name, 1, &sources, &ir_options, &result) == DD_OK && result->ir.len != 0 &&
+		          !mentions(&result->ir, "select "),
 		      "DOS -O2 keeps short-circuit branches instead of emitting IR_SELECT");
-		ddc_dos_result_free(&result);
+		ddc_dos_result_free(result, &test_heap);
 	}
+
+	check(test_heap_state.live == 0 && test_heap_state.bytes == 0,
+	      "every result goes back to the caller's allocator whole, at the size it was given");
 }
 
 int run_dos_tests(void)

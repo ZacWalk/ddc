@@ -1,0 +1,50 @@
+cmake_minimum_required(VERSION 3.24)
+
+file(MAKE_DIRECTORY "${WORK_DIR}")
+set(source "${WORK_DIR}/main.c")
+set(image "${WORK_DIR}/program.com")
+set(before "previous output\n")
+file(WRITE "${source}" "int main(void) { return 0; }\n")
+file(WRITE "${image}" "${before}")
+
+function(run_ddc expected pattern)
+	execute_process(COMMAND "${DDC}" --target=dos ${ARGN}
+		RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+	if(NOT status STREQUAL "${expected}" OR NOT "${output}${errors}" MATCHES "${pattern}")
+		message(FATAL_ERROR "${ARGN}: expected ${expected} and '${pattern}', got ${status}\n${output}${errors}")
+	endif()
+endfunction()
+
+run_ddc(2 "multiple inputs" --emit-ir "${source}" "${source}" -o "${image}")
+run_ddc(2 "unknown warning option" -Werror= "${source}")
+run_ddc(2 "not supported for the DOS target" --opt-stats "${source}")
+run_ddc(0 "func main" --emit-ir "${source}" -o "${source}")
+run_ddc(2 "overwrite input" "${source}" -o "${source}")
+file(READ "${source}" actual_source)
+if(NOT actual_source STREQUAL "int main(void) { return 0; }\n")
+	message(FATAL_ERROR "A DOS driver command changed its input")
+endif()
+
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+	execute_process(
+		COMMAND /bin/sh -c [=[trap '' XFSZ; ulimit -f 0 || exit 125; exec "$@"]=] sh
+			"${DDC}" --target=dos "${source}" -o "${image}"
+		RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+	if(NOT status STREQUAL "2" OR NOT errors MATCHES "cannot write")
+		message(FATAL_ERROR "Expected an output flush failure; got ${status}\n${output}${errors}")
+	endif()
+endif()
+file(READ "${image}" after)
+if(NOT after STREQUAL before)
+	message(FATAL_ERROR "A failed DOS compile changed its previous output")
+endif()
+file(GLOB leftovers "${WORK_DIR}/program.ddc.*")
+if(leftovers)
+	message(FATAL_ERROR "DOS compilation left temporary files: ${leftovers}")
+endif()
+
+run_ddc(0 "__ddc_start" --map "${source}" -o "${image}")
+file(READ "${image}" first_byte LIMIT 1 HEX)
+if(NOT first_byte STREQUAL "bc")
+	message(FATAL_ERROR "The successful compile did not replace the old output with a COM image")
+endif()

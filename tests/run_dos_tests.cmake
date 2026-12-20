@@ -1,3 +1,5 @@
+cmake_minimum_required(VERSION 3.24)
+
 # Compiles every C program under tests/dos for DOS with ddc and runs it in
 # libdos's emulator, demu.
 #
@@ -17,6 +19,9 @@ foreach(required DDC DEMU SOURCE_DIR WORK_DIR)
 	endif()
 endforeach()
 if(NOT EXISTS "${DEMU}")
+	if(REQUIRE_DEMU)
+		message(FATAL_ERROR "DOS execution tests require demu at '${DEMU}'")
+	endif()
 	message(STATUS "DOS execution tests skipped: no demu at '${DEMU}'. Build libdos beside ddc, or configure "
 	               "ddc with -DDDC_DEMU=<demu>.")
 	return()
@@ -26,14 +31,18 @@ file(MAKE_DIRECTORY "${WORK_DIR}")
 set(test_dir "${SOURCE_DIR}/tests/dos")
 file(GLOB sources "${test_dir}/*.c")
 list(SORT sources)
+list(APPEND sources "${SOURCE_DIR}/examples/hello.c")
 if(DEFINED PROGRAMS AND NOT PROGRAMS STREQUAL "")
 	string(REPLACE "," ";" wanted "${PROGRAMS}")
 	set(selected "")
 	foreach(name IN LISTS wanted)
-		if(NOT EXISTS "${test_dir}/${name}.c")
+		if(name STREQUAL "hello")
+			list(APPEND selected "${SOURCE_DIR}/examples/hello.c")
+		elseif(EXISTS "${test_dir}/${name}.c")
+			list(APPEND selected "${test_dir}/${name}.c")
+		else()
 			message(FATAL_ERROR "Unknown DOS execution test: ${name}")
 		endif()
-		list(APPEND selected "${test_dir}/${name}.c")
 	endforeach()
 	set(sources "${selected}")
 endif()
@@ -42,9 +51,10 @@ set(passed 0)
 set(failed 0)
 foreach(source IN LISTS sources)
 	get_filename_component(name "${source}" NAME_WE)
+	get_filename_component(source_dir "${source}" DIRECTORY)
 	set(expected "ok\n")
-	if(EXISTS "${test_dir}/${name}.expected")
-		file(READ "${test_dir}/${name}.expected" expected)
+	if(EXISTS "${source_dir}/${name}.expected")
+		file(READ "${source_dir}/${name}.expected" expected)
 		string(REPLACE "\r\n" "\n" expected "${expected}")
 	endif()
 	set(units "${source}")
@@ -93,7 +103,7 @@ foreach(source IN LISTS sources)
 				break()
 			endif()
 			execute_process(
-				COMMAND "${DEMU}" -cpu ${emulated} "${image}"
+				COMMAND "${DEMU}" -r "${WORK_DIR}" -cpu ${emulated} "${image}"
 				WORKING_DIRECTORY "${WORK_DIR}"
 				TIMEOUT 60
 				RESULT_VARIABLE status

@@ -75,12 +75,17 @@ static int run_command(const char* command, int verbose, int quiet_stdout)
 	if (verbose) fprintf(stderr, "ddc: %s\n", command);
 #ifdef _WIN32
 	{
-		STARTUPINFOA startup;
+		STARTUPINFOW startup;
 		PROCESS_INFORMATION process;
 		SECURITY_ATTRIBUTES security;
 		HANDLE sink = INVALID_HANDLE_VALUE;
 		DWORD exit_code = 1;
-		char* mutable_command = duplicate(command);
+		wchar_t* mutable_command = wide_from_utf8(command);
+		if (mutable_command == NULL)
+		{
+			fprintf(stderr, "ddc: invalid UTF-8 in tool command\n");
+			return 1;
+		}
 		memset(&startup, 0, sizeof(startup));
 		memset(&process, 0, sizeof(process));
 		memset(&security, 0, sizeof(security));
@@ -89,7 +94,7 @@ static int run_command(const char* command, int verbose, int quiet_stdout)
 		{
 			security.nLength = sizeof(security);
 			security.bInheritHandle = TRUE;
-			sink = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0,
+			sink = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0,
 			                   NULL);
 			if (sink == INVALID_HANDLE_VALUE)
 			{
@@ -103,7 +108,7 @@ static int run_command(const char* command, int verbose, int quiet_stdout)
 			startup.hStdOutput = sink;
 			startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
 		}
-		if (!CreateProcessA(NULL, mutable_command, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &process))
+		if (!CreateProcessW(NULL, mutable_command, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &process))
 		{
 			fprintf(stderr, "ddc: cannot start tool (Windows error %lu)\n", (unsigned long)GetLastError());
 			status = 1;
@@ -249,6 +254,7 @@ static int compile_source(const DriverOptions* options, const char* input, const
 	}
 
 	arena_init(&arena);
+	ir_module_init(&module, &arena);
 	source_file_init(&file, input, text, length);
 	diag_init(&diagnostics, &file);
 	diag_set_format(&diagnostics, options->diagnostics_json ? DIAG_FORMAT_JSON : DIAG_FORMAT_TEXT);
@@ -307,6 +313,7 @@ static int compile_source(const DriverOptions* options, const char* input, const
 			       object->name != NULL ? object->name : "<anonymous>", type_to_string(&arena, object->type),
 			       object->is_definition ? " (defined)" : "");
 		}
+		if (!options->emit_ir) goto cleanup;
 	}
 
 	if (!lower_translation_unit(&unit, &diagnostics, &arena, &module))
@@ -393,6 +400,7 @@ static int compile_source(const DriverOptions* options, const char* input, const
 		goto cleanup;
 	}
 cleanup:
+	ir_module_free(&module);
 	sb_free(&assembly);
 	free(tokens.tokens);
 	diag_flush(&diagnostics, stderr);
@@ -422,15 +430,21 @@ typedef struct
 static char* absolute_path(const char* path)
 {
 #ifdef _WIN32
-	DWORD capacity = GetFullPathNameA(path, 0, NULL, NULL);
-	char* result;
-	if (capacity == 0) return NULL;
-	result = (char*)xmalloc((size_t)capacity);
-	if (GetFullPathNameA(path, capacity, result, NULL) == 0)
+	wchar_t* wide = wide_from_utf8(path);
+	wchar_t* full;
+	DWORD capacity;
+	DWORD length;
+	char* result = NULL;
+	if (wide == NULL) return NULL;
+	capacity = GetFullPathNameW(wide, 0, NULL, NULL);
+	if (capacity != 0)
 	{
-		free(result);
-		return NULL;
+		full = (wchar_t*)xcalloc((size_t)capacity, sizeof(wchar_t));
+		length = GetFullPathNameW(wide, capacity, full, NULL);
+		if (length != 0 && length < capacity) result = utf8_from_wide(full);
+		xfree(full);
 	}
+	xfree(wide);
 	return result;
 #else
 	char* result;
@@ -505,7 +519,14 @@ static int same_path(const char* left, const char* right)
 	absolute_right = absolute_path(right);
 	if (absolute_left == NULL || absolute_right == NULL) equal = 1;
 #ifdef _WIN32
-	else equal = _stricmp(absolute_left, absolute_right) == 0;
+	else
+	{
+		wchar_t* l = wide_from_utf8(absolute_left);
+		wchar_t* r = wide_from_utf8(absolute_right);
+		equal = l == NULL || r == NULL || CompareStringOrdinal(l, -1, r, -1, TRUE) == CSTR_EQUAL;
+		xfree(l);
+		xfree(r);
+	}
 #else
 	else equal = strcmp(absolute_left, absolute_right) == 0;
 #endif
@@ -579,8 +600,12 @@ static TemporaryFile* temporary_file(DriverFiles* files, const char* preferred, 
 		}
 #ifdef _WIN32
 		{
-			HANDLE handle = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-			DWORD error = GetLastError();
+			wchar_t* wide = wide_from_utf8(path);
+			HANDLE handle = wide == NULL
+			                    ? INVALID_HANDLE_VALUE
+			                    : CreateFileW(wide, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+			DWORD error = wide == NULL ? ERROR_INVALID_NAME : GetLastError();
+			xfree(wide);
 			created = handle != INVALID_HANDLE_VALUE;
 			if (created) CloseHandle(handle);
 			else if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS)
@@ -628,7 +653,7 @@ static TemporaryFile* temporary_with_extension(DriverFiles* files, const char* b
 
 static int file_has_content(const char* path)
 {
-	FILE* check = fopen(path, "rb");
+	FILE* check = open_path(path, "rb");
 	int nonempty = check != NULL && fgetc(check) != EOF;
 	if (check != NULL) fclose(check);
 	return nonempty;
@@ -644,7 +669,13 @@ static int publish_output(TemporaryFile* file, const char* output)
 		return 0;
 	}
 #ifdef _WIN32
-	ok = MoveFileExA(file->path, output, MOVEFILE_REPLACE_EXISTING) != 0;
+	{
+		wchar_t* source = wide_from_utf8(file->path);
+		wchar_t* destination = wide_from_utf8(output);
+		ok = source != NULL && destination != NULL && MoveFileExW(source, destination, MOVEFILE_REPLACE_EXISTING);
+		xfree(source);
+		xfree(destination);
+	}
 #else
 	ok = rename(file->path, output) == 0;
 #endif
@@ -674,25 +705,91 @@ static int is_object_path(const char* path)
 	return strcmp(lower, ".obj") == 0 || strcmp(lower, ".o") == 0;
 }
 
+static int clean_temporaries(DriverFiles* files, const DriverOptions* options, int status)
+{
+	int index;
+	for (index = 0; index < files->temporaries.count; index += 1)
+	{
+		TemporaryFile* file = (TemporaryFile*)files->temporaries.data[index];
+		if (file->owned)
+		{
+			if (options->keep_temporaries && file->keep && file_has_content(file->path))
+			{
+				if (options->verbose) fprintf(stderr, "ddc: kept temporary '%s'\n", file->path);
+			}
+			else if (remove_path(file->path) != 0 && errno != ENOENT)
+			{
+				fprintf(stderr, "ddc: cannot remove temporary '%s': %s\n", file->path, strerror(errno));
+				if (status == 0) status = 2;
+			}
+		}
+		xfree(file->path);
+		xfree(file);
+	}
+	ptrvec_free(&files->temporaries);
+	return status;
+}
+
 /* The DOS target reads its sources through the library interface, from the
    host's files. Each file is read when asked for and kept until the next. */
 typedef struct
 {
-	DdcSources base;
 	char* text;
 } HostSources;
 
-static int load_host_file(DdcSources* self, const char* path, const void** bytes, size_t* size)
+static dd_status load_host_file(void* context, const dd_string* path, dd_view_u8* bytes, dd_error* error)
 {
-	HostSources* sources = (HostSources*)self;
+	HostSources* sources = (HostSources*)context;
 	size_t length = 0;
-	char* text = read_entire_file(path, &length);
-	if (text == NULL) return 0;
+	char* text;
+	text = read_entire_file((const char*)path->p, &length);
+	if (text == NULL)
+	{
+		int cause = errno;
+		if (cause == ENOENT || cause == ENOTDIR) return DD_NOT_FOUND;
+		error->status = cause == ENOMEM ? DD_NO_MEMORY : cause == EACCES ? DD_ACCESS_DENIED : DD_IO;
+		snprintf(error->text, sizeof(error->text), "cannot read '%s': %s", (const char*)path->p, strerror(cause));
+		return error->status;
+	}
 	free(sources->text);
 	sources->text = text;
-	*bytes = text;
-	*size = length;
-	return 1;
+	bytes->p = (const uint8_t*)text;
+	bytes->len = length;
+	return DD_OK;
+}
+
+/* The library's result comes from the driver's heap. */
+static void* host_alloc(void* context, size_t size)
+{
+	(void)context;
+	return malloc(size);
+}
+
+static void host_free(void* context, void* pointer, size_t size)
+{
+	(void)context;
+	(void)size;
+	free(pointer);
+}
+
+/* The driver's strings as the library takes them; the view points into the
+   returned array, which the caller frees. */
+static dd_string* host_strings(const char* const* items, int count, dd_view_string* view)
+{
+	dd_string* strings;
+	int index;
+	view->p = NULL;
+	view->len = 0;
+	if (items == NULL || count <= 0) return NULL;
+	strings = (dd_string*)xcalloc((size_t)count, sizeof(dd_string));
+	for (index = 0; index < count; index += 1)
+	{
+		strings[index].p = (const uint8_t*)items[index];
+		strings[index].len = strlen(items[index]);
+	}
+	view->p = strings;
+	view->len = (size_t)count;
+	return strings;
 }
 
 static int has_exe_extension(const char* path)
@@ -709,9 +806,18 @@ static int has_exe_extension(const char* path)
 static int driver_run_dos(const DriverOptions* options)
 {
 	DriverFiles files;
-	HostSources sources;
-	DdcDosOptions dos;
-	DdcDosResult result;
+	HostSources host;
+	ddc_sources sources;
+	ddc_dos_options dos;
+	ddc_dos_result* result = NULL;
+	dd_allocator heap;
+	dd_error error;
+	dd_view_string units;
+	dd_string* unit_strings = NULL;
+	dd_string* include_strings = NULL;
+	dd_string* define_strings = NULL;
+	dd_string* warning_strings = NULL;
+	dd_status compiled;
 	int is_exe;
 	int index;
 	int status = 2;
@@ -730,6 +836,16 @@ static int driver_run_dos(const DriverOptions* options)
 		                "-msse2 are not available for it\n");
 		return 2;
 	}
+	if (options->show_optimiser_stats)
+	{
+		fprintf(stderr, "ddc: --opt-stats is not supported for the DOS target\n");
+		return 2;
+	}
+	if (options->emit_ir && options->output != NULL && files.input_count > 1)
+	{
+		fprintf(stderr, "ddc: -o with multiple inputs cannot be combined with --emit-ir\n");
+		return 2;
+	}
 	for (index = 0; index < files.input_count; index += 1)
 	{
 		FILE* input;
@@ -738,7 +854,7 @@ static int driver_run_dos(const DriverOptions* options)
 			fprintf(stderr, "ddc: --target=dos links only the C it compiles, not '%s'\n", files.inputs[index]);
 			return 2;
 		}
-		input = fopen(files.inputs[index], "rb");
+		input = open_path(files.inputs[index], "rb");
 		if (input == NULL)
 		{
 			fprintf(stderr, "ddc: cannot open '%s'\n", files.inputs[index]);
@@ -751,62 +867,77 @@ static int driver_run_dos(const DriverOptions* options)
 	files.outputs = (char**)xcalloc(1, sizeof(char*));
 	files.outputs[0] = options->output != NULL ? duplicate(options->output)
 	                                           : with_extension(files.inputs[0], is_exe ? ".exe" : ".com");
-	if (!output_is_safe(&files, 0)) goto cleanup;
+	if (!options->emit_ir && !output_is_safe(&files, 0)) goto cleanup;
 
 	ddc_dos_options_init(&dos);
-	dos.include_dirs = options->include_paths;
-	dos.include_dir_count = options->include_path_count;
-	dos.defines = options->defines;
-	dos.define_count = options->define_count;
-	dos.warnings = options->warning_options;
-	dos.warning_count = options->warning_option_count;
-	dos.suppress_warnings = options->suppress_warnings;
+	unit_strings = host_strings(files.inputs, files.input_count, &units);
+	include_strings = host_strings(options->include_paths, options->include_path_count, &dos.include_dirs);
+	define_strings = host_strings(options->defines, options->define_count, &dos.defines);
+	warning_strings = host_strings(options->warning_options, options->warning_option_count, &dos.warnings);
+	dos.suppress_warnings = options->suppress_warnings != 0;
 	dos.optimisation = options->optimisation;
 	dos.cpu = options->cpu_386 ? DDC_CPU_386 : DDC_CPU_8086;
 	dos.format = is_exe ? DDC_DOS_EXE : DDC_DOS_COM;
 	dos.standard = options->language.standard == LANG_C11 ? 11 : options->language.standard == LANG_C17 ? 17 : 23;
-	dos.defer = options->language.enable_defer;
-	if (options->stack_size > 0) dos.stack_size = options->stack_size;
-	dos.emit_ir = options->emit_ir;
-	sources.base.load = load_host_file;
-	sources.text = NULL;
-	ddc_dos_compile(files.inputs, files.input_count, &sources.base, &dos, &result);
-	free(sources.text);
-	fputs(options->diagnostics_json ? result.diagnostics_json : result.diagnostics, stderr);
+	dos.defer = options->language.enable_defer != 0;
+	if (options->stack_size > 0) dos.stack_size = (uint32_t)options->stack_size;
+	dos.emit_ir = options->emit_ir != 0;
+	host.text = NULL;
+	sources.load = load_host_file;
+	sources.ctx = &host;
+	heap.alloc = host_alloc;
+	heap.free = host_free;
+	heap.ctx = NULL;
+	error.status = DD_OK;
+	error.text[0] = '\0';
+	compiled = ddc_dos_compile(&units, &sources, &dos, &heap, &result, &error);
+	free(host.text);
+	if (result == NULL)
+	{
+		fprintf(stderr, "%s\n", error.text);
+		status = 1;
+		goto cleanup;
+	}
+	fputs(options->diagnostics_json ? (const char*)result->diagnostics_json.p : (const char*)result->diagnostics.p,
+	      stderr);
 	fflush(stderr);
-	if (!result.ok)
+	if (compiled != DD_OK)
 	{
 		status = 1;
 	}
 	else if (options->emit_ir)
 	{
-		fputs(result.ir, stdout);
+		fputs((const char*)result->ir.p, stdout);
 		status = 0;
-	}
-	else if (!write_entire_file(files.outputs[0], (const char*)result.image, result.image_size))
-	{
-		fprintf(stderr, "ddc: cannot write '%s'\n", files.outputs[0]);
 	}
 	else
 	{
-		status = 0;
-		if (options->show_map)
+		TemporaryFile* image = temporary_with_extension(&files, files.outputs[0], ".ddc.dos", 0);
+		if (image != NULL && !write_entire_file(image->path, (const char*)result->image.p, result->image.len))
+			fprintf(stderr, "ddc: cannot write '%s'\n", files.outputs[0]);
+		else if (image != NULL && output_is_safe(&files, 0) && publish_output(image, files.outputs[0])) status = 0;
+		if (status == 0 && options->show_map)
 		{
 			printf("%s: %d bytes: %d of code, %d of data; %d zeroed above, stack from %04Xh\n", files.outputs[0],
-			       (int)result.image_size, result.code_size, result.data_size, result.bss_size, result.stack_top);
-			for (index = 0; index < result.function_count; index += 1)
+			       (int)result->image.len, (int)result->code_size, (int)result->data_size, (int)result->bss_size,
+			       (unsigned int)result->stack_top);
+			for (index = 0; index < (int)result->functions.len; index += 1)
 			{
-				printf("  %04Xh %6d  %s\n", result.functions[index].address, result.functions[index].size,
-				       result.functions[index].name);
+				const ddc_function* function = &result->functions.p[index];
+				printf("  %04Xh %6d  %s\n", (unsigned int)function->address, (int)function->size,
+				       (const char*)function->name.p);
 			}
 		}
 	}
-	ddc_dos_result_free(&result);
+	ddc_dos_result_free(result, &heap);
 cleanup:
+	free(unit_strings);
+	free(include_strings);
+	free(define_strings);
+	free(warning_strings);
 	free(files.outputs[0]);
 	free(files.outputs);
-	ptrvec_free(&files.temporaries);
-	return status;
+	return clean_temporaries(&files, options, status);
 }
 
 int driver_run(const DriverOptions* options)
@@ -814,9 +945,22 @@ int driver_run(const DriverOptions* options)
 	DriverFiles files;
 	const char** objects;
 	Diagnostics warning_check;
-	int linking = options->stage == STAGE_EXECUTABLE && !options->emit_ir;
+	/* --emit-ast and --emit-ir print to standard output and write no file. */
+	int printing = options->emit_ast || options->emit_ir;
+	int linking = options->stage == STAGE_EXECUTABLE && !printing;
 	int status = 2;
 	int index;
+	diag_init(&warning_check, NULL);
+	for (index = 0; index < options->warning_option_count; index += 1)
+	{
+		if (!diag_apply_warning_option(&warning_check, options->warning_options[index]))
+		{
+			fprintf(stderr, "ddc: unknown warning option '-W%s'\n", options->warning_options[index]);
+			diag_free(&warning_check);
+			return 2;
+		}
+	}
+	diag_free(&warning_check);
 	if (options->target_dos) return driver_run_dos(options);
 	memset(&files, 0, sizeof(files));
 	ptrvec_init(&files.temporaries);
@@ -834,21 +978,10 @@ int driver_run(const DriverOptions* options)
 	}
 	if (!linking && options->output != NULL && files.input_count > 1)
 	{
-		fprintf(stderr, "ddc: -o with multiple inputs cannot be combined with -c, -S or --emit-ir\n");
+		fprintf(stderr, "ddc: -o with multiple inputs cannot be combined with -c, -S, --emit-ast or --emit-ir\n");
 		return 2;
 	}
-	diag_init(&warning_check, NULL);
-	for (index = 0; index < options->warning_option_count; index += 1)
-	{
-		if (!diag_apply_warning_option(&warning_check, options->warning_options[index]))
-		{
-			fprintf(stderr, "ddc: unknown warning option '-W%s'\n", options->warning_options[index]);
-			diag_free(&warning_check);
-			return 2;
-		}
-	}
-	diag_free(&warning_check);
-	files.output_count = options->emit_ir ? 0 : linking ? 1 : files.input_count;
+	files.output_count = printing ? 0 : linking ? 1 : files.input_count;
 	files.outputs = (char**)xcalloc((size_t)files.output_count, sizeof(char*));
 	objects = (const char**)xcalloc((size_t)files.input_count, sizeof(char*));
 	for (index = 0; index < files.output_count; index += 1)
@@ -862,10 +995,11 @@ int driver_run(const DriverOptions* options)
 		FILE* input;
 		if (is_object_path(files.inputs[index]) && !linking)
 		{
-			fprintf(stderr, "ddc: object input '%s' requires linking (no -c, -S or --emit-ir)\n", files.inputs[index]);
+			fprintf(stderr, "ddc: object input '%s' requires linking (no -c, -S, --emit-ast or --emit-ir)\n",
+			        files.inputs[index]);
 			goto cleanup;
 		}
-		input = fopen(files.inputs[index], "rb");
+		input = open_path(files.inputs[index], "rb");
 		if (input == NULL)
 		{
 			fprintf(stderr, "ddc: cannot open '%s'\n", files.inputs[index]);
@@ -886,7 +1020,7 @@ int driver_run(const DriverOptions* options)
 			objects[index] = files.inputs[index];
 			continue;
 		}
-		if (!options->emit_ir)
+		if (!printing)
 		{
 			if (!options->direct_coff)
 			{
@@ -906,7 +1040,7 @@ int driver_run(const DriverOptions* options)
 		                        object != NULL ? object->path : NULL);
 		if (status != 0) goto cleanup;
 		status = 2;
-		if (!linking && !options->emit_ir)
+		if (!linking && !printing)
 		{
 			TemporaryFile* output = options->stage == STAGE_ASSEMBLY ? assembly : object;
 			if (!output_is_safe(&files, index) || !publish_output(output, files.outputs[index]))
@@ -929,25 +1063,7 @@ int driver_run(const DriverOptions* options)
 	}
 	status = 0;
 cleanup:
-	for (index = 0; index < files.temporaries.count; index += 1)
-	{
-		TemporaryFile* file = (TemporaryFile*)files.temporaries.data[index];
-		if (file->owned)
-		{
-			if (options->keep_temporaries && file->keep && file_has_content(file->path))
-			{
-				if (options->verbose) fprintf(stderr, "ddc: kept temporary '%s'\n", file->path);
-			}
-			else if (remove(file->path) != 0 && errno != ENOENT)
-			{
-				fprintf(stderr, "ddc: cannot remove temporary '%s': %s\n", file->path, strerror(errno));
-				if (status == 0) status = 2;
-			}
-		}
-		free(file->path);
-		free(file);
-	}
-	ptrvec_free(&files.temporaries);
+	status = clean_temporaries(&files, options, status);
 	for (index = 0; index < files.output_count; index += 1) free(files.outputs[index]);
 	free(files.outputs);
 	free(objects);

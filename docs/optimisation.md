@@ -1,345 +1,284 @@
-# Optimisation Strategies
+# Optimisation
 
-How ddc transforms SSA IR into fast machine code, why the passes are ordered
-as they are, and how each stage works. For the full compiler pipeline and IR
-representation see [design.md](./design.md); for benchmark methodology and
-analysis see [performance.md](./performance.md); for measured timings see
-[README.md](../README.md#where-it-stands).
+How ddc's optimiser turns the SSA IR into fast code: the passes, their order, and which run on which target. The
+pipeline around the optimiser and the IR are in [design.md](design.md), the benchmarks in
+[performance.md](performance.md), and the measured timings in the [README](../README.md#where-it-stands).
 
-## Architecture at a glance
+The optimiser works in three layers:
 
-Production compilers typically run dozens of destructive, in-place passes whose
-ordering must be tuned by hand so one pass does not hide an opportunity from
-another. ddc instead splits optimisation into three cooperative layers:
+1. **Passes before saturation** (`src/opt.c`) change what rewriting expressions cannot: call boundaries, memory
+   traffic, control flow and the shape of loops.
+2. **Equality saturation and placement** (`src/egraph.c`, `src/opt.c`) rewrite expressions without destroying them,
+   numbering values and folding constants on the way, extract the cheapest form of each value, place it in the
+   shallowest legal loop and order each block.
+3. **The backends** (`src/x64.c`, `src/i86.c`) fold addresses and loads into operands, select instructions, allocate
+   registers and lay out blocks and frames.
 
-1. **Pre-saturation CFG and loop passes** (`src/opt.c`): structural transforms
-   that change call boundaries, memory traffic, control flow, or loop
-   iteration shape — things pure expression rewriting cannot express on its
-   own.
-2. **Equality saturation and global code motion** (`src/egraph.c`,
-   `src/opt.c`): non-destructive algebraic rewriting, global value numbering,
-   constant folding, two-stage DAG-aware extraction, dominator-based placement
-   (LICM, PRE and CSE in one rule), register-pressure-aware intra-block
-   scheduling, and branch folding.
-3. **Backend instruction selection, allocation and layout** (`src/x64.c`,
-   `src/i86.c`): folding addressing and loads into machine operands, branchless
-   `cmovcc`, rotations, pure-SSE2 vector lowering, linear-scan register
-   allocation with lifetime holes, leaf frame elision, and loop/branch layout.
-
-### End-to-end pass order
+## Pass order
 
 ```
 SSA IR from lower.c
   │
-  ├─ inline_module          (win64, -O1..-O3; once across the translation unit)
+  ├─ inline_module            once per translation unit (win64, -O1 and above)
   │
-  └─ for each function (opt_function):
-       1. snapshot_take          safety checkpoint for dominance verification
-       2. forward_loads          redundant loads & store forwarding (1st pass)
-       3. if_convert             small pure if-triangles/diamonds -> IR_SELECT
-       4. vectorize_loops        opt-in 128-bit baseline SSE2 (-msse2, -O2/-O3)
-       5. reduce_strength        affine loop addresses -> pointer PHIs; pow2 div/rem
-       6. unroll_loops           in-place 8x/4x/2x or 4x + remainder pre-loop
-       7. forward_loads          clean up loads exposed by unrolling (2nd pass)
-       8. e-graph import         hash-cons all pure values
-       9. saturate               apply rewrite rules + congruence closure
-      10. extract_best           Stage 1 tree cost + Stage 2 cross-root DAG cost
-      11. global placement       earliest / latest / shallowest loop depth
-      12. intra-block schedule   register-pressure-aware ordering
-      13. verify_ssa_dominance   rollback to snapshot on failure
-      14. ir_remove_dead_code    drop replaced and unused instructions
-      15. fold_branches          constant branch folding + trivial PHI cleanup
+  └─ opt_function, for each function:
+       1. snapshot_take          a copy of the function to return to
+       2. forward_loads          redundant loads and store-to-load forwarding
+       3. if_convert             small pure triangles and diamonds -> IR_SELECT
+       4. vectorize_loops        SSE2 loop vectorisation (-msse2 at -O2 and -O3)
+       5. reduce_strength        affine loop addresses -> stepping pointer phis
+       6. unroll_loops           8x, 4x or 2x in place, or a 4x pre-loop before the original
+       7. forward_loads          the loads unrolling exposes
+       8. import                 every pure value into the e-graph
+       9. saturate               rewrite rules and congruence closure
+      10. extract_best           the cheapest node of each class
+      11. materialise            the chosen expressions, as instructions
+      12. placement              a block for each new instruction
+      13. schedule               the order within each block
+      14. verify_ssa_dominance   on failure, snapshot_restore
+      15. ir_remove_dead_code
+      16. fold_branches          constant branches and trivial phis
   │
-  └─ x64.c (win64) or i86.c (dos):
-       address & load folding -> constant folding -> clobbers ->
-       linear-scan allocation -> empty-trampoline pruning ->
-       loop-head alignment -> frame layout & leaf elision -> emission
+  └─ x64.c for win64, i86.c for dos (Backend optimisations)
 ```
 
-### Levels and target gating
+Steps 3 to 6 run when their options are on ([Levels and target gating](#levels-and-target-gating)). When verification
+fails, `snapshot_restore` returns the function to its state as `opt_function` began, inlined but untouched by its own
+passes, and steps 15 and 16 do not run.
+
+## Levels and target gating
+
+`opt_defaults` sets the options for a level and a target:
 
 | Option | Effect |
 | --- | --- |
-| `-O0` | Skips `opt_module` entirely; runs backend lowering directly on SSA IR. |
-| `-O1`, `-O2` (default) | Full pipeline with e-graph budget `120,000` nodes, `32×` growth cap, `12` saturation rounds. |
-| `-O3` | Raises the budget to `400,000` nodes, `128×` growth cap, `30` saturation rounds. |
-| `-msse2` / `-mno-sse2` | Opt-in baseline SSE2 loop vectorisation on `win64` at `-O2`/`-O3` (off by default; rejected on `--target=dos`). |
+| `-O0` | Nothing changes: `opt_function` returns at once, and inlining needs `-O1` or above. |
+| `-O1`, `-O2` (default) | The whole pipeline, with an e-graph budget of 120,000 nodes, 32x growth and 12 rounds. |
+| `-O3` | A budget of 400,000 nodes, 128x growth and 30 rounds. |
+| `-msse2`, `-mno-sse2` | SSE2 loop vectorisation on win64 at `-O2` and `-O3`, on or off; off by default. |
 
-On `--target=dos`, `opt_defaults` enables the e-graph, load forwarding and
-branch folding, while disabling the 64-bit / `cmov` / code-size passes
-(inlining, if-conversion, strength reduction, unrolling, 64-bit magic-number
-division and SSE2 vectorisation) so code stays compact within DOS's 64 KiB
-segment.
+The e-graph, load forwarding and branch folding run on both targets. The other passes run on win64 alone, for the
+reasons `opt_defaults` gives:
 
----
+- inlining (callees of up to 48 instructions) and unrolling (up to 32) trade size for speed, and a DOS `.COM` keeps
+  its code and data in 64 KB;
+- the DOS target has no `cmov`, so an `IR_SELECT` would become branches again;
+- strength reduction widens 32-bit indices into 64-bit addresses, and division by a constant multiplies through a
+  64-bit product: only a 64-bit target computes either.
+
+`--target=dos` rejects `-msse2`, and the library (`src/api.c`) never turns vectorisation on.
 
 ## Purity, pinning, and safety invariants
 
-Every instruction is classified as **pure** or **effectful** by
-`ir_inst_is_pure` (`src/ir.c`):
+`ir_inst_is_pure` (`src/ir.c`) divides instructions in two:
 
-- **Effectful (pinned in program order):** `IR_LOAD`, `IR_STORE`, `IR_CALL`,
-  `IR_MEMCPY`, `IR_MEMSET`, `IR_NOP`, terminators (`IR_JUMP`, `IR_BRANCH`,
-  `IR_RETURN`, `IR_UNREACHABLE`), and any `IR_SDIV`/`IR_UDIV`/`IR_SREM`/
-  `IR_UREM` whose divisor is not a provably non-trapping `IR_CONST` (divisor
-  `0`, or `-1` for signed `sdiv`/`srem`, which can trap on `INT_MIN / -1`).
-- **Pure (free to rewrite and float):** arithmetic, shifts, comparisons,
-  conversions, selects, constants, addresses, vector operations, and integer
-  divisions/remainders with a provably non-trapping constant divisor.
+- **Effectful**, kept in program order: `IR_LOAD`, `IR_STORE`, `IR_CALL`, `IR_MEMCPY`, `IR_MEMSET`, `IR_NOP`, the
+  terminators (`IR_JUMP`, `IR_BRANCH`, `IR_RETURN`, `IR_UNREACHABLE`), and any `IR_SDIV`, `IR_UDIV`, `IR_SREM` or
+  `IR_UREM` whose divisor is not a constant that cannot trap. Zero traps, and so does `-1` as a signed divisor, on
+  `INT_MIN / -1`. The divisor is read at the division's own width, so `(int)4294967295u` is `-1` too.
+- **Pure**, free to rewrite and move: arithmetic, shifts, comparisons, conversions, selects, constants, addresses,
+  vector operations, and divisions by a constant that cannot trap.
 
-Keeping potentially trapping divisions pinned guarantees that equality
-saturation, global code motion and if-conversion never hoist a division past a
-zero-check such as `if (d != 0) q = a / d;`.
-
-`opt_function` takes an `IrSnapshot` before modifying a function and checks
-`verify_ssa_dominance` after rebuilding and scheduling. If an extraction ever
-produces an illegal dominance relation, the pass restores the snapshot rather
-than emitting invalid code.
-
----
+A division that may trap stays where it is, so neither saturation, placement nor if-conversion moves it above a test
+such as `if (d != 0) q = a / d;`. Phis and arguments are pure, but enter the e-graph as opaque leaves, as effectful
+values do, and so stay where they are.
 
 ## Pre-saturation passes
 
 ### 1. Inlining (`inline_module`)
 
-Runs once per translation unit before any function is optimised, so every
-inlined callee body is specialised to its caller's arguments.
+Runs once per translation unit, before any function is optimised, so each inlined body is specialised to its caller's
+arguments.
 
-- **Eligibility (`inline_size`, `call_matches`):** direct call to a function
-  defined in the same unit, at most `48` IR instructions, non-variadic, no
-  `IR_ARGS_ADDR`, non-self-recursive, entry block has no predecessors, at least
-  one `IR_RETURN`, and exact argument/result IR type match.
-- **Growth cap:** each caller may grow to at most `4 * inst_count + 64`
-  instructions.
-- **Effect on later passes:** inlining `rotate_left(v, 7)` exposes the constant
-  shift counts `7` and `25` so the backend emits a single `rol`; inlining a
-  helper with a constant array length exposes constant loop bounds to
-  vectorisation, unrolling and branch folding. After inlining, `calls_others`
-  is recomputed so a caller whose only calls were inlined becomes a leaf
-  function eligible for frame-pointer elision.
+- **What it inlines** (`inline_size`, `call_matches`): a direct call, neither variadic nor `noreturn`, to a function
+  defined in the same unit with at most 48 IR instructions. The callee is not variadic, does not call itself, takes no
+  `IR_ARGS_ADDR`, has an entry block without predecessors and at least one return, each with a value unless it returns
+  void; the call's arguments and result match its IR types exactly.
+- **How far a caller grows**: to at most `4 * inst_count + 64` instructions.
+- **What it exposes**: inlining `rotate_left(v, 7)` makes both shift counts constants, so the backend emits one `rol`;
+  a constant argument can give vectorisation, unrolling and branch folding a constant loop bound. The inliner then
+  recomputes the caller's `calls_others` and `max_call_args`, so a caller whose calls were all inlined becomes a leaf
+  that may omit its frame.
 
 ### 2. Load forwarding (`forward_loads`)
 
-Loads are opaque to the e-graph because memory may alias. `forward_loads`
-performs lightweight, sound memory redundancy elimination both before
-if-conversion/vectorisation and again after unrolling:
+Loads are opaque to the e-graph, because memory may alias. `forward_loads` removes redundant loads, before
+if-conversion and vectorisation and again after unrolling:
 
-- Maintains a bounded per-block cache (16 entries) of `(addr, offset,
-  type) -> value` entries.
-- Propagates the cache across single-predecessor dominator edges (`preds.count
-  == 1`), so a load in an `if` guard (`if (a[i] > m) m = a[i];`) forwards into
-  the `then` arm without reloading `a[i]`.
-- Matches addresses structurally (`same_address_expr`), recognising identical
-  address trees (`p + sext(i) * 4`) even when lowered as distinct instruction
-  ids before strength reduction.
-- Conservatively clears the cache at any `IR_CALL`, `IR_MEMCPY`, `IR_MEMSET`,
-  or `IR_FLAG_VOLATILE` access. An `IR_STORE` clears earlier entries and seeds
-  the cache with its own stored value (store-to-load forwarding).
-- Compacts eliminated `IR_NOP` placeholders out of every block immediately so
-  `if_convert` and `vectorize_loops` see pure, nop-free arms and bodies.
+- It keeps a cache of 16 `(address, offset, type) -> value` entries per block, evicting the oldest.
+- A block whose one predecessor comes before it in reverse postorder inherits that predecessor's cache, so the load in
+  `if (a[i] > m) m = a[i];` forwards into the `then` arm.
+- `same_address_expr` matches addresses by their structure, to a depth of 8, so `p + sext(i) * 4` built twice is one
+  address. It follows constants, frame, argument and global addresses, `ADD` and `MUL` in either order, `SUB`, `SHL`,
+  `SEXT` and `ZEXT`.
+- A call, `IR_MEMCPY`, `IR_MEMSET` or volatile access empties the cache. A store empties it and enters itself, so a
+  later load of the same address takes the stored value.
+- It removes the `IR_NOP`s it leaves, so `if_convert` and `vectorize_loops` see arms and bodies without them, and then
+  removes dead code.
 
 ### 3. If-conversion (`if_convert`)
 
-Enabled on `win64` (`opt_defaults`), running up to 16 fixed-point rounds
-converting small, pure control-flow diamonds and triangles into `IR_SELECT`
-(disabled on `--target=dos`, where 8086/386 has no `cmov` and lowers
-`IR_SELECT` back to branches):
+On win64, `if_convert` turns small pure triangles and diamonds into `IR_SELECT`, in up to 16 rounds:
 
-- An arm (`block_is_pure_arm`) must have a single predecessor (the branching
-  block), contain at most `6` instructions, have no `IR_PHI`s or effectful
-  instructions, and end with an `IR_JUMP` to the join block.
-- When both arms (diamond) or one arm (triangle) qualify and every PHI in the
-  join block has a scalar type, the arm instructions are hoisted into the
-  branching block and each join PHI becomes `IR_SELECT(cond, v_true, v_false)`.
-- **Why it matters:** eliminates unpredictable branches (the backend lowers
-  integer `IR_SELECT` to `cmovcc`) and collapses `if`-containing loop bodies
-  (such as `max`/`min` and clamp loops) into single-chain bodies that
-  `vectorize_loops` and `unroll_loops` can transform.
+- An arm (`block_is_pure_arm`) has the branching block as its only predecessor, at most 6 instructions, no phi and
+  nothing effectful, and ends in a jump to the join block.
+- When the arms qualify, and every phi in the join block has a type and an input of that type from each side, the
+  arms' instructions move into the branching block and each phi becomes `IR_SELECT(condition, if_true, if_false)`.
+- The backend lowers an integer `IR_SELECT` to `cmovcc`, so the branch goes; and a loop body with an `if`, such as a
+  `max`, `min` or clamp, becomes the single chain of blocks that `vectorize_loops` and `unroll_loops` transform.
 
 ### 4. Opt-in SSE2 auto-vectorisation (`vectorize_loops`)
 
-Enabled only when the user passes `-msse2` at `-O2` or `-O3` on `win64`, and
-placed **before** `reduce_strength` and `unroll_loops` so array accesses still
-have explicit index expressions and vectorised loops are not re-unrolled.
+Runs only with `-msse2` at `-O2` or `-O3` on win64. It comes before `reduce_strength` and `unroll_loops`, so array
+accesses still have their index expressions and a vectorised loop is not unrolled again.
 
-#### Target loops and vector types
+#### The loops it takes
 
-Targets single-chain, unit-step (`step == 1`) counted loops tested with
-`IR_SLT` or `IR_ULT` whose bound and initial counter are loop-invariant
-(`vec_is_invariant`, hoisted if defined inside the header) and whose body has
-no calls, volatiles, trapping divisions/remainders, or non-PHI live-outs.
+A counted loop with step 1, tested with `IR_SLT` or `IR_ULT` against a bound that, like the counter's start, is
+loop-invariant (`vec_is_invariant`). The body is a single chain of blocks of at most 64 instructions, with no phi,
+call, volatile access, trapping division or vector value, and nothing defined in the loop but the header's phis is
+used after it. It stores at most once, and its loads, store and reductions share one lane type:
 
-| Scalar lane | Vector IR type | Lanes (`VF`) | Width |
-| --- | --- | --- | --- |
-| `i32` | `IRT_V4I32` | 4 | 128-bit |
-| `i64` | `IRT_V2I64` | 2 | 128-bit |
-| `f32` | `IRT_V4F32` | 4 | 128-bit |
-| `f64` | `IRT_V2F64` | 2 | 128-bit |
+| Scalar lane | Vector IR type | Lanes |
+| --- | --- | --- |
+| `i32` | `IRT_V4I32` | 4 |
+| `i64` | `IRT_V2I64` | 2 |
+| `f32` | `IRT_V4F32` | 4 |
+| `f64` | `IRT_V2F64` | 2 |
 
-#### Supported patterns
+Every vector is 128 bits. A loop has at most 16 stride-1 loads, 16 invariant loads, 4 reductions, 8 pointer groups
+and 32 vector operations.
 
-1. **Integer reductions (exact modulo `2^W`):**
-   - Sum (`+`), bitwise (`&`, `|`, `^`) on `i32`/`i64`, and signed `min`/`max`
-     on `i32` (recognised from `IR_SELECT` emitted by `if_convert`, matching
-     equal constants by value as well as by id).
-   - **Distributive factoring for sum reductions:** because two's-complement
-     multiplication distributes exactly over addition modulo $2^{32}$ and
-     $2^{64}$, an additive reduction of the form
-     `total = total + expr * inv_weight + inv_bias` is decomposed into
-     accumulating `expr` alone inside the vector loop, then computing
-     `init + vhadd(v_acc) * inv_weight + vec_trips * inv_bias` once in
-     `vec.post`. This eliminates per-iteration multiplies and biases even for
-     64-bit integer reductions.
-   - **Accumulator unrolling:** pure single-load single-reduction loops unroll
-     `4×` (`4` independent XMM accumulators = `64` bytes / one cache line per
-     iteration); other small reductions and small store loops unroll `2×` (`2`
-     independent accumulators or `32` bytes per iteration).
-   - Floating-point reductions are deliberately **not** reassociated so
-     `-msse2` preserves bit-exact IEEE-754 results.
-2. **Contiguous stride-1 store loops (`i32`, `i64`, `f32`, `f64`):**
-   - Element-wise maps (`y[i] = y[i] + a * x[i]`, `c[i] = a[i] + b[i]`, clamp
-     loops via `IR_VSMAX`/`IR_VSMIN`, bit shifts by constant, 2D `ikj` inner
-     row updates `c[i*N+j] += t * b[k*N+j]`) execute the exact same IEEE-754
-     or integer operation in every lane.
-   - Loop-invariant scalars and provably non-aliasing invariant loads are
-     hoisted and broadcast once in `vec.pre` via `IR_VSPLAT`.
-   - **Alias safety:** each stride-1 load is compared against the store's affine
-     address:
-     - identical shape and displacement (`a[i] = a[i] * 2 + 1`): in-place safe,
-       no runtime check;
-     - identical shape with non-zero displacement (`a[i] = a[i - 1] + 1`):
-       loop-carried dependence, rejected statically;
-     - distinct underlying `IR_GLOBAL_ADDR` symbols or `IR_FRAME_ADDR` slots:
-       disjoint statically, no runtime check;
-     - otherwise (such as pointer parameters): emits a run-time non-overlap
-       guard in `vec.check` verifying
-       `(dst_start == src_start) || (dst_end <= src_start) || (src_end <= dst_start)`,
-       falling back to the scalar loop on overlap.
+#### Reductions
 
-#### Generated CFG and overflow-free trip count
+- **Integer reductions**, exact modulo `2^W`: sums and `&`, `|` and `^` on `i32` and `i64`, and signed `min` and `max`
+  on `i32`, matched from the `IR_SELECT`s `if_convert` makes. Floating-point reductions are not vectorised, so
+  `-msse2` gives the same results as scalar code.
+- **Factored sums**: multiplication distributes exactly over addition modulo `2^W`, so in a sum whose added term is a
+  value times a loop-invariant factor plus loop-invariant terms, the vector loop adds up the value alone. `vec.post`
+  multiplies the total by the factor once and adds the invariant terms times the vector trip count.
+- **Accumulators** start as zero for `+`, `|` and `^`, as all ones for `&`, and as the initial value for `min` and
+  `max`.
+
+The body is unrolled with independent accumulators or stores: 4x when the loop has no store, one reduction, one
+pointer group and at most 2 operations; 2x when it has no store, at most 2 reductions and 12 operations, or one store,
+no reduction, at most 3 groups and 6 operations; otherwise not at all.
+
+#### Store loops
+
+An element-wise map such as `y[i] = y[i] + a * x[i]` or `c[i] = a[i] + b[i]` performs the scalar operation in each
+lane: `+`, `-`, `&`, `|` and `^` on `i32` and `i64`, `*` on `i32`, shifts by a constant (arithmetic right shifts on
+`i32` only), the four float operations, and `i32` `min` and `max`. Loop-invariant values, and invariant loads proved
+not to alias the store, are hoisted and broadcast once in `vec.pre` with `IR_VSPLAT`.
+
+Each stride-1 load is checked against the store's affine address:
+
+- the same address (`a[i] = a[i] * 2 + 1`) is safe in place;
+- the same base at another displacement (`a[i] = a[i - 1] + 1`) carries a dependence, and the loop is rejected;
+- distinct globals or frame slots cannot overlap;
+- anything else, such as two pointer parameters, gets a run-time test in `vec.check`, that the store and load ranges
+  start together or do not overlap, and runs the scalar loop when it fails.
+
+#### The vector loop and its trip count
 
 ```
 preheader -> vec.guard (init < bound?)
                 ├─ false ─────────────────────────────────────┐
-                └─ true -> vec.check (trips >= step && alias?)│
+                └─ true -> vec.check (step <= trips, no alias?)│
                               ├─ false ───────────────────────┤
                               └─ true -> vec.pre              │
                                            └─ vec.body (loop) │
                                                 └─ vec.post   │
                                                      └───────>▼
-                                                           vec.rem -> header (original scalar loop)
+                                                           vec.rem -> header (the original loop)
 ```
 
-Because `vec.guard` establishes `init < bound`, `trips = bound - init` is exact
-in unsigned counter arithmetic even near `INT_MIN`/`INT_MAX`. `vec_trips =
-trips & -vec_step` is a positive multiple of `vec_step`, so `vec.body` is a
-bottom-tested loop that advances strength-reduced pointer PHIs directly and
-terminates on `ptr0_next != end_ptr0`. The original loop remains unchanged as
-both the `0..vec_step-1` remainder and the alias-fallback path. When `init` and
-`bound` are constants, `fold_branches` simplifies the guards after saturation.
+`vec.guard` establishes `init < bound`, so `trips = bound - init` is exact in unsigned arithmetic even near the
+type's limits. `vec_trips = trips & -vec_step` is a positive multiple of `vec_step`, so `vec.body` is a bottom-tested
+loop that steps its pointer phis and ends when the first reaches its end. The original loop runs the remaining
+iterations, and runs the whole loop when `vec.check` fails. With a constant `init` and `bound`, `fold_branches` removes
+the tests after saturation.
 
 ### 5. Strength reduction (`reduce_strength`)
 
-Finds counted loops (`find_counters`: one preheader, one back edge, header
-testing a signed `IR_SLT`/`IR_SLE` or unsigned `IR_ULT`/`IR_ULE` counter
-stepping by a positive constant) and replaces affine memory addresses with
-stepping pointer PHIs:
+`find_counters` finds counted loops: one preheader, one back edge, and a header that tests a counter phi with
+`IR_SLT`, `IR_SLE`, `IR_ULT` or `IR_ULE`, stepping by a constant from 1 to `0x40000000`. `reduce_strength` then
+replaces the loop's affine memory addresses, up to 16 of them, with stepping pointer phis:
 
-- **Affine decomposition (`decompose`):** expresses each load/store address as
-  `constant + sum(scale_i * inv_term_i) + coeff * counter`. When a 32-bit
-  expression is sign-extended (`IR_SEXT`), interval arithmetic (`value_bounds`)
-  over constants and enclosing loop counters proves the inner 32-bit arithmetic
-  cannot wrap before distributing `IR_SEXT` — never relying on signed overflow
-  being undefined.
-- **Address grouping (`same_shape`):** addresses that differ only by a constant
-  displacement share a single pointer PHI (up to `6` pointer groups per loop),
-  which the backend then folds into `[reg + disp]` memory operands.
-- **Non-negative counter division/remainder:** when a signed counter is proved
-  non-negative (`counter->low >= 0`), `counter / 2^k` and `counter % 2^k` fold
-  directly to `IR_SHR` and `IR_AND` without signed rounding bias.
+- **Affine decomposition** (`decompose`) writes each address as a constant, plus loop-invariant terms times their
+  scales, plus a coefficient times the counter. A sign-extended 32-bit expression is distributed only when interval
+  arithmetic (`value_bounds`) over constants and enclosing counters proves its 32-bit arithmetic cannot wrap; it never
+  relies on signed overflow being undefined.
+- **Grouping** (`same_shape`): addresses that differ by a constant displacement share one pointer phi, up to 6 groups
+  a loop, and the backend folds the displacements into `[reg + disp]` operands.
+- **Division of a counter**: when a signed counter is proved non-negative, `counter / 2^k` and `counter % 2^k` become
+  `IR_SHR` and `IR_AND`, without the rounding correction a negative value would need.
 
 ### 6. Loop unrolling (`unroll_loops`)
 
-Runs after strength reduction (skipping loops already vectorised or serving as
-a vector remainder):
+Runs after strength reduction, and skips the loops `vectorize_loops` transformed. Its size is the count of
+instructions that differ between copies: those that depend on a phi or have an effect.
 
-- **Constant-multiple in-place unrolling:** when the constant trip count is a
-  multiple of `8`, `4` or `2` and `body_size * factor <= 32`, collapses the
-  loop chain into one block and duplicates only phi-dependent or memory-touching
-  instructions `factor` times. Copies of `phi + const` chains are flattened to
-  `phi + k*const` (`copy_renamed`) so iterations execute in parallel rather
-  than forming serial chains.
-- **Dynamic / non-multiple remainder unrolling:** for unit-step `<` loops with
-  a loop-invariant bound where `body_size * 4 <= 32` (and constant trip counts
-  `>= 8`), emits a `4×` unrolled pre-loop (`unroll.guard` -> `unroll.header` ->
-  `unroll.body`) computing `main_bound = init + ((bound - init) & -4)` and
-  falling into the original scalar loop for the final `0..3` iterations.
-
----
+- **In place**: when a constant trip count is a multiple of 8, 4 or 2, and size times that factor is at most 32, the
+  loop's chain becomes one block with the differing instructions repeated. `copy_renamed` folds `phi + c` chains into
+  `phi + k * c`, so the copies step straight from the header's phis instead of forming one serial chain.
+- **With a remainder**: otherwise, for a step-1 `IR_SLT` or `IR_ULT` loop with an invariant bound, a size of at most 8
+  and a trip count unknown or at least 8, a 4x pre-loop (`unroll.guard`, `unroll.header`, `unroll.body`) runs to
+  `init + ((bound - init) & -4)`, and the original loop runs the last 0 to 3 iterations.
 
 ## Equality saturation
 
-The core of ddc's scalar optimiser is a hash-consed e-graph (`src/egraph.c`)
-driven by rewrite rules and a two-stage extractor (`src/opt.c`).
+The scalar optimiser is a hash-consed e-graph (`src/egraph.c`), driven by rewrite rules and an extractor in
+`src/opt.c`.
 
-### E-graph mechanics (`egraph.c`)
+### The e-graph
 
-- Every pure instruction is imported bottom-up into an e-class; effectful
-  values, PHIs and parameters enter as `EOP_OPAQUE` leaves referencing their
-  original IR id.
-- Identical canonical `(op, type, children, imm, symbol)` tuples hash-cons into
-  the same e-class immediately, giving global value numbering for free.
-- **Constant analysis:** each e-class tracks `(has_const, const_value)` folded
-  with unsigned host arithmetic and canonicalised to the IR width so folding
-  never triggers signed host overflow. Merging two classes propagates constants
-  across equivalences automatically.
-- **Congruence closure (`egraph_rebuild`):** after each rewrite round,
-  canonicalises child class ids, merges congruent parents, and marks superseded
-  duplicates non-canonical (`node_canonical = 0`) so each class's node list
-  stays deduplicated and subsequent rewrite rounds visit only canonical nodes.
+- Every pure instruction is imported bottom-up into an e-class. Effectful values, phis and arguments enter as
+  `EOP_OPAQUE` leaves that name their IR instruction.
+- Nodes with the same canonical operation, type, children, immediate and symbol share a class at once: global value
+  numbering, for nothing.
+- **Constants**: each class records whether it is constant and its value, folded in unsigned arithmetic and
+  sign-extended from the IR width, so folding never overflows a signed host integer. Merging two classes carries the
+  constant across.
+- **Congruence closure** (`egraph_rebuild`): after each round of rewrites, it canonicalises child classes, merges
+  congruent parents, and marks the duplicates non-canonical, so each class's node list has no duplicates and later
+  rounds visit canonical nodes alone.
 
 ### Rewrite rules (`apply_rules`)
 
-Matches across all canonical nodes in a child e-class (`collect_class_nodes`)
-rather than only the first node, so earlier merges never mask a pattern:
+A rule matches any canonical node of a child class (`collect_class_nodes`, up to a limit of 4 to 24 nodes per rule),
+not only the first, so an earlier merge never hides a pattern. Vector-typed nodes take no rules, but still share
+classes and move with placement.
 
-- **Arithmetic & algebraic identities:** commutativity, bounded associativity
-  for `IR_ADD`, constant reassociation `(x + c1) + c2` and `(x * c1) * c2`,
-  cancellation `(x + y) - y -> x`, distributivity `x * (y + z) -> x*y + x*z`,
-  factoring `(a * x) + (b * x) -> (a + b) * x`, `(x * c) ± x -> x * (c ± 1)`,
-  negation/subtraction bridging `x - y <-> x + (-y)` and `-(x - y) -> y - x`.
-- **Strength rewrites:** `x + x -> x << 1`, `x * 2^k <-> x << k`,
-  `x * (2^k ± 1) -> (x << k) ± x`, combined shifts `(x << c1) << c2` /
-  `(x >> c1) >> c2` (guarding total shift count `< bits`).
-- **Bitwise & comparison rules:** idempotence, absorption `(x | y) & x -> x`
-  and `x | (x & y) -> x`, factoring `(x & y) | (x & z) -> x & (y | z)`, double
-  `not`, `x ^ -1 -> ~x`, reflexive comparisons (`x == x -> 1`, `x < x -> 0`),
-  and constant/identical-branch `IR_SELECT` folding.
-- **32-bit constant division and remainder (`win64`):** signed division by
-  $2^k$ lowers to a biased shift (`divide_by_shifting`); any other constant
-  divisor $d \ge 2$ lowers to 64-bit multiplication by a Granlund-Montgomery
-  magic multiplier (`divide_by_multiplying`), with `x % d` rewritten as
-  `x - (x / d) * d` so quotient and remainder share the same multiply class.
-- Vector-typed e-nodes skip scalar algebraic rules (avoiding invalid scalar
-  constants on vector types) while still benefiting from hash-consing CSE and
-  global code motion.
+- **Arithmetic**: commutativity, associativity of `IR_ADD`, `(x + c1) + c2` and `(x * c1) * c2` with the constants
+  combined, `(x + y) - y -> x`, `x * (y + z) -> x*y + x*z`, `(a * x) + (b * x) -> (a + b) * x`,
+  `(x * c) - x -> x * (c - 1)`, `x - y <-> x + (-y)`, `-(x - y) -> y - x`, and double negation.
+- **Shifts and multiplication**: `x + x -> x << 1`, `x * 2^k <-> x << k`, `x * (2^k ± 1) -> (x << k) ± x`, and
+  `(x << c1) << c2` and `(x >> c1) >> c2` combined while the total is less than the width.
+- **Bitwise and comparisons**: idempotence, `(x | y) & x -> x`, `x | (x & y) -> x`,
+  `(x & y) | (x & z) -> x & (y | z)`, double `not`, `x ^ x -> 0`, `x ^ -1 -> ~x`, `x == x -> 1`, `x < x -> 0`, and an
+  `IR_SELECT` on a constant or between equal values.
+- **Unsigned division and remainder by a power of two** become a shift and a mask, on every target.
+- **32-bit division by a constant**, on win64: a signed division by `2^k` becomes a biased shift
+  (`divide_by_shifting`); another divisor becomes a 64-bit multiplication by a Granlund-Montgomery magic number
+  (`divide_by_multiplying`). `x % d` becomes `x - (x / d) * d`, sharing the quotient's multiplication.
 
 ### Budgets and saturation
 
-`saturate` runs until either a round adds no nodes and performs no merges
-(fully saturated), `max_iterations` is reached, or the node budget is hit. The
-effective node cap is `min(max_nodes, initial_nodes * node_growth + 4096)` so
-large sums cannot trigger combinatorial blowup. When full, `egraph_add` rejects
-new expressions outright rather than corrupting equivalences.
+`saturate` runs until a round adds no node and merges no class, until `max_iterations` rounds, or until the node
+budget is spent. The budget is `min(max_nodes, nodes after import * node_growth + 4096)`, since associativity and
+commutativity alone give a long sum every order of its terms. When the budget is spent, `egraph_add` refuses new
+nodes rather than corrupting the classes.
 
 ### Two-stage cost- and DAG-aware extraction (`extract_best`)
 
-The cost model (`opt_op_cost`) approximates AMD Zen 3 latency/issue costs:
+The cost model (`opt_op_cost`) approximates the latencies and issue costs of AMD Zen 3:
 
 | Operations | Cost |
 | --- | --- |
 | `arg`, `phi` | 0 |
-| `const`, `fconst`, `global`, `frame`, `add`, `sub`, `and`, `or`, `xor`, `neg`, `not`, shifts, `sext`/`zext`/`trunc`/`bitcast`, `fneg`, `vzero`, `vshl`/`vshr`/`vsar` | 1 |
+| `const`, `fconst`, `global`, `frame`, `add`, `sub`, `and`, `or`, `xor`, `neg`, `not`, shifts | 1 |
+| `sext`/`zext`/`trunc`/`bitcast`, `fneg`, `vzero`, `vshl`/`vshr`/`vsar` | 1 |
 | integer comparisons, `select`, `store`, `vsplat` | 2 |
 | scalar `mul`, `fadd`, `fsub`, float comparisons | 3 |
 | `fmul`, float/int conversions | 4 |
@@ -351,168 +290,100 @@ The cost model (`opt_op_cost`) approximates AMD Zen 3 latency/issue costs:
 | `srem`/`urem` (`i32` / `i64`) | 18 / 32 |
 | `call`, `memcpy`, `memset` | 20 |
 
-Extraction runs in two stages:
+`opt_function_cost`, which `--opt-stats` reports, weights each block by 8 per loop level, up to 6 levels.
 
-1. **Stage 1 — Fixed-point tree extraction with recurrence-latency tie-breaking:**
-   iterates until every class's chosen node settles. Among nodes of equal tree
-   cost, it minimises `(phi_depth, phi_latency)` where `phi_depth` is the
-   deepest loop depth of any `IR_PHI` the expression depends on and
-   `phi_latency` is the critical-path latency from that phi (or, when no phi is
-   involved, from the program-order arrival time of opaque inputs such as
-   loads). This automatically pulls loop-invariant or already-ready subterms
-   off the loop-carried recurrence (`(total + x) + c -> total + (x + c)`) and
-   reduces unrolled products as they arrive instead of keeping all of them
-   live.
-2. **Stage 2 — Cross-root DAG-cost refinement:** tree extraction overcharges
-   shared subexpressions because it pays for a shared child once per parent —
-   for instance, `x % 251` rewritten as `x - (x / 251) * 251` shares `x` and
-   can appear pricier than `srem` under pure tree cost when expanded, or
-   duplicate subexpressions across roots look equally cheap to recompute.
-   Stage 2 counts demand (`parents[]`) across all pinned roots, evaluates each
-   candidate node by deduplicated DAG cost (`dag_node_cost`, charging already
-   demanded classes zero marginal cost after verifying acyclicity with
-   `reaches_class`), and updates classes until fixed point.
+Extraction has two stages:
+
+1. **Tree extraction, to a fixed point**, breaking ties in cost by recurrence latency: among nodes of equal tree cost
+   it prefers the smaller pair of phi depth and latency (`class_phi_depth`, `class_phi_latency`), the loop depth of
+   the deepest phi the value depends on and the latency from that phi, or from when its opaque inputs such as loads
+   arrive. This takes loop-invariant and early-ready terms off a loop's recurrence
+   (`(total + x) + c -> total + (x + c)`), and adds an unrolled loop's products as they arrive instead of holding them
+   all.
+2. **DAG refinement**, for up to 4 rounds: tree cost charges a shared child once per parent, so it can make an
+   expansion such as `x - (x / 251) * 251` look dearer than it is. This stage counts the demand on each class from all
+   pinned roots, and prices each candidate by `dag_node_cost`, in which a class already demanded costs nothing more,
+   after `reaches_class` confirms the choice makes no cycle.
 
 ### Global code motion and intra-block scheduling
 
-Because pure extracted expressions have no block yet, placement assigns each
-one a block in three steps:
+The expressions extraction builds have no block. Placement gives each one:
 
-1. **Earliest legal block (`compute_earliest`):** deepest dominator-tree block
-   among all operands (entry block if none).
-2. **Latest legal block (`compute_latest`):** dominator-tree lowest common
-   ancestor (`ir_dom_lca`) of every use (for a PHI input, the corresponding
-   predecessor block).
-3. **Optimal block (`pick_block`):** walks up the dominator chain from `latest`
-   to `earliest` and picks the block with the **smallest `loop_depth`** (the
-   shallowest loop, preferring closer to `latest` on ties to shorten live
-   ranges).
+1. **Earliest** (`compute_earliest`): the deepest block in the dominator tree among its operands' blocks, or the
+   entry.
+2. **Latest** (`compute_latest`): the dominator-tree lowest common ancestor (`ir_dom_lca`) of its uses, taking a phi
+   input's use in the matching predecessor.
+3. **Chosen** (`pick_block`): walking up the dominators from latest to earliest, the block of smallest `loop_depth`,
+   the one nearest latest on a tie, to keep live ranges short.
 
-This single rule subsumes **LICM** (hoisting invariants out of loops), **PRE**
-(avoiding redundant computation on hot paths), and **CSE** (materialising each
-extracted e-class once).
+With each class built once, this one rule hoists loop invariants and removes common subexpressions.
 
-Within each block, `Scheduler` places pure instructions just before the first
-pinned consumer that needs them, **except** when all of a pure instruction's
-operands are already emitted and it is the last local reader of a block-local
-value (`schedule_drain`). Emitting it immediately frees that operand's register
-rather than holding loaded values across an unrolled loop body until the back
-edge.
+Within a block, the scheduler puts a new instruction just before the first pinned instruction that reads it, unless it
+can go earlier without holding more values live: once its operands are in place and it is the last reader of a value
+made in the block, it goes in at once (`schedule_drain`). An unrolled loop's additions then follow its loads, instead
+of every load waiting in a register for the back edge. Comparisons wait for the branches that test them.
 
 ### Post-saturation branch folding (`fold_branches`)
 
-After dominance verification and dead-code elimination, `fold_branches` runs a
-fixed-point pass turning branches on known `IR_CONST` conditions (or with
-identical targets) into `IR_JUMP`, recomputing reachability, dropping
-unreachable PHI predecessors, and collapsing trivial PHIs. This eliminates
-vector/unroll guard branches and dead remainder paths whenever loop bounds are
-compile-time constants.
-
----
+After verification and dead-code removal, `fold_branches` turns each branch on a constant, or with both targets the
+same, into a jump, then drops phi inputs from unreachable blocks and collapses trivial phis, repeating up to 16 times.
+With constant loop bounds this removes the vectoriser's and unroller's tests and the remainder loops they make
+unreachable.
 
 ## Backend optimisations
 
-Both the MASM and `--direct-coff` x86-64 backends (`src/x64.c`) share the same
-instruction selection, register allocation, and layout passes (for the 16-bit
-DOS backend's register passing and branch shortening see
-[design.md](./design.md#the-dos-backend)):
+The x86-64 backend (`src/x64.c`) shares its selection, allocation and layout between MASM and `--direct-coff`
+output. Its `generate_function` runs `split_critical_edges`, `hoist_arguments`, dead-code removal, `build_layout`,
+`select_addresses`, `mark_folded_constants`, `collect_clobbers`, `allocate_registers`, `prune_empty_trampolines`,
+`mark_loop_heads` and `assign_frame`, then emits the function. The DOS backend (`src/i86.c`) has passes of its own,
+from `split_edges` to `i86_finish`'s branch shortening ([design.md](design.md#the-dos-backend)).
 
-- **Complex addressing (`select_addresses`):** matches `base + index*scale +
-  disp` (scales `1, 2, 4, 8`, signed 32-bit displacement) for loads, stores, and
-  64-bit `lea`. Three-address 32-bit additions (`dst = a + b` or `a + imm` with
-  `dst != a, b`) lower to single 32-bit `lea r32, [...]` instructions.
-- **Memory-operand folding (`can_fold_load_into`):** single-use, same-block,
-  non-volatile scalar loads (4- or 8-byte) with no intervening store, call,
-  block memory op or volatile barrier fold directly into memory operands of
-  `add`, `sub`, `and`, `or`, `xor`, `imul`, `movsx`/`movzx`/`movsxd`, and
-  scalar SSE `addss`/`addsd`/`subss`/`subsd`/`mulss`/`mulsd`/`divss`/`divsd`.
-  128-bit vector loads are intentionally never folded into SSE2 ALU memory
-  operands because those require 16-byte alignment, whereas `movdqu` never
-  faults on unaligned pointers.
-- **Fused comparisons, branchless selects and rotations:** comparisons feeding
-  an `IR_BRANCH` or integer `IR_SELECT` are fused into `cmp` + `jcc`/`cmovcc`
-  without materialising `0`/`1`. Both constant and variable-count rotations
-  `(x << c) | (x >> (w - c))` lower to one `rol`.
-- **Constant & immediate encodings:** constants stay out of registers via
-  32-bit immediates, 3-operand `imul reg, reg, imm` (in both MASM and direct
-  COFF), and `xor r32, r32` for zeroing.
-- **Pure-SSE2 vector lowering (`emit_vector`):** shared across MASM and
-  `--direct-coff`; uses strictly baseline SSE2 (`movdqu`, `movdqa`, `paddd`/
-  `psubd`/`paddq`/`psubq`, `pand`/`pandn`/`por`/`pxor`, `pslld`/`psrld`/
-  `psrad`/`psllq`/`psrlq`/`psrldq`, `pshufd`, `punpckldq`/`punpcklqdq`,
-  `addps`/`subps`/`mulps`/`divps`, `addpd`/`subpd`/`mulpd`/`divpd`, `shufps`).
-  `v4i32` multiply decomposes via `pmuludq` on even/odd lanes and skips
-  shifting the right-hand operand when it is an `IR_VSPLAT`; signed `v4i32`
-  min/max lower to a 5-instruction `pcmpgtd` + `pand`/`pandn`/`por` sequence
-  when register-allocated.
-- **Linear-scan register allocation with holes (`allocate_registers`):** tracks
-  disjoint live ranges per value (instruction `i` uses and defines at position
-  `2i + 1`; live-ins start at the even position before a block), weights spill
-  costs by $8^{\text{loop\_depth}}$, enforces fixed-register clobbers
-  (`rax`/`rdx` for division, `rcx` for variable shifts, volatile regs at
-  calls), coalesces two-address operands, PHIs and ABI registers, reserves
-  `r10`/`r11`/`xmm4`/`xmm5` as spill scratch, rematerialises frame/global
-  addresses instead of spilling them, and allocates 16-byte aligned slots for
-  vector spills.
-- **Control flow and frames:**
-  - Critical-edge splitting isolates PHI copies onto dedicated edges, followed
-    by fixed-point empty-trampoline pruning (`prune_empty_trampolines`) that
-    removes any split block whose PHI copies coalesced away so loop back-edges
-    jump directly to the loop head.
-  - Back-edge test repetition (`repeats_test`) copies a header-only comparison
-    onto the latch jump so loops execute a single conditional branch per
-    iteration.
-  - Backward branch targets (loop heads) are aligned on 16-byte boundaries
-    (`ALIGN 16`).
-  - Leaf functions with no calls, stack slots, spills, or callee-saved
-    registers omit the `push rbp; mov rbp, rsp` prologue and epilogue
-    (`omit_frame`).
+- **Addressing** (`select_addresses`): matches `base + index*scale + disp`, with scales 1, 2, 4 and 8 and a signed
+  32-bit displacement, for loads, stores and 64-bit `lea`. A 32-bit addition whose destination differs from its
+  register operands is one `lea r32, [...]`.
+- **Loads folded into operands** (`can_fold_load_into`): a non-volatile load of 4 or 8 bytes in the user's block, with
+  no store, call, block memory operation or volatile access between, becomes the memory operand of `add`, `sub`,
+  `and`, `or`, `xor`, `imul`, or a scalar SSE `add`, `sub`, `mul` or `div`; a 1-, 2- or 4-byte load becomes that of
+  `movsx`, `movzx` or `movsxd`. A 128-bit load is never folded into an SSE2 operation, whose memory operand must be
+  16-byte aligned; `movdqu` loads it without that requirement.
+- **Comparisons, selects and rotations**: a comparison that feeds an `IR_BRANCH` or an integer `IR_SELECT` becomes
+  `cmp` with `jcc` or `cmovcc`, never a 0 or 1. A rotation `(x << c) | (x >> (w - c))`, by a constant or a variable
+  count, is one `rol`.
+- **Constants** stay out of registers where the encoding allows (`mark_folded_constants`): 32-bit immediates,
+  `imul reg, reg, imm`, and `xor r32, r32` for zero.
+- **SSE2 vectors** (`emit_vector`): MASM and COFF output share one lowering, in baseline SSE2 alone. A `v4i32` multiply
+  uses `pmuludq` on the even and odd lanes, without shifting a right-hand `IR_VSPLAT`; a signed `v4i32` `min` or `max`
+  is `pcmpgtd` with `pand`, `pandn` and `por`.
+- **Register allocation** (`allocate_registers`): linear scan over live ranges with holes. Instruction `i` reads and
+  writes at position `2i + 1`, and a value live into a block, a phi or an argument starts at the even position before
+  it. Spill weights rise by 8 per loop level, up to 6 levels. The allocator honours fixed registers (`rax` and `rdx`
+  for division, `rcx` for variable shifts, the volatile registers at calls), coalesces two-address operands, phis and
+  ABI registers, keeps `r10`, `r11`, `xmm4` and `xmm5` as spill scratch, recomputes a frame or global address
+  instead of spilling it, and gives vector spills 16-byte-aligned slots.
+- **Control flow and frames**:
+  - `split_critical_edges` gives phi copies an edge of their own; `prune_empty_trampolines` then removes each split
+    block whose copies coalesced away, so a back edge jumps straight to its loop head.
+  - A back edge into a header that only tests its phis repeats the test (`repeats_test`), so the loop takes one
+    branch per iteration.
+  - `mark_loop_heads` starts each block a later jump reaches on a 16-byte boundary (`ALIGN 16` in MASM).
+  - A leaf with no calls, frame slots, spills, stack arguments or callee-saved registers omits `push rbp; mov rbp, rsp`
+    and its epilogue (`omit_frame`).
 
----
+## Where this lives
 
-## How the passes compose: three walkthroughs
-
-### `bench/reduce.c` with `-O2 -msse2`
-
-```c
-for (index = 0; index < count; index = index + 1) {
-    int weight = scale * bias + scale * 8 - scale;
-    total = total + values[index] * weight + (scale * bias);
-}
-```
-
-1. `inline_module` inlines `reduce` into `main`, exposing `count = 65536`.
-2. `vectorize_loops` recognises the `i32` sum reduction, proves `weight` and
-   `scale * bias` are loop-invariant, factors `* weight` and `+ (scale * bias)`
-   out to `vec.post`, and emits a `4×` unrolled pure-SSE2 loop accumulating 16
-   `int`s (`64` bytes) per iteration into four XMM registers.
-3. Saturation simplifies `scale * 8 - scale` and hoists invariant setup out of
-   the loop; `fold_branches` folds away the constant `0 < 65536` and
-   `16 <= 65536` guards.
-4. `x64.c` coalesces all loop PHIs into `xmm0..xmm3` and `rsi`, prunes the
-   empty critical-edge trampoline, aligns the loop head, and emits an
-   11-instruction loop body (`4× movdqu`, `4× paddd`, `lea`, `cmp`, `jne`).
-
-### `bench/matmul.c` (scalar `-O2`)
-
-1. `reduce_strength` proves `i * 64 + k` and `k * 64 + j` never wrap in 32 bits
-   and replaces both array addresses with two stepping pointers (`+4` and
-   `+256` bytes per `k`).
-2. `unroll_loops` unrolls the `k` loop `4×` in place with flat displacements
-   (`+0/+4/+8/+12` and `+0/+256/+512/+768`).
-3. Saturation extracts the four products in arrival order (`((p0 + p1) + p2) +
-   p3`) so the scheduler folds each product into the running sum immediately
-   instead of holding all four live.
-4. `x64.c` folds every column load directly into `imul reg, DWORD PTR [...]`
-   and keeps the entire inner loop spill-free.
-
-### `if (a[i] > m) m = a[i];` (with `-O2` or `-O2 -msse2`)
-
-1. `forward_loads` sees `a[i]` loaded in the guard and structurally matches the
-   reload in the `then` arm, forwarding the first load and compacting away the
-   `IR_NOP`.
-2. `if_convert` sees the now-pure `then` arm and collapses the diamond into
-   `m = select(m < x, x, m)`.
-3. Without `-msse2`, `x64.c` fuses `m < x` into `cmp` + branchless `cmovg`.
-   With `-msse2`, `vectorize_loops` matches the signed `i32` max reduction and
-   emits a `4×` unrolled pure-SSE2 `pcmpgtd` + bitwise-select vector loop.
+| Part | File | Symbols |
+| --- | --- | --- |
+| Options for a level and target | `src/opt.c` | `opt_defaults` |
+| `-msse2` | `src/main.c`, `src/driver.c` | `enable_sse2`, `vectorize_sse2` |
+| The module and each function | `src/opt.c` | `opt_module`, `inline_module`, `opt_function` |
+| Load forwarding and if-conversion | `src/opt.c` | `forward_loads`, `if_convert` |
+| Vectorising, strength reduction, unrolling | `src/opt.c` | `vectorize_loops`, `reduce_strength`, `unroll_loops` |
+| Purity | `src/ir.c` | `ir_inst_is_pure` |
+| The e-graph | `src/egraph.c` | `egraph_add`, `egraph_union`, `egraph_rebuild` |
+| Rules and saturation | `src/opt.c` | `apply_rules`, `saturate` |
+| Costs and extraction | `src/opt.c` | `opt_op_cost`, `opt_function_cost`, `extract_best` |
+| Placement and scheduling | `src/opt.c` | `pick_block`, `schedule_wanted`, `schedule_drain` |
+| Verification and recovery | `src/opt.c` | `verify_ssa_dominance`, `snapshot_take`, `snapshot_restore` |
+| Branch folding | `src/opt.c` | `fold_branches` |
+| The x86-64 backend | `src/x64.c` | `generate_function`, `select_addresses`, `allocate_registers`, `emit_vector` |
+| The DOS backend | `src/i86.c` | `generate_function`, `i86_finish` |

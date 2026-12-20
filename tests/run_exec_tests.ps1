@@ -1,4 +1,4 @@
-# Compiles, links and runs every C program under tests/exec with ddc.
+# Compiles, links and runs every C program under tests/exec and the README example.
 #
 # A test passes when the produced executable exits with status 0. When a file
 # NAME.expected sits next to NAME.c its contents must match the program's
@@ -49,6 +49,7 @@ $passed = 0
 $failed = 0
 $failures = New-Object System.Collections.Generic.List[string]
 $sources = @(Get-ChildItem -Path (Join-Path $SourceDir 'tests\exec\*.c') | Sort-Object Name)
+$sources += Get-Item -LiteralPath (Join-Path $SourceDir 'examples\hello.c')
 $backends = @('masm')
 if ($DirectCoff) { $backends += 'direct' }
 if ($Programs) {
@@ -63,13 +64,13 @@ foreach ($source in $sources) {
     $name = $source.BaseName
     $results = @{}
     $broken = $false
-    $expectedFile = Join-Path $SourceDir "tests\exec\$name.expected"
+    $expectedFile = Join-Path $source.DirectoryName "$name.expected"
     $hasExpected = Test-Path $expectedFile
     $expected = if ($hasExpected) { (Get-Content -Raw $expectedFile) -replace "`r`n", "`n" } else { '' }
 
     # An optional NAME.flags file supplies extra compiler arguments, one per
     # line, for programs that need a non-default dialect such as -fdefer.
-    $flagsFile = Join-Path $SourceDir "tests\exec\$name.flags"
+    $flagsFile = Join-Path $source.DirectoryName "$name.flags"
     $extraArgs = @()
     if (Test-Path $flagsFile) {
         $extraArgs = @(Get-Content $flagsFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })

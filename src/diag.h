@@ -166,6 +166,7 @@ typedef struct
 	int error_count;
 	int warning_count;
 	int max_errors;
+	int fatal; /* set by diag_fatal: every later diagnostic is dropped */
 	DiagFormat format;
 	Diagnostic* first;
 	Diagnostic* last;
@@ -184,6 +185,8 @@ typedef struct
 /* The code reported for call sites that have not been given a specific one. */
 #define DIAG_CODE_UNCLASSIFIED "ddc.unclassified"
 
+/* Takes owned_text. A file longer than INT_MAX bytes is refused through
+   fatal, since its offsets are ints. */
 void source_file_init(SourceFile* file, const char* name, char* owned_text, size_t length);
 void source_file_free(SourceFile* file);
 void source_file_position(const SourceFile* file, int offset, int* line_out, int* column_out);
@@ -214,7 +217,8 @@ DiagSpan diag_point(int offset);
 
 /* Registers a file and assigns it a base in the diagnostic offset space.
    Returns the base; add it to a token's file-local offset. The Diagnostics
-   object does not take ownership. */
+   object does not take ownership. Files that would carry the offset space past
+   INT_MAX are refused through fatal. */
 int diag_add_file(Diagnostics* diagnostics, SourceFile* file);
 /* As diag_add_file, but the file and its text are freed by diag_free. Used for
    files the preprocessor opens, whose text must outlive rendering. */
@@ -252,6 +256,10 @@ void diag_fix_remove(Diagnostics* diagnostics, DiagFix* fix, DiagSpan span);
    cannot be raised by accident; see docs/diagnostic-codes.md for the registry.
    `group` names the -W group a warning belongs to. */
 void diag_error(Diagnostics* diagnostics, const char* code, int offset, const char* format, ...);
+/* An error after which nothing more is worth reporting, such as a source nested
+   past ddc's limit: the stage that reports it stops, and every later
+   diagnostic is dropped. */
+void diag_fatal(Diagnostics* diagnostics, const char* code, int offset, const char* format, ...);
 void diag_warning(Diagnostics* diagnostics, const char* code, const char* group, int offset, const char* format, ...);
 void diag_note(Diagnostics* diagnostics, const char* code, int offset, const char* format, ...);
 

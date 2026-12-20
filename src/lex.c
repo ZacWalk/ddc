@@ -1,5 +1,6 @@
 #include "lex.h"
 
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -620,6 +621,7 @@ static void lex_number(Lexer* lexer, Token* token)
 	{
 		char* scratch;
 		char* end;
+		double limit;
 		int read;
 		int write = 0;
 		token->kind = T_FLOAT_LIT;
@@ -641,6 +643,8 @@ static void lex_number(Lexer* lexer, Token* token)
 		scratch[write] = '\0';
 		token->real = strtod(scratch, &end);
 		if (*end != '\0') valid = 0;
+		limit = token->is_float32 ? FLT_MAX : DBL_MAX;
+		if (token->real > limit || token->real < -limit) valid = 0;
 	}
 	else
 	{

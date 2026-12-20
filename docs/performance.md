@@ -2,74 +2,67 @@
 
 > **Target:** generated code at least as fast as `cl /O2` on the benchmark set.
 
-This is a target, not the current position, and no document should imply
-otherwise. The measured figures are in the
-[top-level README](../README.md#where-it-stands), and the mechanics of each
-optimisation pass are in [optimisation.md](./optimisation.md); this document
-owns how performance is measured and why the benchmark results are what they
-are.
-
-## Why the results are what they are
-
-The benchmarks stress different parts of the compiler:
-
-1. **Scalar default vs opt-in `-msse2`.** Default `-O2` emits scalar code, so
-   on `reduce` MSVC wins by vectorising the loop with SSE4.1 `pmulld` behind a
-   run-time CPU check. With `-msse2`, ddc emits baseline 128-bit SSE2 code
-   (no SSE3/SSSE3/SSE4.1), factoring loop-invariant multipliers and additive
-   biases out of integer sum reductions and unrolling across independent XMM
-   accumulators ([optimisation.md](./optimisation.md#4-opt-in-sse2-auto-vectorisation-vectorize_loops)).
-2. **Baseline SSE2 vs SSE4.1 on general vector loops.** Staying strictly within
-   baseline SSE2 keeps `-msse2` compatible with every x86-64 processor. Loops
-   that need 32-bit lane-by-lane products (`a[i] * b[i]`) or signed 32-bit lane
-   min/max lower to multi-instruction SSE2 sequences where `cl /O2` uses single
-   SSE4.1 instructions (`pmulld`, `pmaxsd`, `pminsd`). Element-wise
-   `i32`/`i64`/`f32`/`f64` loops and additive/bitwise reductions map directly
-   to native SSE2 instructions.
-3. **Conservative memory alias analysis.** Load forwarding invalidates
-   conservatively on any store or call without general inter-statement alias
-   analysis; vectorised store loops rely on static object disjointness, exact
-   in-place matching, or a run-time non-overlap guard that falls back to the
-   scalar loop.
-
-`hashmix` is one serial chain of dependent operations through inlined helpers,
-a rotation and the hash's multiplications. Both compilers emit the same
-critical-path dependency length, so wall-clock time sits at the processor's
-latency floor.
-
-`matmul` is where ddc's scalar pipeline does best. Its inner loop steps two
-pointers via strength reduction, unrolls four times, folds the column load
-directly into `imul reg, DWORD PTR [...]`, and sums the products as they
-arrive, while MSVC computes each element's column address from loop counters.
+The measured figures are in the [top-level README](../README.md#where-it-stands), and each optimisation pass is in
+[optimisation.md](./optimisation.md). This document owns how performance is measured and what the results depend on.
 
 ## Methodology
 
-`bench/run_bench.ps1` builds each program in `bench/` with ddc and `cl /O2`
-and, given `-Baseline`, with a second ddc. It runs the executables in turn,
-alternating which goes first, `-Runs` times (15 by default), checks every
-run's output against the first, and reports the median wall clock time of
-each and their ratios. Every program prints a checksum, so a mismatch shows
-that one compiler produced wrong code; output verification is not optional,
-since an optimiser that produces fast wrong answers is trivially
-constructible.
+`bench/run_bench.ps1` builds each program in `bench/` with the ddc given as `-Ddc`, using `-DdcFlags` (`-O2` by
+default), and with `cl`, using `-ReferenceFlags` (`/O2` by default); it finds `cl` through `vswhere` and
+`vcvars64.bat`, and without it compares ddc with nothing. Given `-Baseline`, it also builds with a second ddc. It
+works in `-WorkDir`, a `ddc-bench` folder in the temporary directory by default, and `-Name` limits it to the named
+benchmarks.
 
-The time is the whole process's, start-up included, which compresses the ratio
-of a short run. Numbers that are reported, or that justify optimisation work,
-follow these rules:
+It runs the executables in turn, rotating which goes first, `-Runs` times (15 by default). A benchmark stops at the
+first nonzero exit code, or at an output that differs from the first run's. The report gives each executable's median
+wall-clock time, and `vs_cl` and `vs_base`: ddc's time divided by the other's, so below 1.0 means ddc is faster.
 
-1. **Medians of at least 15 runs.** Short-run timings vary with machine load;
-   best-of-three is not stable enough to justify optimisation decisions.
-2. **Alternate the executables** to limit run-order bias.
-3. **Same machine, same session** for any before/after comparison, with
-   `-Baseline` naming the earlier ddc. Numbers from different sessions are not
-   comparable and are not presented as such.
-4. **Record the machine.** The cost model is tuned for Zen 3; results elsewhere
-   differ.
-5. **Verify checksums every time.**
+Every program prints a checksum, so a mismatch shows that one compiler produced wrong code. The check is never
+skipped: an optimiser that produces fast wrong answers is trivially constructible.
 
-The script applies the first, second and fifth rules itself.
+The time is the whole process's, start-up included, which compresses the ratio of a short run. Numbers that are
+reported, or that justify optimisation work, follow these rules:
+
+1. **Medians of at least 15 runs.** Short-run timings vary with machine load; best-of-three is not stable enough to
+   justify an optimisation decision.
+2. **Rotate the executables** to limit run-order bias.
+3. **Same machine, same session** for any before/after comparison, with `-Baseline` naming the earlier ddc. Numbers
+   from different sessions are not comparable and are not presented as such.
+4. **Record the machine.** The cost model approximates AMD Zen 3; results elsewhere differ.
+5. **Verify the checksums every time.**
+
+The script applies the first rule by default, and the second and fifth always.
+
+## What the results depend on
+
+- **Vectorisation is opt-in.** `-O2` emits scalar code, and `-msse2` vectorises loops in baseline SSE2 alone, so the
+  code runs on every x86-64 processor
+  ([optimisation.md](./optimisation.md#4-opt-in-sse2-auto-vectorisation-vectorize_loops)). SSE2 has no single
+  instruction for a 32-bit lane multiply, or for a signed 32-bit lane minimum or maximum, so ddc builds each from
+  several ([optimisation.md](./optimisation.md#backend-optimisations)).
+- **Alias analysis is conservative.** Loads stay out of the e-graph. `forward_loads` forwards a load only from a small
+  per-block cache, which any call or store empties, and a vectorised store loop needs addresses it can prove apart, or
+  a run-time overlap test that falls back to the scalar loop
+  ([optimisation.md](./optimisation.md#2-load-forwarding-forward_loads)).
+- **The cost model approximates AMD Zen 3** ([optimisation.md](./optimisation.md#equality-saturation)), so extraction
+  chooses for that processor.
 
 ## Benchmark set
 
-The set in `bench/` is too small to justify general claims. A benchmark is a
-program whose output can be checked, not a microbenchmark.
+The set in `bench/` is too small to justify general claims. A benchmark is a program whose output can be checked, not
+a microbenchmark.
+
+| Program | What it stresses |
+| --- | --- |
+| `hashmix.c` | A serial chain of shifts, xors, multiplies and rotations: algebraic rewriting, strength reduction |
+| `matmul.c` | A 64x64 integer matrix multiply, repeated: loop nests, address arithmetic, register pressure |
+| `reduce.c` | A reduction whose inner expression depends only on values fixed before the loop: hoisting |
+
+## Where this lives
+
+| Subject | Where |
+| --- | --- |
+| The harness | `bench/run_bench.ps1`: `Find-Cl`, `Build-WithDdc`, `Build-WithCl`, `Invoke-Once`, `Get-Median` |
+| The benchmarks | `bench/hashmix.c`, `bench/matmul.c`, `bench/reduce.c` |
+| The cost model | `src/opt.c`: `opt_op_cost` |
+| Load forwarding and vectorisation | `src/opt.c`: `forward_loads`, `vectorize_loops`; `src/x64.c`: `emit_vector` |

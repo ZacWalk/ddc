@@ -10,6 +10,8 @@ void source_file_init(SourceFile* file, const char* name, char* owned_text, size
 {
 	size_t index;
 	size_t name_length = strlen(name) + 1;
+	/* Offsets into a file are ints, and so is the position just past its end. */
+	if (length > (size_t)INT_MAX) fatal("'%s' is larger than %d bytes", name, INT_MAX);
 	file->name = NULL;
 	file->text = owned_text;
 	file->length = length;
@@ -30,8 +32,8 @@ void source_file_init(SourceFile* file, const char* name, char* owned_text, size
 void source_file_free(SourceFile* file)
 {
 	source_file_clear_line_maps(file);
-	free(file->name);
-	free(file->text);
+	xfree(file->name);
+	xfree(file->text);
 	intvec_free(&file->line_starts);
 	file->name = NULL;
 	file->text = NULL;
@@ -67,9 +69,9 @@ void source_file_clear_line_maps(SourceFile* file)
 	int index;
 	for (index = 0; index < file->line_map_count; index += 1)
 	{
-		free(file->line_maps[index].name);
+		xfree(file->line_maps[index].name);
 	}
-	free(file->line_maps);
+	xfree(file->line_maps);
 	file->line_maps = NULL;
 	file->line_map_count = 0;
 	file->line_map_capacity = 0;
@@ -142,6 +144,7 @@ void diag_init(Diagnostics* diagnostics, SourceFile* file)
 	diagnostics->error_count = 0;
 	diagnostics->warning_count = 0;
 	diagnostics->max_errors = 25;
+	diagnostics->fatal = 0;
 	diagnostics->format = DIAG_FORMAT_TEXT;
 	diagnostics->first = NULL;
 	diagnostics->last = NULL;
@@ -161,7 +164,8 @@ void diag_init(Diagnostics* diagnostics, SourceFile* file)
 static int add_file(Diagnostics* diagnostics, SourceFile* file, int owned)
 {
 	int index;
-	int base = 0;
+	size_t next = 0;
+	int base;
 	for (index = 0; index < diagnostics->file_count; index += 1)
 	{
 		if (diagnostics->files[index] == file) return diagnostics->files[index]->base;
@@ -170,8 +174,15 @@ static int add_file(Diagnostics* diagnostics, SourceFile* file, int owned)
 	{
 		SourceFile* last = diagnostics->files[diagnostics->file_count - 1];
 		/* Leave a gap so an end-of-file position cannot land in the next file. */
-		base = last->base + (int)last->length + 1;
+		next = (size_t)last->base + last->length + 1;
 	}
+	/* Offsets are ints: every byte of a translation unit's files, and each
+	   file's end, must have one. */
+	if (next > (size_t)INT_MAX || file->length > (size_t)INT_MAX - next)
+	{
+		fatal("the sources of one translation unit are larger than %d bytes", INT_MAX);
+	}
+	base = (int)next;
 	file->base = base;
 	if (diagnostics->file_count + 1 > diagnostics->file_capacity)
 	{
@@ -481,8 +492,8 @@ static void free_labels(DiagLabel* label)
 	while (label != NULL)
 	{
 		DiagLabel* next = label->next;
-		free(label->message);
-		free(label);
+		xfree(label->message);
+		xfree(label);
 		label = next;
 	}
 }
@@ -496,12 +507,12 @@ static void free_fixes(DiagFix* fix)
 		while (edit != NULL)
 		{
 			DiagEdit* next_edit = edit->next;
-			free(edit->replacement);
-			free(edit);
+			xfree(edit->replacement);
+			xfree(edit);
 			edit = next_edit;
 		}
-		free(fix->description);
-		free(fix);
+		xfree(fix->description);
+		xfree(fix);
 		fix = next_fix;
 	}
 }
@@ -514,8 +525,8 @@ static void free_diagnostics(Diagnostic* diagnostic)
 		free_labels(diagnostic->labels);
 		free_fixes(diagnostic->fixes);
 		free_diagnostics(diagnostic->notes);
-		free(diagnostic->message);
-		free(diagnostic);
+		xfree(diagnostic->message);
+		xfree(diagnostic);
 		diagnostic = next;
 	}
 }
@@ -537,8 +548,8 @@ void diag_free(Diagnostics* diagnostics)
 	while (override != NULL)
 	{
 		DiagGroupOverride* next = override->next;
-		free(override->group);
-		free(override);
+		xfree(override->group);
+		xfree(override);
 		override = next;
 	}
 	diagnostics->groups = NULL;
@@ -548,12 +559,12 @@ void diag_free(Diagnostics* diagnostics)
 		{
 			if (!diagnostics->owns_file[index]) continue;
 			source_file_free(diagnostics->files[index]);
-			free(diagnostics->files[index]);
+			xfree(diagnostics->files[index]);
 		}
 	}
-	free(diagnostics->files);
-	free(diagnostics->owns_file);
-	free(diagnostics->expansions);
+	xfree(diagnostics->files);
+	xfree(diagnostics->owns_file);
+	xfree(diagnostics->expansions);
 	diagnostics->files = NULL;
 	diagnostics->owns_file = NULL;
 	diagnostics->expansions = NULL;
@@ -620,18 +631,24 @@ static void attach_backtrace(Diagnostics* diagnostics, Diagnostic* parent)
 }
 
 /* Records the diagnostic unless the error limit has been reached, in which case
-   a single unlocated "too many errors" report replaces the remainder. */
+   a single unlocated "too many errors" report replaces the remainder, or a
+   fatal error has been reported, after which nothing is. */
 static Diagnostic* record(Diagnostics* diagnostics, DiagSeverity severity, const char* code, const char* group,
                           DiagSpan span, char* message)
 {
 	Diagnostic* diagnostic;
+	if (diagnostics->fatal)
+	{
+		xfree(message);
+		return NULL;
+	}
 	if (severity == DIAG_WARNING)
 	{
 		DiagGroupSetting setting = group_setting(diagnostics, group);
 		if (setting == DIAG_GROUP_IGNORED || (setting == DIAG_GROUP_DEFAULT && !group_is_on(diagnostics, group)) ||
 		    (diagnostics->suppress_all_warnings && setting != DIAG_GROUP_ERROR))
 		{
-			free(message);
+			xfree(message);
 			return NULL;
 		}
 		if (setting == DIAG_GROUP_ERROR || (diagnostics->warnings_are_errors && setting != DIAG_GROUP_WARNING))
@@ -651,7 +668,7 @@ static Diagnostic* record(Diagnostics* diagnostics, DiagSeverity severity, const
 				append(diagnostics, diagnostic);
 				diagnostics->error_count += 1;
 			}
-			free(message);
+			xfree(message);
 			return NULL;
 		}
 		diagnostics->error_count += 1;
@@ -782,6 +799,17 @@ void diag_error(Diagnostics* diagnostics, const char* code, int offset, const ch
 	record(diagnostics, DIAG_ERROR, code, NULL, diag_point(offset), message);
 }
 
+void diag_fatal(Diagnostics* diagnostics, const char* code, int offset, const char* format, ...)
+{
+	va_list arguments;
+	char* message;
+	va_start(arguments, format);
+	message = format_message(format, arguments);
+	va_end(arguments);
+	record(diagnostics, DIAG_ERROR, code, NULL, diag_point(offset), message);
+	diagnostics->fatal = 1;
+}
+
 void diag_warning(Diagnostics* diagnostics, const char* code, const char* group, int offset, const char* format, ...)
 {
 	va_list arguments;
@@ -811,8 +839,9 @@ static void render_snippet(StrBuf* out, const SourceFile* file, DiagSpan span, i
 	int end;
 	int index;
 	int extent;
-	int local_start = span.start - file->base;
+	int local_start;
 	if (file == NULL || line <= 0 || line > file->line_starts.count) return;
+	local_start = span.start - file->base;
 	start = file->line_starts.data[line - 1];
 	end = line < file->line_starts.count ? file->line_starts.data[line] : (int)file->length;
 	while (end > start && (file->text[end - 1] == '\n' || file->text[end - 1] == '\r')) end -= 1;
@@ -1116,7 +1145,7 @@ void diag_render(Diagnostics* diagnostics, DiagFormat format, StrBuf* out)
 			render_text(out, diagnostics, ordered[index], 0);
 		}
 	}
-	free(ordered);
+	xfree(ordered);
 }
 
 void diag_flush(Diagnostics* diagnostics, FILE* stream)

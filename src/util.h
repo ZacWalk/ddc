@@ -1,12 +1,12 @@
 /* Small utility layer: arena allocation, growable vectors, string building and
-   file IO. Everything here stays inside a conservative C subset so that ddc can
-   eventually compile its own sources. */
+   file IO, kept to the source subset AGENTS.md sets out. */
 #ifndef DDC_UTIL_H
 #define DDC_UTIL_H
 
 #include <setjmp.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 typedef struct ArenaBlock ArenaBlock;
 
@@ -78,12 +78,21 @@ void sb_free(StrBuf* buffer);
 void* xmalloc(size_t size);
 void* xcalloc(size_t count, size_t size);
 void* xrealloc(void* pointer, size_t size);
+void xfree(void* pointer);
+/* Host paths inside the compiler use UTF-8. */
+FILE* open_path(const char* path, const char* mode);
+int remove_path(const char* path);
+#ifdef _WIN32
+wchar_t* wide_from_utf8(const char* text);
+char* utf8_from_wide(const wchar_t* text);
+#endif
+/* The caller owns the returned CRT allocation. On failure errno describes why. */
 char* read_entire_file(const char* path, size_t* length_out);
 int write_entire_file(const char* path, const char* data, size_t length);
 /* OS file identity, not spelling: aliases, links and relative paths to the
    same physical file compare equal. Returns 0 if the identity cannot be read. */
 int read_file_identity(const char* path, unsigned long long* device, unsigned long long* number);
-void fatal(const char* format, ...);
+_Noreturn void fatal(const char* format, ...);
 
 typedef struct
 {
@@ -93,6 +102,11 @@ typedef struct
 /* Installs an out-of-memory recovery handler and returns the previous one.
    While non-NULL, allocation failure longjmps instead of calling exit(70). */
 OomJump* util_set_oom_handler(OomJump* handler);
+/* During one library compilation, all compiler heap allocations belong to
+   this scope and must be released with xfree. Ending it also frees any
+   temporaries skipped by the OOM jump. */
+void util_begin_allocations(void);
+void util_end_allocations(void);
 /* Test fault injection: fails the Nth subsequent xmalloc, xcalloc or xrealloc
    call (1 fails the very next allocation); 0 disables fault injection. */
 void util_fail_allocation_after(size_t allocations);

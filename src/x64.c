@@ -793,8 +793,8 @@ static void select_addresses(Backend* backend)
 			intvec_push(&work, value);
 		}
 	}
-	free(pos_in_block);
-	free(raw_uses);
+	xfree(pos_in_block);
+	xfree(raw_uses);
 	intvec_free(&work);
 }
 
@@ -919,7 +919,7 @@ static void compute_liveness(Backend* backend, Liveness* liveness)
 					}
 				}
 			}
-			free(scratch);
+			xfree(scratch);
 		}
 	}
 }
@@ -1323,10 +1323,10 @@ static int build_intervals(Backend* backend, Liveness* liveness, Interval* inter
 	}
 
 	intvec_free(&touched);
-	free(spans);
-	free(weight);
-	free(span_end);
-	free(span_start);
+	xfree(spans);
+	xfree(weight);
+	xfree(span_end);
+	xfree(span_start);
 	*ranges_out = ranges;
 	return count;
 }
@@ -1492,7 +1492,7 @@ static void allocate_registers(Backend* backend)
 		}
 		if (count > 0) qsort(keys, (size_t)count, sizeof(IntervalKey), compare_interval_keys);
 		for (index = 0; index < count; index += 1) sorted[index] = keys[index].index;
-		free(keys);
+		xfree(keys);
 	}
 	for (index = 0; index < R_COUNT; index += 1) intvec_init(&assigned[index]);
 
@@ -1632,13 +1632,13 @@ static void allocate_registers(Backend* backend)
 	for (index = 0; index < count; index += 1) backend->reg_of[intervals[index].value] = intervals[index].reg;
 
 	for (index = 0; index < R_COUNT; index += 1) intvec_free(&assigned[index]);
-	free(sorted);
-	free(ranges);
-	free(phi_user);
-	free(interval_of);
-	free(intervals);
-	free(liveness.live_in);
-	free(liveness.live_out);
+	xfree(sorted);
+	xfree(ranges);
+	xfree(phi_user);
+	xfree(interval_of);
+	xfree(intervals);
+	xfree(liveness.live_in);
+	xfree(liveness.live_out);
 }
 
 /* ------------------------------------------------------------- emit helpers */
@@ -2155,7 +2155,7 @@ static void emit_phi_copies(Backend* backend, int from_block, int to_block)
 		}
 	}
 	if (count > 0) emit_parallel_copy(backend, copies, count);
-	free(copies);
+	xfree(copies);
 }
 
 static int phi_edge_is_noop(Backend* backend, int from_block, int to_block)
@@ -2260,8 +2260,8 @@ static void prune_empty_trampolines(Backend* backend)
 		write += 1;
 	}
 	backend->layout.count = write;
-	free(stamp);
-	free(next_of);
+	xfree(stamp);
+	xfree(next_of);
 }
 
 /* ------------------------------------------------------------- instructions */
@@ -2815,7 +2815,7 @@ static void mark_loop_heads(Backend* backend)
 			}
 		}
 	}
-	free(position);
+	xfree(position);
 }
 
 /* Goes to `taken` when `condition` holds and to `not_taken` otherwise, falling
@@ -5063,8 +5063,8 @@ static void direct_function(Backend* backend)
 			xe_patch_rel32(encoder, labels.fixups[index].offset, target);
 		}
 	}
-	free(labels.offsets);
-	free(labels.fixups);
+	xfree(labels.offsets);
+	xfree(labels.fixups);
 	if (backend->omit_frame) return;
 	snprintf(name, sizeof(name), ".ddc.end.%u", begin);
 	end_symbol = object_symbol(backend, name, COFF_TEXT, (unsigned int)text->count, 0, 0);
@@ -5195,23 +5195,23 @@ static void generate_function(Backend* backend, IrFunc* function)
 
 cleanup:
 	for (index = 0; index < R_COUNT; index += 1) intvec_free(&backend->clobbers[index]);
-	free(backend->clobbers);
-	free(backend->reg_of);
-	free(backend->spill_of);
-	free(backend->folded);
-	free(backend->omitted);
-	free(backend->remat);
-	free(backend->addresses);
-	free(backend->fused_compare);
-	free(backend->rotation);
-	free(backend->folded_load);
-	free(backend->loop_head);
+	xfree(backend->clobbers);
+	xfree(backend->reg_of);
+	xfree(backend->spill_of);
+	xfree(backend->folded);
+	xfree(backend->omitted);
+	xfree(backend->remat);
+	xfree(backend->addresses);
+	xfree(backend->fused_compare);
+	xfree(backend->rotation);
+	xfree(backend->folded_load);
+	xfree(backend->loop_head);
 	backend->loop_head = NULL;
-	free(backend->trampoline);
+	xfree(backend->trampoline);
 	backend->trampoline = NULL;
-	free(backend->block_start);
-	free(backend->block_end);
-	free(backend->slot_offset);
+	xfree(backend->block_start);
+	xfree(backend->block_end);
+	xfree(backend->slot_offset);
 	intvec_free(&backend->order);
 	intvec_free(&backend->layout);
 }
@@ -5483,6 +5483,6 @@ int x64_generate(IrModule* module, TranslationUnit* unit, Diagnostics* diagnosti
 	sb_add(out, "_TEXT ENDS\n\nEND\n");
 
 	sb_free(&body);
-	free(backend.float_pool);
+	xfree(backend.float_pool);
 	return diagnostics->error_count == 0;
 }

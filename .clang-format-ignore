@@ -1,5 +1,3 @@
-# The vendored dd build driver.
-.dd/**
 # Programs ddc compiles in its tests and benchmarks, kept byte for byte: lines and columns are part of what the
 # tests check, and the benchmark figures are measured on these sources.
 bench/**

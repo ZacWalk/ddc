@@ -60,10 +60,10 @@ void i86_init(I86Asm* assembler, I86Cpu cpu)
 void i86_free(I86Asm* assembler)
 {
 	sb_free(&assembler->bytes);
-	free(assembler->items);
-	free(assembler->labels);
-	free(assembler->fixups);
-	free(assembler->fixup_items);
+	xfree(assembler->items);
+	xfree(assembler->labels);
+	xfree(assembler->fixups);
+	xfree(assembler->fixup_items);
 	memset(assembler, 0, sizeof(*assembler));
 }
 
@@ -651,7 +651,7 @@ int i86_finish(I86Asm* assembler, StrBuf* out)
 			jump->start = 0;
 			jump->end = 0;
 		}
-		free(targeted);
+		xfree(targeted);
 	}
 
 	/* Every branch starts short, or empty when it goes to the instruction after

@@ -130,7 +130,8 @@ struct Node
 	/* Stands in for an expression already reported as an error, so checks that
 	   would only restate that failure stay silent. */
 	unsigned char is_error;
-	int label_id; /* unique id for ND_CASE and ND_LABEL within a function */
+	int label_id;         /* unique id for ND_CASE and ND_LABEL within a function */
+	int expression_depth; /* longest path to an expression operand, in edges */
 
 	InitElem* init_list; /* ND_VAR_DECL */
 };

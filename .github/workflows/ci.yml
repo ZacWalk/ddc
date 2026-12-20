@@ -43,3 +43,45 @@ jobs:
       - name: Build and test Debug and Release
         shell: pwsh
         run: .\dd.ps1 test
+
+  dos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ZacWalk/libdos
+          ref: a0358163cadc43792c505f74d0160cdd1f097d3e
+          path: build/libdos
+          persist-credentials: false
+      - name: Build the pinned DOS emulator
+        run: |
+          cmake -S build/libdos -B build/libdos-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DDD_SIBLINGS=OFF -DLIBDOS_BUILD_APP=OFF -DLIBDOS_BUILD_TOOLS=ON -DBUILD_TESTING=OFF
+          cmake --build build/libdos-build --target demu
+      - name: Compile and run DOS programs on the 8086 and 386
+        run: |
+          cmake -S . -B build/dos-ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DDDC_REQUIRE_DEMU=ON \
+            -DDDC_DEMU="$PWD/build/libdos/exe/demu" -DDDC_LIBDOS="$PWD/build/libdos"
+          cmake --build build/dos-ci
+          ctest --test-dir build/dos-ci --output-on-failure --no-tests=error -R '^ddc_dos(_libdos)?$'
+
+  sanitizer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and test with ASan (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\dd.ps1 asan
+      - name: Build and test with ASan and UBSan (Linux)
+        if: runner.os == 'Linux'
+        run: ./dd asan

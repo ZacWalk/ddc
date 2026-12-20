@@ -588,7 +588,7 @@ static void compute_liveness(Gen* gen, Liveness* liveness)
 			}
 		}
 	}
-	free(scratch);
+	xfree(scratch);
 	intvec_free(&uses);
 }
 
@@ -668,8 +668,8 @@ static void build_intervals(Gen* gen)
 			if (bit_test(out, value)) touch(gen, value, gen->block_end[block]);
 		}
 	}
-	free(liveness.live_in);
-	free(liveness.live_out);
+	xfree(liveness.live_in);
+	xfree(liveness.live_out);
 	intvec_free(&uses);
 }
 
@@ -897,9 +897,9 @@ static void find_chains(Gen* gen)
 		gen->chained[value] = (unsigned char)(reg == I86_AX ? 1 : 2);
 	}
 	intvec_free(&operands);
-	free(uses);
-	free(user);
-	free(truncated);
+	xfree(uses);
+	xfree(user);
+	xfree(truncated);
 }
 
 /* ----------------------------------------------------------- allocation */
@@ -1201,7 +1201,7 @@ static void allocate_registers(Gen* gen)
 		}
 	}
 	intvec_free(&allocator.active);
-	free(values);
+	xfree(values);
 }
 
 /* ---------------------------------------------------------------- frame */
@@ -1315,8 +1315,8 @@ static int assign_frame(Gen* gen)
 	}
 	gen->frame_size = -cursor - (gen->saves_si ? 2 : 0) - (gen->saves_di ? 2 : 0);
 	if (gen->frame_size > 0 || function->slot_count > 0) gen->needs_frame = 1;
-	free(slots);
-	free(spilled);
+	xfree(slots);
+	xfree(spilled);
 	if (-cursor > 32000)
 	{
 		diag_error(gen->diagnostics, "ddc.backend.stack-frame-too-large", function->source_offset,
@@ -3002,7 +3002,7 @@ static void emit_phi_copies(Gen* gen, int from, int to)
 		}
 	}
 	if (count > 0) parallel_move(gen, moves, count);
-	free(moves);
+	xfree(moves);
 }
 
 static void emit_epilogue(Gen* gen)
@@ -3282,29 +3282,29 @@ static void generate_function(Gen* gen, IrFunc* function, DosObject* out)
 		i86_free(&gen->as);
 	}
 
-	free(gen->kind);
-	free(gen->needed);
-	free(gen->address);
-	free(gen->use_count);
-	free(gen->regs);
-	free(gen->home);
-	free(gen->has_home);
-	free(gen->start);
-	free(gen->end);
-	free(gen->weight);
-	free(gen->phi_hint);
-	free(gen->address_term);
-	free(gen->chained);
-	free(gen->low_only);
-	free(gen->kill);
-	free(gen->kill_use);
-	free(gen->kill_prefix);
-	free(gen->slot_offset);
-	free(gen->param_offset);
-	free(gen->param_size);
-	free(gen->block_start);
-	free(gen->block_end);
-	free(gen->block_label);
+	xfree(gen->kind);
+	xfree(gen->needed);
+	xfree(gen->address);
+	xfree(gen->use_count);
+	xfree(gen->regs);
+	xfree(gen->home);
+	xfree(gen->has_home);
+	xfree(gen->start);
+	xfree(gen->end);
+	xfree(gen->weight);
+	xfree(gen->phi_hint);
+	xfree(gen->address_term);
+	xfree(gen->chained);
+	xfree(gen->low_only);
+	xfree(gen->kill);
+	xfree(gen->kill_use);
+	xfree(gen->kill_prefix);
+	xfree(gen->slot_offset);
+	xfree(gen->param_offset);
+	xfree(gen->param_size);
+	xfree(gen->block_start);
+	xfree(gen->block_end);
+	xfree(gen->block_label);
 	intvec_free(&gen->order);
 	intvec_free(&gen->layout);
 	gen->slot_offset = NULL;
