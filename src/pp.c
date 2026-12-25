@@ -484,7 +484,6 @@ static int parameter_index(Macro* macro, const TokenBuf* arguments, const Token*
 	return -1;
 }
 
-/* Reads the arguments of a function-like invocation. The '(' has been seen. */
 /* Marks a token as sitting inside a macro invocation. Such a token keeps its
    own position — it is text the user wrote — but the text either side of it is
    the macro call, so no source edit may be proposed around it. */
@@ -494,49 +493,68 @@ static Token mark_macro_use(Token token)
 	return token;
 }
 
+/* Reads the arguments of a function-like invocation, from its '(' through the
+   matching ')', and checks their number against the macro's parameters. A
+   variadic macro may omit its variadic argument entirely (C23 6.10.5.1). */
 static void collect_arguments(Preprocessor* pp, Macro* macro, TokenBuf* arguments, int offset)
 {
 	int depth = 0;
 	int slot = 0;
+	int supplied = 1;
+	int named = macro->is_variadic ? macro->param_count - 1 : macro->param_count;
 	int last = macro->param_count > 0 ? macro->param_count - 1 : 0;
 
 	next_token(pp); /* '(' */
 	if (peek_token(pp).kind == T_RPAREN)
 	{
 		next_token(pp);
-		return;
+		/* `F()` passes one empty argument, or none to a macro with no named parameters. */
+		supplied = named == 0 ? 0 : 1;
 	}
-	for (;;)
+	else
 	{
-		Token token = peek_token(pp);
-		if (token.kind == T_EOF)
+		for (;;)
 		{
-			diag_error(pp->diagnostics, "ddc.pp.unterminated-arguments", offset,
-			           "unterminated argument list for macro '%s'", macro->name);
-			return;
-		}
-		if (token.kind == T_LPAREN) depth += 1;
-		if (token.kind == T_RPAREN)
-		{
-			if (depth == 0)
+			Token token = peek_token(pp);
+			if (token.kind == T_EOF)
 			{
-				next_token(pp);
+				diag_error(pp->diagnostics, "ddc.pp.unterminated-arguments", offset,
+				           "unterminated argument list for macro '%s'", macro->name);
 				return;
 			}
-			depth -= 1;
-		}
-		if (token.kind == T_COMMA && depth == 0)
-		{
-			/* Commas within the variadic tail are part of that argument. */
-			int in_variadic_tail = macro->is_variadic && slot >= last;
-			if (!in_variadic_tail)
+			if (token.kind == T_LPAREN) depth += 1;
+			if (token.kind == T_RPAREN)
 			{
-				next_token(pp);
-				if (slot + 1 < macro->param_count) slot += 1;
-				continue;
+				if (depth == 0)
+				{
+					next_token(pp);
+					break;
+				}
+				depth -= 1;
 			}
+			if (token.kind == T_COMMA && depth == 0)
+			{
+				/* Commas within the variadic tail are part of that argument. */
+				int in_variadic_tail = macro->is_variadic && slot >= last;
+				if (!in_variadic_tail)
+				{
+					next_token(pp);
+					supplied += 1;
+					if (slot + 1 < macro->param_count) slot += 1;
+					continue;
+				}
+			}
+			/* An argument past the last parameter has nowhere to go. */
+			if (supplied <= macro->param_count) buf_push(&arguments[slot], mark_macro_use(next_token(pp)));
+			else next_token(pp);
 		}
-		buf_push(&arguments[slot], mark_macro_use(next_token(pp)));
+	}
+	if (macro->is_variadic ? supplied < named : supplied != named)
+	{
+		diag_error(pp->diagnostics, "ddc.pp.macro-arguments", offset,
+		           "macro '%s' requires %s%d argument%s, but %d %s given", macro->name,
+		           macro->is_variadic ? "at least " : "", named, named == 1 ? "" : "s", supplied,
+		           supplied == 1 ? "was" : "were");
 	}
 }
 
@@ -946,6 +964,11 @@ static long long cond_primary(CondParser* cp, int* is_unsigned)
 		return 0;
 	}
 	cp->pos += 1;
+	if (token->kind != T_IDENT && (token->kind < T_KW_AUTO || token->kind > T_KW_DEFER))
+	{
+		diag_error(cp->diagnostics, "ddc.pp.malformed-condition", token->offset,
+		           "unexpected token in preprocessor condition");
+	}
 	return 0;
 }
 
@@ -1148,6 +1171,7 @@ static long long evaluate_condition(Preprocessor* pp, int offset)
 	int index;
 	int valid = 1;
 	int is_unsigned = 0;
+	int errors_before = pp->diagnostics->error_count;
 
 	buf_init(&line);
 	while (!raw_at_line_end(pp)) buf_push(&line, pp->input.tokens[pp->input.pos++]);
@@ -1168,6 +1192,13 @@ static long long evaluate_condition(Preprocessor* pp, int offset)
 	cp.offset = offset;
 	cp.depth = 0;
 	value = valid ? cond_ternary(&cp, &is_unsigned) : 0;
+	if (valid && cp.pos < cp.count)
+	{
+		diag_error(pp->diagnostics, "ddc.pp.malformed-condition", cp.tokens[cp.pos].offset,
+		           "unexpected token after preprocessor condition");
+	}
+	/* A malformed condition selects no group rather than a guessed value. */
+	if (pp->diagnostics->error_count != errors_before) value = 0;
 
 	buf_free(&line);
 	buf_free(&expanded);

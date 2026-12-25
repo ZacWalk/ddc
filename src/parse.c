@@ -2,6 +2,7 @@
 
 #include "target.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1420,7 +1421,11 @@ static Type* parse_struct_or_union(Parser* parser, TypeKind kind)
 		expect(parser, T_RBRACE);
 	}
 	nest_leave(parser);
-	type_finish_record(type);
+	if (!type_finish_record(type))
+	{
+		diag_error(parser->diagnostics, "ddc.limit.object-size", keyword_offset,
+		           "'%s' is larger than %d bytes, which is ddc's limit", describe(parser, type), INT_MAX);
+	}
 	if (type->member_count == 0)
 	{
 		diag_warning(parser->diagnostics, "ddc.sema.empty-record", "empty-record", keyword_offset,
@@ -2172,6 +2177,7 @@ static Type* parse_function_params(Parser* parser, Type* return_type)
 typedef struct ArrayDimension
 {
 	long long length;
+	int offset;
 	struct ArrayDimension* outer;
 } ArrayDimension;
 
@@ -2198,7 +2204,17 @@ static Type* parse_type_suffix(Parser* parser, Type* base)
 			dimension->length = -1;
 			dimension->outer = inner;
 			advance(parser);
-			if (!at(parser, T_RBRACKET)) dimension->length = parse_const_expression(parser);
+			dimension->offset = peek(parser)->offset;
+			if (!at(parser, T_RBRACKET))
+			{
+				dimension->length = parse_const_expression(parser);
+				if (dimension->length < 0)
+				{
+					diag_error(parser->diagnostics, "ddc.sema.negative-array-size", dimension->offset,
+					           "array size is negative");
+					dimension->length = 0;
+				}
+			}
 			expect(parser, T_RBRACKET);
 			if (at_attribute_start(parser)) parse_attribute_specifiers(parser, NULL);
 			inner = dimension;
@@ -2206,7 +2222,14 @@ static Type* parse_type_suffix(Parser* parser, Type* base)
 		base = parse_type_suffix(parser, base);
 		for (; inner != NULL; inner = inner->outer)
 		{
-			base = type_array_of(parser->arena, base, inner->length);
+			Type* element = base;
+			base = type_array_of(parser->arena, element, inner->length);
+			if (inner->length >= 0 && element->is_complete && !base->is_complete)
+			{
+				diag_error(parser->diagnostics, "ddc.limit.object-size", inner->offset,
+				           "an array of %lld '%s' is larger than %d bytes, which is ddc's limit", inner->length,
+				           describe(parser, element), INT_MAX);
+			}
 		}
 		return base;
 	}
@@ -2418,7 +2441,17 @@ static int parse_designator_chain(Parser* parser, Type* type, int base_offset, T
 				           "array designator %lld is past the end of the array", value);
 				return -1;
 			}
-			offset += (int)value * (current->base != NULL ? current->base->size : 1);
+			{
+				long long element_size = current->base != NULL ? current->base->size : 1;
+				long long reached = (long long)offset + value * element_size;
+				if (value > INT_MAX || reached > INT_MAX)
+				{
+					diag_error(parser->diagnostics, "ddc.limit.object-size", designator_offset,
+					           "array designator %lld lies past %d bytes, which is ddc's limit", value, INT_MAX);
+					return -1;
+				}
+				offset = (int)reached;
+			}
 			current = current->base;
 			if (first) *out_index = (int)value;
 		}
@@ -2620,7 +2653,8 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 	if (at(parser, T_LBRACE))
 	{
 		int index = 0;
-		nest_enter(parser, peek(parser)->offset);
+		int open_offset = peek(parser)->offset;
+		nest_enter(parser, open_offset);
 		advance(parser);
 		/* C23 empty initializer. Aggregates are already zeroed (memset for
 		   memory locals, a zeroed arena image for globals), but a scalar kept
@@ -2645,7 +2679,7 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 		if (type->kind == TY_ARRAY)
 		{
 			int element_size = type->base != NULL ? type->base->size : 1;
-			int highest = 0;
+			long long highest = 0;
 			int reported = 0;
 			while (!at(parser, T_RBRACE) && !at(parser, T_EOF))
 			{
@@ -2666,6 +2700,7 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 				}
 				else
 				{
+					long long element_offset = (long long)base_offset + (long long)index * element_size;
 					if (type->length >= 0 && index >= type->length)
 					{
 						diag_error(parser->diagnostics, "ddc.sema.excess-initialisers", peek(parser)->offset,
@@ -2673,7 +2708,21 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 						reported = 1;
 						break;
 					}
-					parse_list_element(parser, type->base, base_offset + index * element_size, head, tail);
+					if (element_offset > INT_MAX)
+					{
+						diag_error(parser->diagnostics, "ddc.limit.object-size", peek(parser)->offset,
+						           "this initialiser lies past %d bytes, which is ddc's limit", INT_MAX);
+						reported = 1;
+						break;
+					}
+					parse_list_element(parser, type->base, (int)element_offset, head, tail);
+				}
+				if (index == INT_MAX)
+				{
+					diag_error(parser->diagnostics, "ddc.limit.object-size", peek(parser)->offset,
+					           "this array has more than %d elements, which is ddc's limit", INT_MAX);
+					reported = 1;
+					break;
 				}
 				index += 1;
 				if (index > highest) highest = index;
@@ -2685,8 +2734,16 @@ static void parse_initializer(Parser* parser, Type* type, int base_offset, InitE
 				/* A designator may set an index beyond the last one written in
 				   order, so the length is the highest position reached. */
 				type->length = highest;
-				type->size = element_size * highest;
-				type->is_complete = 1;
+				if (highest * element_size > INT_MAX)
+				{
+					diag_error(parser->diagnostics, "ddc.limit.object-size", open_offset,
+					           "this array is larger than %d bytes, which is ddc's limit", INT_MAX);
+				}
+				else
+				{
+					type->size = (int)(highest * element_size);
+					type->is_complete = 1;
+				}
 			}
 		}
 		else if (type_is_record(type))
@@ -2780,6 +2837,7 @@ static void build_global_image(Parser* parser, Obj* object, InitElem* elements)
 
 	for (element = elements; element != NULL; element = element->next)
 	{
+		int width = element->type != NULL ? element->type->size : 0;
 		if (element->offset < 0 || element->offset >= size) continue;
 		if (element->raw != NULL)
 		{
@@ -2789,6 +2847,9 @@ static void build_global_image(Parser* parser, Obj* object, InitElem* elements)
 			continue;
 		}
 		if (element->expr == NULL) continue;
+		/* Only an object that has already been reported, one too large or of
+		   incomplete type, can hold an element that runs past its image. */
+		if (width > size - element->offset) continue;
 		if (type_is_float(element->type))
 		{
 			double value = 0.0;

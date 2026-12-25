@@ -210,6 +210,48 @@ static int check_unreachable(void)
 	return 0;
 }
 
+static int check_divide(void)
+{
+	static const int narrow[] = {0, 1, 2, 3, 7, 100, 127, 128, 255, 0x7fff, 0x8000, 0xfff9, 0xffff, 0x1234};
+	static const IrTestWord upper[] = {0, 0xffffffffffff0000ULL, 0x123456789abc0000ULL};
+	static IrSelectFixture functions[] = {ir_divide_i8, ir_divide_i16};
+	int width;
+	for (width = 1; width <= 2; width += 1)
+	{
+		int bits = width * 8;
+		long long half = 1LL << (bits - 1);
+		IrTestWord mask = width_mask(width);
+		int a;
+		int b;
+		for (a = 0; a < (int)(sizeof(narrow) / sizeof(narrow[0])); a += 1)
+		{
+			for (b = 0; b < (int)(sizeof(narrow) / sizeof(narrow[0])); b += 1)
+			{
+				IrTestWord dividend_bits = (IrTestWord)narrow[a] & mask;
+				IrTestWord divisor_bits = (IrTestWord)narrow[b] & mask;
+				long long dividend = (long long)dividend_bits - ((long long)dividend_bits >= half ? 2 * half : 0);
+				long long divisor = (long long)divisor_bits - ((long long)divisor_bits >= half ? 2 * half : 0);
+				IrTestWord input[2];
+				IrTestWord output[6];
+				IrTestWord expected[6];
+				if (divisor_bits == 0) continue;
+				/* Upper bits that differ between the operands, beyond the narrow width. */
+				input[0] = dividend_bits | (upper[(a + b) % 3] & ~mask);
+				input[1] = divisor_bits | (upper[(a + 2 * b + 1) % 3] & ~mask);
+				initialize(output, 6);
+				initialize(expected, 6);
+				expected[0] = stored((IrTestWord)(dividend / divisor), width);
+				expected[1] = stored((IrTestWord)(dividend % divisor), width);
+				expected[2] = stored(dividend_bits / divisor_bits, width);
+				expected[3] = stored(dividend_bits % divisor_bits, width);
+				functions[width - 1](input, output);
+				if (!compare(width == 1 ? "i8" : "i16", "divide", input[0], output, expected, 6)) return 0;
+			}
+		}
+	}
+	return 1;
+}
+
 int main(void)
 {
 	int index;
@@ -220,7 +262,7 @@ int main(void)
 		                                              : (int)(sizeof(patterns32) / sizeof(patterns32[0]));
 		if (!check_select(index, patterns, count) || !check_pressure(index, patterns, count)) return 1;
 	}
-	if (!check_bitcasts() || !check_unreachable()) return 1;
-	printf("%u synthetic IR checks passed (SELECT, BITCAST, UNREACHABLE)\n", checks);
+	if (!check_divide() || !check_bitcasts() || !check_unreachable()) return 1;
+	printf("%u synthetic IR checks passed (SELECT, narrow division, BITCAST, UNREACHABLE)\n", checks);
 	return 0;
 }

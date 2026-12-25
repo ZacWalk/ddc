@@ -92,11 +92,12 @@ promotes it; `-Wno-error=<group>` is what pins a group to a warning.
 | `ddc.pp.malformed-line` | `#line` needs a decimal from 1 to 2147483647, then optionally an ordinary string |
 | `ddc.pp.malformed-pragma-once` | Extra tokens follow `#pragma once`; remove them |
 | `ddc.pp.file-identity` | The physical identity of a `#pragma once` file cannot be read |
-| `ddc.pp.malformed-condition` | `#if` expression is not a valid constant expression |
+| `ddc.pp.malformed-condition` | `#if` expression is not a valid constant expression, or has tokens after it |
 | `ddc.pp.unbalanced-conditional` | `#else`, `#elif` or `#endif` without `#if`, or an unterminated `#if` |
 | `ddc.pp.conditional-depth` | Conditional directives nested more than 256 levels deep; fatal |
 | `ddc.pp.unknown-directive` | Unrecognised `#` directive |
 | `ddc.pp.unterminated-arguments` | Argument list of a function-like macro is not closed |
+| `ddc.pp.macro-arguments` | A function-like macro is invoked with the wrong number of arguments |
 | `ddc.pp.error-directive` | `#error` |
 | `ddc.pp.warning-directive` | `#warning` (group `preprocessor`) |
 
@@ -147,6 +148,7 @@ promotes it; `-Wno-error=<group>` is what pins a group to a warning.
 | `ddc.sema.redefinition` | Function or object already defined |
 | `ddc.sema.conflicting-declaration` | Declaration disagrees with a previous one |
 | `ddc.sema.array-unknown-size` | Array size cannot be determined |
+| `ddc.sema.negative-array-size` | An array is declared with a negative size |
 | `ddc.sema.excess-initialisers` | More initialisers than the array, struct or union holds |
 | `ddc.sema.non-constant-initialiser` | Static initialiser is not a constant |
 | `ddc.sema.expected-constant` | A constant expression is required |
@@ -205,6 +207,7 @@ Valid C that ddc does not accept; [c23-conformance.md](c23-conformance.md#not-su
 | `ddc.limit.defer-label` | Reserved, not emitted: labels inside a `defer` body are supported |
 | `ddc.limit.defer-goto` | Reserved, not emitted: `goto` with a pending `defer` is supported |
 | `ddc.limit.nesting-depth` | Source nested more than 256 levels deep ([what counts](c23-conformance.md#limits)); fatal |
+| `ddc.limit.object-size` | An array, struct or union larger than 2147483647 bytes, or an initialiser placed past that |
 
 ### Backend
 

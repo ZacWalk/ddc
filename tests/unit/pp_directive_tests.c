@@ -806,6 +806,80 @@ static void test_condition_arithmetic(void)
 	}
 }
 
+static int diagnostic_count(PPFixture* fixture, const char* code)
+{
+	int count = 0;
+	Diagnostic* walk;
+	for (walk = fixture->diagnostics.first; walk != NULL; walk = walk->next)
+	{
+		if (walk->severity == DIAG_ERROR && strcmp(walk->code, code) == 0) count += 1;
+	}
+	return count;
+}
+
+/* A controlling expression is one constant expression: anything after it, or a
+   punctuator standing as an operand, is an error rather than silently 0. */
+static void test_condition_trailing_tokens(void)
+{
+	static const char* malformed[] = {"0 1", "1 0", "(1) 2", "1 )", "*", "1 + ]"};
+	PPFixture fixture;
+	int index;
+	for (index = 0; index < (int)(sizeof(malformed) / sizeof(malformed[0])); index += 1)
+	{
+		StrBuf source;
+		sb_init(&source);
+		sb_add(&source, "#if ");
+		sb_add(&source, malformed[index]);
+		sb_add(&source, "\nyes\n#else\nno\n#endif\n");
+		fixture_init(&fixture, source.data, "trailing.c");
+		PP_CHECK(diagnostic_count(&fixture, "ddc.pp.malformed-condition") >= 1);
+		PP_CHECK(token_count(&fixture, "yes") == 0);
+		if (token_count(&fixture, "yes") != 0) printf("  selected: %s\n", malformed[index]);
+		if (diagnostic_count(&fixture, "ddc.pp.malformed-condition") == 0)
+			printf("  condition: %s\n", malformed[index]);
+		fixture_free(&fixture);
+		sb_free(&source);
+	}
+	fixture_init(&fixture, "#define ONE 1\n#if ONE && defined(ONE) && !defined TWO\nyes\n#endif\n", "trailing.c");
+	PP_CHECK(fixture.diagnostics.error_count == 0);
+	PP_CHECK(token_count(&fixture, "yes") == 1);
+	fixture_free(&fixture);
+}
+
+/* A function-like macro takes exactly as many arguments as it names, and a
+   variadic one at least as many as precede its '...'. */
+static void test_macro_argument_count(void)
+{
+	static const struct
+	{
+		const char* source;
+		int errors;
+	} cases[] = {
+		{"#define F(a, b) a b\nF()\n", 1},
+		{"#define F(a, b) a b\nF(1)\n", 1},
+		{"#define F(a, b) a b\nF(1, 2, 3)\n", 1},
+		{"#define F(a, b) a b\nF(1, 2) F(, ) F((1, 2), 3)\n", 0},
+		{"#define G() x\nG() G( )\n", 0},
+		{"#define G() x\nG(1)\n", 1},
+		{"#define H(a) [a]\nH() H(1)\n", 0},
+		{"#define H(a) [a]\nH(1, 2)\n", 1},
+		{"#define V(a, ...) a\nV() V(1) V(1, 2, 3)\n", 0},
+		{"#define W(a, b, ...) a\nW(1)\n", 1},
+		{"#define W(a, b, ...) a\nW(1, 2) W(1, 2, 3, 4)\n", 0},
+		{"#define U(...) __VA_ARGS__\nU() U(1, 2)\n", 0},
+	};
+	int index;
+	for (index = 0; index < (int)(sizeof(cases) / sizeof(cases[0])); index += 1)
+	{
+		PPFixture fixture;
+		fixture_init(&fixture, cases[index].source, "arity.c");
+		PP_CHECK(diagnostic_count(&fixture, "ddc.pp.macro-arguments") == cases[index].errors);
+		PP_CHECK(fixture.diagnostics.error_count == cases[index].errors);
+		if (fixture.diagnostics.error_count != cases[index].errors) printf("  source: %s", cases[index].source);
+		fixture_free(&fixture);
+	}
+}
+
 /* #error and #warning repeat the text as written: tokens that touch, such as the
    apostrophe in "don't" or an operator, are not pulled apart by spaces. */
 static void test_error_directive_text(void)
@@ -847,6 +921,8 @@ int run_pp_directive_tests(void)
 	test_line_lexical_diagnostics();
 	test_deferred_literal_validation();
 	test_condition_arithmetic();
+	test_condition_trailing_tokens();
+	test_macro_argument_count();
 	test_error_directive_text();
 	printf("PP directives: %d checks, %d failures\n", pp_checks_run, pp_checks_failed);
 	return pp_checks_failed;

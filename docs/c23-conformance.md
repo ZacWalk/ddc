@@ -73,6 +73,7 @@ changes the presumed file and line without moving physical offsets
 | `long double` | Read as `double`, as MSVC does |
 | `#pragma` | Only `once` has an effect; other pragmas, including `pack`, are ignored |
 | Nesting | 256 levels; deeper is `ddc.limit.nesting-depth`, which is fatal. `#include` nests 32 deep; conditional directives nest 256 deep, even in skipped branches |
+| Object size | An array, structure or union holds at most 2147483647 bytes; a larger one is `ddc.limit.object-size` |
 
 C23's translation limits ask for at least 63 levels of parentheses and 127 of blocks. Each of these opens one level
 until it closes: parentheses in an expression or declaration, including a call's and a parameter list's; a subscript;

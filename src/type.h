@@ -134,8 +134,9 @@ int type_compatible(const Type* left, const Type* right);
    member, that anonymous member is returned: look again in its type for the
    next step of the path. */
 Member* type_find_member(Type* type, const char* name);
-/* Recomputes struct/union layout after all members have been added. */
-void type_finish_record(Type* type);
+/* Recomputes struct/union layout after all members have been added. Returns 0,
+   leaving the record incomplete, when its size is more than an int holds. */
+int type_finish_record(Type* type);
 
 /* Human readable form used in diagnostics. Result is arena owned. */
 const char* type_to_string(Arena* arena, const Type* type);

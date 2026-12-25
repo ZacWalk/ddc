@@ -3027,6 +3027,33 @@ static void test_designator_errors(void)
 	}
 }
 
+/* An object larger than an int holds is reported, never laid out as an
+   incomplete type with a one-byte image. */
+static void test_object_size_limit(void)
+{
+	static const char* too_large[] = {
+		"char a[2147483648];\n",
+		"int b[0x40000000] = {1, 2};\n",
+		"char c[2][0x40000000][2];\n",
+		"struct S { char x[0x7fffffff]; char y; } s;\n",
+		"struct T { char x[0x40000000]; char y[0x40000000]; };\n",
+		"unsigned long long n = sizeof(char[3000000000]);\n",
+		"char d[] = {[2147483647] = 1};\n",
+		"int e[] = {[0x20000000] = 1};\n",
+		"void f(void) { char g[0x80000000]; }\n",
+	};
+	int index;
+	for (index = 0; index < (int)(sizeof(too_large) / sizeof(too_large[0])); index += 1)
+	{
+		int count = parse_error_count(too_large[index], "ddc.limit.object-size");
+		CHECK(count == 1);
+		if (count != 1) printf("  source: %s", too_large[index]);
+	}
+	CHECK(parse_error_count("int n[-1];\n", "ddc.sema.negative-array-size") == 1);
+	CHECK(parse_error_count("void f(void) { int n[-2]; }\n", "ddc.sema.negative-array-size") == 1);
+	CHECK(parse_error_count("typedef char Fits[2147483647];\nstruct F { char x[0x7ffffff0]; int y; };\n", NULL) == 0);
+}
+
 static void test_compound_literals(void)
 {
 	Fixture fixture;
@@ -3872,6 +3899,7 @@ static void run_core_tests(dd_test* t)
 	test_attributes_are_accepted_and_unknown_ones_warn();
 	test_designated_initialisers();
 	test_designator_errors();
+	test_object_size_limit();
 	test_compound_literals();
 	test_member_qualifiers();
 	test_generic_selection();
